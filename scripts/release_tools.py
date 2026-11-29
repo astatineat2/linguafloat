@@ -99,6 +99,20 @@ def write_source(output: Path):
         for name in ("LinguaFloat.iss", "README.md"):
             archive.write(ROOT / "scripts/installer" / name, "scripts/installer/" + name)
         archive.write(ROOT / "docs/public/开发与构建.md", "README.md")
+        materials = ROOT / 'source-materials'
+        locked = json.loads((materials / 'source-lock.json').read_text(encoding='utf-8'))['archives']
+        if not locked or len({item['file'] for item in locked}) != len(locked):
+            raise ValueError('Empty or duplicate corresponding-source inventory')
+        for item in locked:
+            filename = item['file']
+            path = materials / filename
+            if (Path(filename).name != filename or path.resolve().parent != materials.resolve()
+                    or not filename.endswith(('.tar.gz', '.tar.xz', '.zip')) or path.is_symlink()
+                    or path.stat().st_size != item['size'] or sha256_file(path) != item['sha256']):
+                raise ValueError('Invalid corresponding-source archive: ' + filename)
+            entry = 'source-materials/' + filename
+            if entry not in archive.NameToInfo:
+                archive.write(path, entry, compress_type=zipfile.ZIP_STORED)
 
 
 def prepare(distribution: Path, *, candidate=False):
