@@ -19,9 +19,16 @@ def test_navigation_keeps_page_indexes_and_compacts(application):
         w.resize(width, 620)
         application.processEvents()
         assert w.workbench.rail.width() == rail
-        for i in range(3):
+        prior_modal = application.activeModalWidget()
+        assert w.workbench.navigation.count() == 4
+        for i in range(4):
             w.workbench.navigation.setCurrentRow(i)
             assert w.pages.currentIndex() == i
+        assert w.pages.currentWidget() is w.latex
+        assert w.workbench.navigation.item(3).toolTip() == '转为 LaTeX'
+        assert not w.activity.isVisible()
+        assert application.activeModalWidget() is prior_modal
+        assert not any(b.text() == '转为 LaTeX' for b in w.documents.findChildren(QPushButton))
         w.pages.setCurrentIndex(1)
         assert w.workbench.navigation.currentRow() == 1
     w.allow_close()
@@ -42,6 +49,18 @@ def test_confirmation_enter_and_escape_cannot_delete(application):
     QTimer.singleShot(20, inspect)
     answer = MessageBox.question(None, "删除配置", "测试配置，不涉及真实数据")
     assert checked and answer != MessageBox.StandardButton.Yes
+
+
+def test_latex_history_follows_selection_even_without_current_item(application,tmp_path):
+    import json
+    w=MainWindow(AppSettings(),'missing'); p=w.latex; p.root=tmp_path
+    for i in range(2):
+        dest=tmp_path/str(i); dest.mkdir(); (dest/'project.zip').touch()
+        (tmp_path/f'result-{i}.json').write_text(json.dumps(dict(name=f'{i}.docx',template='PRB',time=str(i),status='已导出工程，未编译',detail='缺少 TeX')))
+    p.tabs.setCurrentIndex(1); assert p.archive.isEnabled() and p.receipt().name=='1.docx'
+    p.log.setCurrentItem(None); p.log.topLevelItem(1).setSelected(True)
+    assert p.archive.isEnabled() and p.receipt().name=='0.docx'
+    w.allow_close(); w.close()
 
 
 def test_save_discard_cancel_have_distinct_results(application):

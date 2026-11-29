@@ -83,6 +83,7 @@ class LayoutSnapshot:
         self.path = self.folder / (self.key + ".zip")
         self.graphic_context = []
         self.source_context = []
+        self.quantity_reviews = []
 
     def load(self, config, emit=None):
         if not self.path.is_file():
@@ -99,6 +100,14 @@ class LayoutSnapshot:
                 manifest = json.loads(archive.read("manifest.json"))
                 if manifest["key"] != self.key:
                     return None
+                # Uncertified rendered IL cannot replay the source/candidate checks.
+                # Raw request and per-paragraph caches remain independently reusable.
+                if manifest.get('quantity_validation') != 2:
+                    return None
+                reviews = manifest.get('quantity_reviews', [])
+                if not isinstance(reviews,list) or not all(isinstance(x,str) for x in reviews):
+                    return None
+                self.quantity_reviews = reviews
                 from linguafloat.document_context import GraphicContext
                 context = GraphicContext()
                 context.restore(manifest.get("graphic_context", []))
@@ -140,7 +149,7 @@ class LayoutSnapshot:
                 "input.pdf": config.get_working_file_path("input.pdf").read_bytes()}
         if sum(map(len, data.values())) > 300 * 1024 ** 2:
             return False
-        manifest = dict(key=self.key, mediabox=mediabox, graphic_context=self.graphic_context,
+        manifest = dict(key=self.key, mediabox=mediabox, quantity_validation=2, quantity_reviews=self.quantity_reviews, graphic_context=self.graphic_context,
                         source_context=self.source_context,
                         hashes={name: hashlib.sha256(value).hexdigest() for name, value in data.items()})
         temporary = self.folder / (self.key + "." + uuid4().hex + ".tmp")

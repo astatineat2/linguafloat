@@ -458,7 +458,7 @@ def _measurement_signature(text):
     return entries, Counter(groups)
 
 
-def validate_graphic_fragment(source, translation):
+def validate_graphic_fragment(source, translation, *, table_notation=None):
     """Reject measurable context expansion before storing a successful reply.
 
     This is a structural check, not a claim to verify translation semantics.
@@ -467,6 +467,16 @@ def validate_graphic_fragment(source, translation):
     """
     from collections import Counter
     from linguafloat.document_core import DocumentError
+    if table_notation and ',' in source:
+        from decimal import Decimal
+        from linguafloat.document_quantities import MEASUREMENT, UNIT, resolve_measurements
+        # Compare equivalent printed magnitudes, without editing cell content or
+        # touching identifiers, chemical locants, or numbers outside this cell.
+        def table_values(text):
+            text=resolve_measurements(text,table_notation)
+            return MEASUREMENT.sub(lambda m: format(Decimal(m[0]).normalize(),'f')
+                                   if m[2]=='.' and UNIT.match(text,m.end()) else m[0],text)
+        source,translation=table_values(source),table_values(translation)
     def signature(text):
         # A micro prefix inside a measured unit is compared with the unit;
         # a free-standing Greek variable must still match independently.
@@ -1145,6 +1155,9 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
                 records.append(dict(region,page=source.number+1,status=classification[0],reason=classification[1]))
             else:candidate_area['regions'].append(region)
         regions=plan_area(source,candidate_area)
+        from linguafloat.document_quantities import source_notation
+        table_notation=(source_notation('',*(r['text'] for r in area['regions']))
+                        if area['kind']=='table' else None)
         if whole:
             unsafe = next((r for r in regions if not (overrides or {}).get(r['id'],{}).get('source')
                            and (r.get('reason') or r.get('legend_only'))), None)
@@ -1193,7 +1206,10 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
             if not value:
                 try:
                     context = graphic_translation_context(source, area, region, translator)
-                    value=translator.translate_fragment(region["text"],context,part="图表文字",recover_transport=True)
+                    options={}
+                    if table_notation and ',' in region['text']:
+                        options['validate']=lambda v:validate_graphic_fragment(region['text'],v,table_notation=table_notation)
+                    value=translator.translate_fragment(region["text"],context,part="图表文字",recover_transport=True,**options)
                 except Exception as error:
                     if recoverable_transport(error):
                         translator.graphic_failure = error

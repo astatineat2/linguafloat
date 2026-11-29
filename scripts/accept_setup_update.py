@@ -150,10 +150,26 @@ def run(old_setup, new_setup, metadata, signature, output, scenario):
         entry = registration()
         assert Path(entry[0]).resolve() == target and entry[1] == expected
 
+    def retained_config(expected_hash):
+        assert digest(config) == expected_hash
+        with closing(sqlite3.connect(history)) as db:
+            assert db.execute('select value from qa_evidence').fetchone() == ('keep me',)
+
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, BASE, 0, winreg.KEY_WRITE | REG_VIEW) as parent:
         if actual:
             rename(parent, PRODUCT, parked)
         try:
+            if scenario == 'release':
+                first_hash = digest(config)
+                subprocess.run(command(new_setup, 'clean-install.log'), env=env, check=True, timeout=300)
+                installed(new.version)
+                verify_payload(target, new.version)
+                marker = target / 'reader-owned.txt'
+                marker.write_text('retain me')
+                uninstall()
+                assert registration() is None and not exe.exists() and marker.read_text() == 'retain me'
+                retained_config(first_hash)
+                marker.unlink()  # Only the test-owned file created above.
             subprocess.run(command(old_setup, 'install-old.log'), env=env, check=True, timeout=240)
             installed(old_version)
             request = dict(target=str(target), current=old_version, parent_pid=0, nonce=guid)
@@ -175,6 +191,8 @@ def run(old_setup, new_setup, metadata, signature, output, scenario):
                 (target / INTENT).write_text(json.dumps(dict(nonce=guid, created=time.time())))
             else:
                 shutil.copyfile(target / updater.name, updater)
+                if scenario == 'release':
+                    (target / INTENT).write_text(json.dumps(dict(nonce=guid, created=time.time())))
             request['parent_pid'] = old_health['pid']
             (job / 'request.json').write_text(json.dumps(request))
 
@@ -261,10 +279,19 @@ def run(old_setup, new_setup, metadata, signature, output, scenario):
                     assert registration() == actual and digest(original_exe) == original_hash
                     restore_shortcuts(shortcuts)
 
+    if scenario == 'release':
+        assert not exe.exists()
+        retained_config(config_hash)
+        with (metadata.parent / 'SETUP-ACCEPTANCE.json').open('x', encoding='utf-8') as receipt:
+            json.dump(dict(from_version=old_version, to_version=new.version, clean_install=True,
+                           uninstalled=True, user_files_preserved=True, restarted_in_place=True,
+                           configuration_preserved=True, package_sha256=new.sha256,
+                           evidence=str(root), scope='isolated Setup and signed old-helper upgrade'), receipt, indent=2)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ('old_setup', 'new_setup', 'metadata', 'signature', 'output'):
         parser.add_argument(arg, type=Path)
-    parser.add_argument('scenario', choices=('normal', 'normal-new-helper', 'reclick', 'failure'))
+    parser.add_argument('scenario', choices=('normal', 'normal-new-helper', 'reclick', 'failure', 'release'))
     run(**{k: v.resolve() if isinstance(v, Path) else v for k, v in vars(parser.parse_args()).items()})

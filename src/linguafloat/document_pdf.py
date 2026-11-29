@@ -201,6 +201,8 @@ def save_composed_pdf(document, target):
     import tempfile
     import pymupdf as fitz
 
+    from linguafloat.document_source_fidelity import repair_delta_copy_maps
+    repair_delta_copy_maps(document)
     document.save(str(target), garbage=4, deflate=True)
     # Type0 overlays can reintroduce full CJK fonts after the engine subset.
     # Reopening also resolves duplicate references left by the first GC pass.
@@ -882,6 +884,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         started = active_clock(translator.control)
         try:
             snapshot.graphic_context = translator.graphic_context.records
+            snapshot.quantity_reviews = [w for w in policy.warnings if '待核验' in w]
             snapshot.source_context = [dict(text=b.text, role=b.role, section=b.section)
                                        for b in translator.source_context.blocks]
             snapshot.save(docs, engine.translation_config, media_boxes)
@@ -903,6 +906,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                 from babeldoc.format.pdf.document_il.midend.typesetting import Typesetting
                 restored = True
                 docs, prepared, boxes = cached
+                policy.warnings.extend(snapshot.quantity_reviews)
                 translator.graphic_context.restore(snapshot.graphic_context)
                 from linguafloat.document_context import SourceBlock
                 translator.set_source_context(SourceBlock(**b) for b in snapshot.source_context)

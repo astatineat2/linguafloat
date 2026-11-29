@@ -959,10 +959,12 @@ class LayoutPolicy:
                                          locations.get(id(paragraph)), ti)
 
         def valid(translate_input, text):
+            from linguafloat.document_quantities import assess
             from linguafloat.document_scientific import (check_formula_tokens,
                                                         missing_body_translation, missing_plural_identifiers, lost_elevated_comparison)
             from linguafloat.document_richtext import validate_styles, caption_brackets_match
-            return (check_formula_tokens(translate_input, text) and validate_styles(translate_input, text)
+            return (isinstance(text,str) and check_formula_tokens(translate_input, text) and validate_styles(translate_input, text)
+                        and not assess(translate_input.unicode,text)[0]
                         and caption_brackets_match(translate_input, text)
                         and not missing_plural_identifiers(translate_input.unicode,text)
                         and not (policy.scientific and policy.scientific.translator.job.target=='zh-Hans'
@@ -970,9 +972,10 @@ class LayoutPolicy:
                         and not (policy.scientific and missing_body_translation(translate_input.unicode, text,
                             policy.scientific.translator.job.target)))
         def post_translate_impl(engine, paragraph, tracker, translate_input, translated_text):
-            from linguafloat.document_scientific import translate_formula_segments, attach_measurement_nucleus
+            from linguafloat.document_scientific import translate_formula_segments, attach_measurement_nucleus, restore_percentage_continuations
             translator = policy.scientific.translator if policy.scientific else None
             translated_text=attach_measurement_nucleus(translate_input,translated_text)
+            translated_text=restore_percentage_continuations(translate_input,translated_text)
             if not valid(translate_input,translated_text):
                 if policy.scientific:
                     # A reply with damaged anchors must never remain a success
@@ -988,9 +991,15 @@ class LayoutPolicy:
                     finally:
                         translator.location = previous
                 if not valid(translate_input,translated_text):
+                    from linguafloat.document_quantities import assess
+                    if isinstance(translated_text,str) and (why := assess(translate_input.unicode,translated_text)[0]):
+                        raise DocumentError(f'[数值校验失败] {why}，已保留原文。')
                     error = DocumentError(f"[公式/样式校验失败] 段落 {paragraph.debug_id}：补译后仍有公式、格式标记或图注括号归属变化，已保留原文。")
                     raise error
             result = policy._saved["post_translate"](engine, paragraph, tracker, translate_input, translated_text)
+            from linguafloat.document_quantities import assess
+            if result and (review := assess(translate_input.unicode,translated_text)[1]):
+                policy.warnings.append(f'{locations.get(id(paragraph), "段落")}：{review}')
             from linguafloat.document_richtext import remap_unchanged_prose
             remap_unchanged_prose(paragraph, translate_input, translated_text)
             # A sibling may invalidate the shared raw batch response later.
@@ -1012,7 +1021,7 @@ class LayoutPolicy:
             try:
                 text,ti=policy._saved["pre_translate"](engine, paragraph, tracker, *args, **kwargs)
                 tr=policy.scientific.translator if policy.scientific else None
-                if text and tr and tr.job.relayout_only:
+                if text and tr:
                     key=repair_key(paragraph,ti,tr)
                     cached=tr.store.get(key) if key else None
                     if cached is not None:

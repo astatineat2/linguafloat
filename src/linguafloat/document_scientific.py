@@ -5,6 +5,7 @@ import copy
 import json
 import re
 import unicodedata
+from linguafloat.document_quantities import STYLE, STYLE_TAG, assess as assess_quantities, numbers as prose_numbers
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -634,15 +635,15 @@ def _enzyme_prefixes(translate_input):
 
 
 def _starts_identifier(text):
-    return re.match(r'\s*[A-Za-z]{1,10}\d+[A-Za-z0-9]*\b', re.sub(r'<[^>]+>', '', text), re.ASCII) is not None
+    return re.match(r'\s*[A-Za-z]{1,10}\d+[A-Za-z0-9]*\b', STYLE_TAG.sub('',text), re.ASCII) is not None
 
 
 def _split_crystal_head(source):
-    return re.match(r'^\s*(?:the\s+)?crystal structures? of\s*(?:the\s*)?$', re.sub(r'<[^>]+>', '', source), re.I)
+    return re.match(r'^\s*(?:the\s+)?crystal structures? of\s*(?:the\s*)?$', STYLE_TAG.sub('',source), re.I)
 
 
 def _has_crystal_head(text):
-    clause=re.split(r'[。！？；;]', re.sub(r'<[^>]+>', '', text), maxsplit=1)[0]
+    clause=re.split(r'[。！？；;]', STYLE_TAG.sub('',text), maxsplit=1)[0]
     return bool(re.search(r'晶[体體](?:学|學)?(?:三[维維])?[结結][构構]|晶[体體]中.{0,12}[结結][构構]',clause))
 
 
@@ -665,6 +666,26 @@ def attach_measurement_nucleus(ti, text):
 _DECIMAL_PREFIX = re.compile(r'(?<![A-Za-z0-9_.])[-+\u2212]?\d+\.$')
 
 
+def _percentage_continuations(ti):
+    # A native formula can own the integer while a styled decimal point and
+    # the remaining digits live in the following prose run.
+    for ph in ti.placeholders:
+        formula = getattr(ph, 'formula', None)
+        if not formula or not ''.join(c.char_unicode or '' for c in formula.pdf_character)[-1:].isdigit():
+            continue
+        _, slot, after = ti.unicode.partition(ph.placeholder)
+        if slot and (m := re.match(r"(?:<style\b[^>]*>\.</style>|\.)\d+[%％]", after)):
+            yield slot, m[0]
+
+
+def restore_percentage_continuations(ti, text):
+    if not isinstance(text, str) or '%' not in ti.unicode and '％' not in ti.unicode:
+        return text
+    for slot, tail in _percentage_continuations(ti):
+        text = text.replace(slot+'0'+tail, slot+tail)
+    return text
+
+
 def _formula_boundaries(translate_input, placeholders):
     """Classify boundaries from the source glyphs, not from translated punctuation."""
     kinds = {}
@@ -676,7 +697,7 @@ def _formula_boundaries(translate_input, placeholders):
             kinds[p.placeholder] = 'unknown'
             continue
         if (formula.y_offset or 0) > 0:
-            prefix = re.sub(r'<[^>]+>', '', translate_input.unicode.partition(p.placeholder)[0])
+            prefix = STYLE_TAG.sub('', translate_input.unicode.partition(p.placeholder)[0])
             label = glyphs.strip()
             if re.fullmatch(r'\d+(?:[,\u2013-]\d+)*', label) and re.search(r'\bet\s+al\.\s*[,;:]?\s*$', prefix, re.I):
                 kinds[p.placeholder] = 'author-citation'
@@ -712,8 +733,11 @@ def _formula_boundary_problem(translate_input, output):
     unknown = set(re.findall(r"\{[vV]\d+\}", output)) - set(re.findall(r"\{[vV]\d+\}", translate_input.unicode))
     if unknown or pattern.findall(output) != pattern.findall(translate_input.unicode):
         return '重组后的公式标记丢失、增加或顺序变化'
+    for slot, tail in _percentage_continuations(translate_input):
+        if not output.partition(slot)[2].startswith(tail):
+            return '公式末尾整数与后续百分数的小数部分不匹配'
     kinds = _formula_boundaries(translate_input, placeholders)
-    plain = re.sub(r'<[^>]+>', '', output)
+    plain = STYLE_TAG.sub('', output)
     for token, kind in kinds.items():
         if kind == 'author-citation':
             before, _, after = plain.partition(token)
@@ -722,7 +746,7 @@ def _formula_boundary_problem(translate_input, output):
     # Compare only the source-derived number and citation links. Strip style
     # tags here so that a closing tag cannot hide an adjacent decimal point.
     def boundary_values(text):
-        text = re.sub(r'<[^>]+>', '', text)
+        text = STYLE_TAG.sub('', text)
         edges = []
         previous_end = 0
         for m in pattern.finditer(text):
@@ -743,27 +767,12 @@ def _formula_boundary_problem(translate_input, output):
     return ''
 
 
-def prose_numbers(text):
-    """Count every prose value, including both ends of a hyphenated range."""
-    from collections import Counter
-    from decimal import Decimal
-    from linguafloat.document_context import normalize_numeric_ranges, separate_dotted_cross_references
-    text = re.sub(r'\{[vV]\d+\}', ' ', re.sub(r'<[^>]+>', '', text))
-    # Both adjoining bonds are required: a signed measurement or a numeric
-    # range is not a lexical locant such as word-3-acid.
-    text = re.sub(r'(?<=[A-Za-z㐀-鿿])-(?=\d+\s*[-‐‑]\s*[A-Za-z㐀-鿿])', ' ', text)
-    text = normalize_numeric_ranges(separate_dotted_cross_references(text))
-    pattern = r'([-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+−]?\d+)?)(\s*[%％])?'
-    return Counter((Decimal(value.replace('−', '-')), bool(percent))
-                   for value, percent in re.findall(pattern, text))
-
-
 def missing_body_translation(source, output, target):
     """Reject a complete unconverted English sentence, not names or scientific labels."""
     if target not in ('zh-Hans','zh-Hant') or not isinstance(output,str):
         return False
     def visible(value):
-        return re.sub(r'<[^>]+>|\{[vV]\d+\}', ' ', value)
+        return re.sub(STYLE+r'|\{[vV]\d+\}', ' ', value)
     grammar = {'is','are','was','were','has','have','had','can','could','may','showed','suggest','found','used'}
     def prose(s):
         words=re.findall(r'[a-z]+',s.lower())
@@ -811,7 +820,7 @@ def _lock_repair_numbers(source):
         values.append(match[0])
         return f'[[Q{index}]]'
 
-    return re.sub(r'<[^>]+>|(?:(?<![A-Za-z0-9.])[-+\u2212])?'
+    return re.sub(STYLE+r'|(?:(?<![A-Za-z0-9.])[-+\u2212])?'
                   r'(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+\u2212]?\d+)?(?:\s*[%\uff05])?',
                   replace, source), values
 
@@ -833,25 +842,24 @@ def _formula_fragment_problem(source, text, tokens):
     from linguafloat.document_richtext import style_structure_matches
     if not style_structure_matches(source, text, fragments=True):
         return "片段格式标签丢失、增加或嵌套关系变化"
-    if _formula_quantities(source) != _formula_quantities(text):
-        return "片段小数、百分比或数量级发生变化"
-    if prose_numbers(source) != prose_numbers(text):
-        return "片段正文数值发生变化"
+    problem, _ = assess_quantities(source, text)
+    if problem:
+        return problem
     if missing_plural_identifiers(source,text):
         return "片段中的科学缩写缺失"
     if lost_elevated_comparison(source,text):
         return "比较分句中显著升高的限定或方向缺失"
     # A following immutable slot may carry the closing parenthesis. Text
     # moved after the open acronym would then be read *inside* that name.
-    suffix=re.search(r'[（(]\s*([A-Z]{2,}(?:[-/][A-Z0-9]+)*)\s*$',re.sub(r'<[^>]+>','',source))
-    if suffix and not re.search(r'[（(]\s*'+re.escape(suffix[1])+r'\s*$',re.sub(r'<[^>]+>','',text)):
+    suffix=re.search(r'[（(]\s*([A-Z]{2,}(?:[-/][A-Z0-9]+)*)\s*$',STYLE_TAG.sub('',source))
+    if suffix and not re.search(r'[（(]\s*'+re.escape(suffix[1])+r'\s*$',STYLE_TAG.sub('',text)):
         return "片段末尾括号内的科学缩写错位"
     return ""
 
 
 def lost_elevated_comparison(source, output):
     # The first statistical result must not borrow the qualifier of a later comparison.
-    plain=lambda s: re.sub(r'<[^>]+>', '', s)
+    plain=lambda s: STYLE_TAG.sub('', s)
     first=re.split(r'\b(?:and (?:demonstrated|showed)|although)\b|[.;](?!\d)',plain(source),maxsplit=1,flags=re.I)[0]
     if not re.match(r'\s*Compared (?:with|to)\b',first,re.I) or not re.search(r'\bsignificantly (?:elevated|increased|higher)\b',first,re.I) or not re.search(r'[\u3400-\u9fff]',output):return False
     clause=re.split(r'[。；]|[，,]\s*(?:且|并且|并|而且)(?=[^。；]{0,30}(?:相比|高于|比较|相较))',plain(output),maxsplit=1)[0]
@@ -956,7 +964,7 @@ def translate_formula_segments(translate_input, translator):
             fixed_tails[i-1]=tail[0]
             pieces[i-1]=pieces[i-1][:tail.start()]
     fragments = [dict(id=i, input=text) for i, text in enumerate(pieces)
-                 if i % 2 == 0 and re.search(r"[A-Za-z]{2,}|[\u3400-\u9fff]", re.sub(r"<[^>]+>", "", text))]
+                 if i % 2 == 0 and re.search(r"[A-Za-z]{2,}|[\u3400-\u9fff]", STYLE_TAG.sub('', text))]
     if not fragments:
         return translate_input.unicode
     budget = [max(0, min(3, int(getattr(translator, "retries", 0))))]
@@ -1136,7 +1144,7 @@ def translate_formula_segments(translate_input, translator):
 
     for identity, text in values.items():
         pieces[identity] = text
-    result = ''.join(piece+fixed_tails.get(i,'') for i,piece in enumerate(pieces))
+    result = restore_percentage_continuations(translate_input, ''.join(piece+fixed_tails.get(i,'') for i,piece in enumerate(pieces)))
     if missing_body_translation(translate_input.unicode, result, getattr(getattr(translator,'job',None),'target',None)):
         discard(messages)
         stop("正文整段未得到目标语言译文")

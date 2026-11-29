@@ -45,7 +45,8 @@ from linguafloat.assets import Background, app_icon
 from linguafloat.provider_tools import address_suggestion
 from linguafloat.model_picker import ModelSelector
 from linguafloat.config_dashboard import ConfigDashboard, ProviderEditor
-from linguafloat.document_ui import DocumentPage
+from linguafloat.document_ui import DocumentPage, worker_command
+from linguafloat.latex_ui import LatexPage
 from linguafloat.ui_layout import FieldGrid
 from linguafloat.hotkey_edit import HotkeyEdit
 from linguafloat.resize import create_resize_edges, layout_resize_edges
@@ -779,7 +780,9 @@ class MainWindow(QMainWindow):
 
         self.documents = DocumentPage(self)
         self.pages.addTab(self.documents, qta.icon("mdi6.file-document-outline", color="#626980"), "文件翻译")
-        self.pages.currentChanged.connect(lambda _: self.activity.setVisible(self.pages.currentWidget() is not self.documents))
+        self.latex = LatexPage(self.documents, worker_command)
+        self.pages.addTab(self.latex, qta.icon('mdi6.file-code-outline', color='#626980'), '转为 LaTeX')
+        self.pages.currentChanged.connect(lambda _: self.activity.setVisible(self.pages.currentWidget() not in (self.documents, self.latex)))
 
         self.workbench = Workbench(self.pages, self.help_button, self.version_label,
                                   self.game_badge, self.screen_badge, self.activity)

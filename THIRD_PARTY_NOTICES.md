@@ -1,5 +1,7 @@
 # 第三方组件与源码
 
+LaTeX 工作流：Word 通过外部 Pandoc CLI（本地验证 3.9，GPL-2.0-or-later）读取，不将 Pandoc 或 docx2tex 编入 Setup。TeX Live、latexmk（GPL）、APS REVTeX 4.2（LPPL）由本机 TeX 发行版提供，不在安装程序内分发。JPCM 预设引用 IOP 的 `iopjournal` 类，不分发该类，不宣称为已验证的投稿工程。PDF 复用本项目的 PyMuPDF 提取逻辑。Qt PDF 用于展示本地实际生成的 PDF。用户稿件和预览不会发送到上游项目。
+
 LinguaFloat 的适用源码按 AGPL-3.0-only 分发。每个第三方组件保留原版权、许可证和相应义务，不能将整个便携包都称作 MIT。
 
 | 组件 | 许可要点 |

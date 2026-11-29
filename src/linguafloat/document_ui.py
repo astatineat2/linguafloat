@@ -776,13 +776,13 @@ class DocumentPage(QWidget):
     def export_version(info):
         return "图表补译版" if info.get("workflow") == "graphics" else "正文版"
 
-    def pick_export_result(self):
+    def pick_export_result(self, checked=False, *, select=True, parent=None):
         if not self._export_records:
             self.show_export_status("没有已保存的历史结果。")
             return
         from linguafloat.workbench import AppDialog
 
-        dialog = AppDialog(self)
+        dialog = AppDialog(parent or self)
         dialog.setWindowTitle("选择历史结果")
         dialog.resize(min(780, max(570, self.window().width() - 64)), 405)
         layout = QVBoxLayout(dialog)
@@ -821,7 +821,10 @@ class DocumentPage(QWidget):
         tree.itemDoubleClicked.connect(lambda *_: dialog.accept())
         layout.addWidget(actions)
         if dialog.exec() == QDialog.DialogCode.Accepted and tree.currentItem():
-            self.select_export_result(tree.currentItem().data(0, Qt.ItemDataRole.UserRole))
+            identity = tree.currentItem().data(0, Qt.ItemDataRole.UserRole)
+            if select:
+                self.select_export_result(identity)
+            return identity
 
     def select_export_result(self, identity):
         self._export_id = identity

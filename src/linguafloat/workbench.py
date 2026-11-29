@@ -49,8 +49,8 @@ class Workbench(QWidget):
         self.navigation.setIconSize(QSize(18, 18))
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.labels = [pages.tabText(i) for i in range(pages.count())]
-        for label, name in zip(self.labels, ("settings", "providers", "documents")):
-            item = QListWidgetItem(icon(name), label)
+        for index, label in enumerate(self.labels):
+            item = QListWidgetItem(pages.tabIcon(index), label)
             item.setToolTip(label)
             item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
             item.setSizeHint(QSize(40, 36))

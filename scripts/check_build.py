@@ -29,7 +29,7 @@ for path in (root / "src/linguafloat").glob("*.py"):
     if path.stem in {'document_panel_text','document_clip','document_reviewed','document_glyph_patch',
                      'document_accents','document_scan_consensus','document_rotated_notes',
                      'document_inline_publication','document_link_anchors','document_source_fidelity',
-                     'document_layout_review'}:
+                     'document_quantities','document_layout_review','latex_manuscript'}:
         assert (args.dist_dir/'document-runtime/src/linguafloat'/path.name).read_bytes()==path.read_bytes()
         checked+=1
         continue
@@ -55,3 +55,4 @@ for name in ("document_fonts.py", "document_structure.py", "document_navigation.
 assert (args.dist_dir / 'document-runtime/src/linguafloat/document_export.py').read_bytes() == (root / 'src/linguafloat/document_export.py').read_bytes()
 assert (args.dist_dir / 'document-runtime/src/linguafloat/document_review.py').read_bytes() == (root / 'src/linguafloat/document_review.py').read_bytes()
 print(f"Portable build verified: {checked} Python modules and 6 image assets match source.")
+assert (args.dist_dir/'document-runtime/src/linguafloat/latex_project.py').read_bytes()==(root/'src/linguafloat/latex_project.py').read_bytes()

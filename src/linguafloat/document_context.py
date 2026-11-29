@@ -216,6 +216,10 @@ def separate_dotted_cross_references(text):
 def scientific_quantities(text):
     """Conservative guard for decimal, exponent and percent values, not all prose digits."""
     text = normalize_numeric_ranges(separate_dotted_cross_references(text))
+    # PDF glyph spacing can turn a percentage pair into "1% and3%".
+    # Repair only the comparison string, not identifiers or the manuscript.
+    text = re.sub(r'(?<=\d)(\s*[%％]\s*(?:and|or|to))(?=[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+−-]?\d+)?\s*[%％])',
+                  r'\1 ', text, flags=re.I)
     values = []
     # Unicode \w includes Han: a translated value need not have an ASCII
     # space before it. Keep identifier/decimal boundaries and the sign intact.

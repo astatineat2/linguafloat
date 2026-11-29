@@ -138,6 +138,49 @@ def apply_operator_maps(doc,maps):
         doc.xref_set_key(font,'ToUnicode',f'{x} 0 R')
 
 
+def repair_delta_copy_maps(doc):
+    """Repair a missing copy entry only for the verified Delta1 outline and encoding."""
+    from fontTools.cffLib import CFFFontSet
+    from fontTools.pens.recordingPen import RecordingPen
+    maps = {}
+    for x, ext, kind, *_ in {f for page in doc for f in page.get_fonts()}:
+        if (ext, kind) != ('cff', 'Type1') or x in maps:
+            continue
+        et, enc = doc.xref_get_key(x, 'Encoding')
+        ct, ref = doc.xref_get_key(x, 'ToUnicode')
+        if (et, ct) != ('xref', 'xref'):
+            continue
+        diff = doc.xref_get_key(int(enc.split()[0]), 'Differences')[1]
+        if '/Delta1' not in diff:
+            continue
+        code = None
+        for t in re.findall(r'/[^/\s\[\]]+|\d+', diff):
+            if t.isdecimal(): code = int(t)
+            elif t == '/Delta1': break
+            elif code is not None: code += 1
+        else: continue
+        if code is None or not 0 <= code < 32: continue
+        cmap = doc.xref_stream(int(ref.split()[0]))
+        # Do not shadow an existing mapping, including inherited or ranged ones.
+        if not cmap or b'usecmap' in cmap or b'[' in cmap: continue
+        def pairs(section, fields):
+            blocks = re.findall(b'begin'+section+b'(.*?)end'+section,cmap,re.S)
+            for block in blocks:
+                vals = [int(v,16) for v in re.findall(rb'<([0-9a-fA-F]+)>',block)]
+                yield from zip(*(iter(vals),)*fields,strict=True)
+        try:
+            if not any(lo <= code <= hi for lo,hi in pairs(b'codespacerange',2)): continue
+            if any(k == code for k,_ in pairs(b'bfchar',2)): continue
+            if any(lo <= code <= hi for lo,hi,_ in pairs(b'bfrange',3)): continue
+            c=CFFFontSet(); c.decompile(io.BytesIO(doc.extract_font(x)[-1]),None)
+            pen=RecordingPen(); c[c.fontNames[0]].CharStrings['Delta1'].draw(pen)
+        except (KeyError, ValueError): continue
+        if hashlib.sha256(repr(pen.value).encode()).hexdigest() != 'cf41e7d38da680d1372e212b77f8929b0a17e7333948be0b701ccd4495c034bb': continue
+        if cmap.count(b'endcmap')==1:
+            maps[x]=cmap.replace(b'endcmap',f'1 beginbfchar\n<{code:02x}> <0394>\nendbfchar\nendcmap'.encode())
+    apply_operator_maps(doc,maps)
+
+
 def restore_columns(target,source,boxes,offset=(0,0)):
     from linguafloat.document_clip import prepare_text_redaction,show_source_region
     from linguafloat.document_core import DocumentError

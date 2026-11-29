@@ -1,5 +1,7 @@
 # 浮译 LinguaFloat
 
+v0.27.2：修复科学正文数值校验误拒及特定 PDF 数学字体的 Δ 复制问题。「转为 LaTeX」支持多文件队列、模板库和整页编译预览。
+
 浮译是一个 Windows 桌面翻译工具。读英文论文时，可以把 PDF 做成左右对照：左边看原文，右边读中文，遇到不确定的术语就对着看。不需要翻整篇时，选中一句话就能译；游戏对话或图片里的字选不中，也可以在屏幕上框选。
 
 [下载 Windows x64 稳定版](https://github.com/astatineat2/linguafloat-releases/releases/latest) · [使用指南](https://github.com/astatineat2/linguafloat-releases/blob/main/使用指南.md) · [更新日志](CHANGELOG.md)

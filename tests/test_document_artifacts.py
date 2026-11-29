@@ -58,6 +58,21 @@ def test_snapshot_corruption_falls_back_without_overwriting_input(tmp_path):
     assert cache.load(config) is None
 
 
+def test_snapshot_requires_quantity_check_and_keeps_review_on_reload(tmp_path):
+    job, config, docs = fixture(tmp_path)
+    cache = LayoutSnapshot(tmp_path, job, [0]); cache.quantity_reviews = ['第 1 页：单位待核验']
+    assert cache.save(docs, config, {})
+    fresh = LayoutSnapshot(tmp_path, job, [0]); assert fresh.load(config)
+    assert fresh.quantity_reviews == cache.quantity_reviews
+    with ZipFile(cache.path) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(entries['manifest.json']); del manifest['quantity_validation']
+    entries['manifest.json'] = json.dumps(manifest)
+    with ZipFile(cache.path,'w') as archive:
+        for name,data in entries.items(): archive.writestr(name,data)
+    assert fresh.load(config) is None
+
+
 def test_snapshot_restores_both_source_and_completed_graphic_context(tmp_path):
     job, config, docs = fixture(tmp_path)
     cache = LayoutSnapshot(tmp_path, job, [0])

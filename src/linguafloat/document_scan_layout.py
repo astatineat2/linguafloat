@@ -717,10 +717,11 @@ def fit_single_line(page, region, text, font, size):
 
 
 def validate_scan_values(source, translation):
-    from linguafloat.document_scientific import prose_numbers
-    from linguafloat.document_context import scientific_quantities
-    if prose_numbers(source) != prose_numbers(translation) or scientific_quantities(source) != scientific_quantities(translation):
-        raise DocumentError('图表说明或字段的数值校验失败，整组保留原文')
+    from linguafloat.document_quantities import assess
+    error,review = assess(source,translation)
+    if error:
+        raise DocumentError(f'图表说明或字段的数值校验失败：{error}，整组保留原文')
+    return review
 
 
 def translate_scan_page(source, number, kind, analyzer, digest, translator, emit):
@@ -811,8 +812,7 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
                     if region.get('raster_consensus'):
                         from linguafloat.document_scan_consensus import validate_block
                         validate_block(region['text'],translation)
-                    elif region.get('atomic'):
-                        validate_scan_values(region['text'], translation)
+                    numeric_review = validate_scan_values(region['text'], translation)
                     if hasattr(translator, "graphic_context"):
                         translator.graphic_context.remember(number, region["text"], translation,
                                                             region.get("label", "body"))
@@ -838,6 +838,7 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
             with fitz.open(stream=fitted[0], filetype="pdf") as overlay:
                 translated.show_pdf_page(translated.rect, overlay, 0)
             placed.append(dict(page=number + 1, box=region["box"], text=translation, **fitted[1],
+                               **({'quantity_review':numeric_review} if numeric_review else {}),
                                **({'source_ocr_sha256':hashlib.sha256(region['text'].encode()).hexdigest(),
                                    'ocr_method':'raster_consensus'} if region.get('raster_consensus') else {})))
         return result, retained, placed
@@ -907,6 +908,8 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
                 fragment, retained, placed = translate_scan_page(source, number, kinds[number], analyzer,
                                                                   digest, translator, emit)
                 report["paragraphs"].extend(placed)
+                report['warnings'].extend(f"原始第 {number+1} 页，区域 {p['box']}：{p['quantity_review']}"
+                                          for p in placed if p.get('quantity_review'))
                 preserved = [r for r in retained if r.get("status") == "preserved"]
                 if preserved:
                     report["preserved_regions"][str(number)] = preserved
