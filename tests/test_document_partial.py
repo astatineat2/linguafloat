@@ -86,6 +86,28 @@ def test_reading_pdf_failed_page_is_preserved_not_replaced_by_error_text(tmp_pat
         assert "译文" in output[0].get_text() and "译文" in output[2].get_text()
 
 
+def test_reading_pdf_keeps_vertical_preprint_stamp_out_of_body(tmp_path):
+    source = tmp_path / 'reading-stamp.pdf'
+    stamp = 'arXiv:2301.01234v2 [cs.LG] 6 Jan 2023'
+    with fitz.open() as document:
+        page = document.new_page(width=610, height=790)
+        page.insert_text((30, 580), stamp, fontsize=14, rotate=90)
+        page.insert_text((90, 95), 'Horizontal arXiv:2301.01234v2 citation stays in the body.')
+        page.insert_textbox(fitz.Rect(90, 130, 520, 350), 'Main body sentence. ' * 12)
+        document.save(source)
+    job = job_for(source)
+    translator = PartialTranslator(job)
+    calls = []
+    translator.translate = lambda text: calls.append(text) or 'Translated body.'
+    event = run_job(tmp_path, job, translator)
+    assert len(calls) == 1
+    assert 'Jan 2023' not in calls[0] and '[cs.LG]' not in calls[0]
+    assert 'Horizontal arXiv:2301.01234v2 citation stays in the body.' in calls[0]
+    with fitz.open(event['outputs'][0]) as output:
+        text = output[0].get_text()
+        assert text.count(stamp) == 1 and 'Translated body.' in text
+
+
 def test_layout_local_failure_removes_only_failed_paragraph():
     _, page, paragraph, _ = engine_fixture()
     policy = LayoutPolicy(JobControl())

@@ -100,7 +100,7 @@ class LatexPage(QWidget):
         self.setAcceptDrops(True)
         shell=QVBoxLayout(self); shell.setContentsMargins(24,12,16,16); shell.setSpacing(8)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setAccessibleName('工作台内容'); shell.addWidget(self.scroll,1)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setAccessibleName('LaTeX 转换内容'); shell.addWidget(self.scroll,1)
         body=QWidget(); self.scroll.setWidget(body); layout=QVBoxLayout(body); layout.setContentsMargins(0,8,8,0); layout.setSpacing(10)
         row = QHBoxLayout(); layout.addLayout(row); title = QLabel('转为 LaTeX'); title.setObjectName('pageTitle'); row.addWidget(title,1)
         self.pick = button('添加文件','file-plus-outline',self.browse); self.remove = button('移除所选','trash-can-outline',self.remove_selected)

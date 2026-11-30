@@ -272,7 +272,8 @@ def translate_graphics_only(job, translator, output, emit, *, store=None):
                 path = Path(output) / f"{Path(job.source).stem}.{label}.pdf"
                 doc.save(path, garbage=4, deflate=True)
                 paths.append(str(path))
-    pending = [r for r in records if r.get("status") == "needs_review"]
+    pending = [dict(r, coordinates='top-left') for r in records
+               if r.get('status') in {'needs_review', 'not_applied', 'figure_skipped'} and not r.get('explicit_preserve')]
     report = dict(mode="graphics_followup", parent_job_id=job.parent_job_id,
                   source_link_restoration=source_links,
                   reference_boundary=job.reference_boundary, graphics_regions=records,

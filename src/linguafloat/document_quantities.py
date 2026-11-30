@@ -1,6 +1,7 @@
 """Local, comparison-only evidence for the searchable PDF translation paths."""
 import re
 from collections import Counter
+from datetime import date
 from decimal import Decimal
 
 from linguafloat.document_context import normalize_numeric_ranges, separate_dotted_cross_references
@@ -14,20 +15,44 @@ DECIMAL_COMMA = re.compile(r'(?<![\w.,])([0-9]+),([0-9]+)(?![\d.,])', re.ASCII)
 GROUPS = re.compile(r'(?<![\w.,])\d{1,3}(?:,\d{3})+(?![\d,])', re.ASCII)
 COUNT_NOUN = re.compile(r'\s+(?:samples?|patients?|participants?|cases?|cells?|trials?|records?)\b', re.I)
 MONTHS = 'January February March April May June July August September October November December'.split()
-EN_DATE = re.compile(r'(?<!\d)(\d{1,2})\s+('+'|'.join(MONTHS)+r')\s+(\d{4})(?!\d)',re.I)
-ZH_DATE = re.compile(r'(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日')
-MONTH_DAY = re.compile(r'\b('+'|'.join(MONTHS)+r')\s+(\d{1,2})\b',re.I)
+MONTH_NAMES = '|'.join(MONTHS)
+FULL_DATE = re.compile(
+    rf'(?<![A-Za-z0-9_.])(?P<day_first>[0-9]{{1,2}})\s+(?P<month_after>{MONTH_NAMES})\s+(?P<year_after>[0-9]{{4}})(?![A-Za-z0-9_]|\.\d)'
+    rf'|(?<![A-Za-z0-9_])(?P<month_first>{MONTH_NAMES})\s+(?P<day_after>[0-9]{{1,2}})(?:\s*[,\uff0c]\s*|\s+)(?P<year_last>[0-9]{{4}})(?![A-Za-z0-9_]|\.\d)'
+    r'|(?<!\d)(?P<year_zh>\d{4})\s*\u5e74\s*(?P<month_zh>\d{1,2})\s*\u6708\s*(?P<day_zh>\d{1,2})\s*\u65e5', re.I)
+MONTH_DAY = re.compile(r'\b('+MONTH_NAMES+r')\s+(\d{1,2})\b(?!\.\d)',re.I)
 DIGITS = '零一二三四五六七八九'
 SUPERSCRIPTS = str.maketrans('⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹','+-0123456789')
 
 
-def plain(text):
+def _calendar_date(match):
+    if match['year_zh']:
+        y, m, d = map(int, (match['year_zh'], match['month_zh'], match['day_zh']))
+    else:
+        y = int(match['year_after'] or match['year_last'])
+        m = MONTHS.index((match['month_after'] or match['month_first']).title()) + 1
+        d = int(match['day_first'] or match['day_after'])
+    try:
+        return date(y, m, d)
+    except ValueError:
+        return None
+
+
+def plain(text, dates=None):
     text = SLOT.sub(' | ', STYLE_TAG.sub('', text))
+    def normalize_date(match):
+        value = _calendar_date(match)
+        if value is None:
+            return match[0]
+        if dates is None:
+            return f' {value.year:04d}{value.month:02d}{value.day:02d} '
+        dates[value] += 1
+        return ' | '
+
+    text = FULL_DATE.sub(normalize_date, text)
     text = re.sub(r'\b((?:ratios?|values?|coefficients?)\s+(?:approach(?:es|ing|ed)?|near|close to|equal to)\s+)unity\b',
                   r'\g<1>1', text, flags=re.I)
     text = re.sub(r'\bNo\.(?=\d)', 'No. ',text,flags=re.I)
-    text = EN_DATE.sub(lambda m: f' {m[3]}{MONTHS.index(m[2].title())+1:02d}{int(m[1]):02d} ',text)
-    text = ZH_DATE.sub(lambda m: f' {m[1]}{int(m[2]):02d}{int(m[3]):02d} ',text)
     text = MONTH_DAY.sub(lambda m:f' {MONTHS.index(m[1].title())+1}月{m[2]}日',text)
     text = re.sub(r'(?<!\d)(\d{2})\s*世纪\s*(\d0)\s*年代',lambda m:str((int(m[1])-1)*100+int(m[2]))+'s',text)
     text = re.sub(r'\b(\d+)\s+decades?\b',lambda m:str(int(m[1])*10)+' years',text,flags=re.I)
@@ -136,8 +161,12 @@ def assess(source, target):
     """Return (proven mismatch, unresolved evidence). Neither rewrites output."""
     if not any(c.isdigit() for c in source+target):
         return '', ''
-    notation=source_notation(plain(source))
-    a,b = (resolve_measurements(plain(t),notation) for t in (source,target))
+    source_dates, target_dates = Counter(), Counter()
+    a, b = plain(source, source_dates), plain(target, target_dates)
+    if source_dates != target_dates:
+        return '\u65e5\u671f\u7684\u5e74\u3001\u6708\u3001\u65e5\u6216\u51fa\u73b0\u6b21\u6570\u53d1\u751f\u53d8\u5316', ''
+    notation=source_notation(a)
+    a,b = (resolve_measurements(t,notation) for t in (a,b))
     review = ('逗号数值的含义待核验' if Counter(DECIMAL_COMMA.findall(a)) !=
               Counter(DECIMAL_COMMA.findall(b)) else '')
     folds=Counter(int(m[1]) for m in LOWER.finditer(a))

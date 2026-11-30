@@ -117,7 +117,7 @@ def _strip_orphan_spacing(data):
     return b''.join([*chunks, data[start:]])
 
 
-def show_source_region(target, rect, source, index, *, clip=None, rotate=0):
+def show_source_region(target, rect, source, index, *, clip=None, rotate=0, actual_text=None):
     keep = rect if clip is None else clip
     for retry in (0, 1, 2):
         with f.open() as local:
@@ -153,6 +153,21 @@ def show_source_region(target, rect, source, index, *, clip=None, rotate=0):
                                 or src.get_pixmap(**opt).samples!=p.get_pixmap(**opt).samples):
                             continue
                 target.show_pdf_page(rect, local, 0, clip=keep, rotate=rotate)
+                if actual_text is not None:
+                    # Suppress the form's broken text mapping, not its ink.
+                    # A single positioned text run avoids synthetic spaces
+                    # inserted by readers at the original TeX stroke gaps.
+                    xref = target.get_contents()[-1]
+                    pdf = target.parent
+                    pdf.update_stream(xref, b'/Span << /ActualText <> >> BDC\n' + pdf.xref_stream(xref) + b'\nEMC')
+                    font = f.Font('helv')
+                    name = 'LFScientificCopy'
+                    target.insert_font(fontname=name, fontbuffer=font.buffer)
+                    size = rect.height*.70
+                    origin = f.Point(rect.x0, rect.y0 + rect.height*.77)
+                    width = font.text_length(actual_text, fontsize=size)
+                    target.insert_text(origin, actual_text, fontname=name, fontsize=size, render_mode=3,
+                                       morph=(origin, f.Matrix(rect.width*.98/width, 1)))
                 return
     from linguafloat.document_core import DocumentError
     raise DocumentError(f'[原文区域恢复失败] 原始第 {index + 1} 页：裁切后的复制文字或字形坐标与原文不一致，未发布不完整结果。')

@@ -20,7 +20,11 @@ def test_source_archive_retains_rebuild_and_test_inputs(monkeypatch, tmp_path):
         def __exit__(self, *args):
             pass
 
-        def write(self, source, name):
+        def namelist(self):
+            return sorted(names)
+
+        def write(self, source, name, **kwargs):
+            assert name not in names
             names.add(str(name).replace("\\", "/"))
 
         def writestr(self, name, content):
@@ -30,7 +34,7 @@ def test_source_archive_retains_rebuild_and_test_inputs(monkeypatch, tmp_path):
     module.write_source(tmp_path / "source.zip")
     assert {
         "docs/public/首次使用指南.md", "docs/public/开发与构建.md",
-        "scripts/build_distribution.py", "scripts/build_installer.ps1",
+        "scripts/build_distribution.py", "scripts/build_installer.ps1", "scripts/updater_window.py",
         "scripts/installer/LinguaFloat.iss", "scripts/installer/README.md",
         "tests/fixtures/update-signature.json", "source-materials/source-lock.json",
     } <= names

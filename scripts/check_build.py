@@ -46,6 +46,8 @@ for name in ("app.ico", "1.png", "backg.png", "chevron-down.png", "chevron-up.pn
     assert (args.dist_dir / "_internal/photo" / name).read_bytes() == (root / "photo" / name).read_bytes()
 assert (args.dist_dir / "LinguaFloat.exe").is_file()
 assert (args.dist_dir / "LinguaFloatUpdater.exe").is_file()
+guide = "首次使用指南.md"
+assert (args.dist_dir / "help" / guide).read_bytes() == (root / "docs/public" / guide).read_bytes()
 assert (args.dist_dir / "_internal/release/channel.json").read_bytes() == (root / "release/channel.json").read_bytes()
 for name in ("__init__.py", "api_compat.py", "document_context.py", "document_core.py", "document_metrics.py", "document_scheduler.py", "document_artifacts.py", "document_office.py", "document_pdf.py", "document_layout.py", "document_geometry.py", "document_scan_layout.py", "document_scan_recovery.py", "document_scientific.py", "document_references.py", "document_worker.py"):
     assert (args.dist_dir / "document-runtime/src/linguafloat" / name).read_bytes() == (root / "src/linguafloat" / name).read_bytes()

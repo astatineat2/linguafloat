@@ -176,6 +176,37 @@ def has_scanned_text_layer(page):
     return False
 
 
+_PREPRINT_STAMP = re.compile(
+    r'arXiv:\d{4}\.\d{4,5}(?:v\d+)?\s+\[[\w.-]+\]\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}')
+
+
+def reading_page_clip(page):
+    """Separate an isolated vertical preprint stamp before words are sorted."""
+    import pymupdf as fitz
+
+    if page.rotation:
+        return None, ''
+    lines = [line for block in page.get_text('dict', flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']
+             for line in block.get('lines', ())]
+    for line in lines:
+        if line['dir'] not in ((0, -1), (0, 1)):
+            continue
+        text = ' '.join(''.join(span['text'] for span in line['spans']).split())
+        if not _PREPRINT_STAMP.fullmatch(text):
+            continue
+        box = fitz.Rect(line['bbox'])
+        clip = fitz.Rect(page.rect)
+        if box.x1 <= clip.x0 + .08 * clip.width:
+            clip.x0 = box.x1 + 1
+        elif box.x0 >= clip.x1 - .08 * clip.width:
+            clip.x1 = box.x0 - 1
+        else:
+            continue
+        if all(clip.contains(other['bbox']) for other in lines if other is not line):
+            return clip, text
+    return None, ''
+
+
 def render_text_pdf(text, path, page_number):
     import pymupdf as fitz
     blocks = "".join("<p>" + html.escape(line) + "</p>" for line in text.split("\n") if line.strip())
@@ -430,7 +461,7 @@ def translate_reading_pdf(job, translator, output, emit):
         pages = selected_pages(job.pages, len(source), job.trial)
         boundary = job.reference_boundary if job.skip_references else {}
         texts = []
-        after_texts, after_results = {}, {}
+        after_texts, after_results, reading_stamps = {}, {}, {}
         for i, number in enumerate(pages):
             translator.location = f"PDF 第 {number + 1} 页"
             translator.control.checkpoint()
@@ -443,6 +474,9 @@ def translate_reading_pdf(job, translator, output, emit):
                 continue
             page = source[number]
             cache_key = f"document-page-v1:pymupdf-{fitz.VersionBind}:rapidocr-{version('rapidocr')}:{source_digest}:{number}"
+            clip, stamp = reading_page_clip(page)
+            if clip is not None:
+                cache_key += ':isolated-preprint-margin'
             cache_started = active_clock(translator.control)
             cached = store.get(cache_key) if store else None
             try:
@@ -455,7 +489,7 @@ def translate_reading_pdf(job, translator, output, emit):
                   "seconds": active_clock(translator.control) - cache_started})
             emit({"type": "progress", "stage": "解析中", "stage_key": "reading-parse", "value": int(i * 10 / len(pages)), "message": f"读取第 {number + 1} 页"})
             started = active_clock(translator.control)
-            text = cached["text"] if cached else page.get_text(sort=True).strip()
+            text = cached["text"] if cached else page.get_text(sort=True, clip=clip).strip()
             used_ocr = cached["ocr"] if cached else needs_page_ocr(page, text)
             if not cached:
                 emit({"type": "measurement", "name": "PDF 文本提取及页面分类",
@@ -469,6 +503,8 @@ def translate_reading_pdf(job, translator, output, emit):
                     text = ""
             if used_ocr:
                 scanned += 1
+            elif stamp:
+                reading_stamps[i] = stamp
             if store and not cached and text.strip():
                 store.put(cache_key, json.dumps({"text": text, "ocr": used_ocr}, ensure_ascii=False))
             elif cached:
@@ -478,6 +514,8 @@ def translate_reading_pdf(job, translator, output, emit):
                 from linguafloat.document_references import _digital_lines
                 try:
                     rows = ocr.recognize(page, positioned=True) if used_ocr else _digital_lines(page)
+                    if i in reading_stamps:
+                        rows = [row for row in rows if clip.contains(row['box'])]
                     crossing = [r for r in rows if any(fitz.Rect(r["box"]).intersects(b)
                                 and not (b + (-2, -2, 2, 2)).contains(fitz.Rect(r["box"])) for b in protected)]
                     if crossing:
@@ -565,6 +603,8 @@ def translate_reading_pdf(job, translator, output, emit):
             emit({"type": "progress", "stage": "排版中", "stage_key": "reading-layout", "work_done": i, "work_total": len(pages), "value": 80 + int(i * 15 / len(pages)), "message": f"排版第 {number + 1} 页"})
             if number not in retained and text.strip():
                 try:
+                    if stamp := reading_stamps.get(i):
+                        result = stamp + '\n' + result
                     render_text_pdf(result, rendered, number + 1)
                 except Exception as error:
                     retain(number, source[number], error, "排版")
@@ -587,14 +627,18 @@ def translate_reading_pdf(job, translator, output, emit):
                     mono.insert_pdf(fragment)
                     if job.bilingual:
                         append_bilingual(dual, source, number, fragment, job.bilingual_layout)
-            if reference_boxes(boundary, number):
+            if boxes := reference_boxes(boundary, number):
                 # Reading mode has no fixed page geometry. Append the original
-                # lower section as a continuation, without duplicating the body.
+                # bibliography without copying hidden body text or dropping links.
                 with fitz.open() as original:
                     tail = original.new_page(width=source[number].rect.width, height=source[number].rect.height)
-                    for box in reference_boxes(boundary, number):
-                        clip = fitz.Rect(box)
-                        tail.show_pdf_page(clip, source, number, clip=clip)
+                    if boundary.get('evidence') == 'cropped-terminal-numbered-columns':
+                        from linguafloat.document_source_fidelity import restore_columns
+                        restore_columns(tail, source[number], boxes)
+                    else:
+                        from linguafloat.document_references import retain_pdf_tail
+                        retain_pdf_tail(tail, source[number], dict(boxes=boxes))
+                    original.reload_page(tail)
                     mono.insert_pdf(original)
                     if job.bilingual:
                         if job.bilingual_layout == "alternating":
@@ -727,7 +771,10 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                     job.reference_boundary if job.skip_references else {}, number, a["box"])]
                 policy.graphic_regions[number]=enabled
                 for area in enabled:
-                    policy.retained_regions[number].append(dict(box=area['pdf_box'],kind="graphic_source",area_kind=area.get('kind')))
+                    region = dict(box=area['pdf_box'],kind="graphic_source",area_kind=area.get('kind'))
+                    if area.get('evidence') == 'native-vertical-table-rules':
+                        region['native_vertical_table'] = area
+                    policy.retained_regions[number].append(region)
     enhancer.body_areas=policy.graphic_regions
     emit({"type": "measurement", "name": "原文布局保护索引", "seconds": active_clock(translator.control) - started})
     from linguafloat.document_artifacts import LayoutSnapshot
@@ -735,7 +782,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     with open_document(job.source) as native:
         has_operator_repair=bool(operator_maps(native))
     snapshot = LayoutSnapshot(translator.store.path.parent, job, pages,
-                              policy_key=("native-symbols-v3-" if has_operator_repair else "")+"source-columns-v1-richtext-v6-quantity-v5-native-structure-v6-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v3-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
+                              policy_key=("native-symbols-v3-" if has_operator_repair else "")+"source-columns-v1-richtext-v6-quantity-v5-native-structure-v8-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v3-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
                               ("-bibliography-only-v5-"+hashlib.sha256(json.dumps(job.reference_boundary,sort_keys=True).encode()).hexdigest()
                                if job.skip_references else ""))
     settings = SettingsModel.model_validate({
@@ -1199,10 +1246,17 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                         fragment[0].add_redact_annot(rect, fill=(1,1,1), cross_out=False)
                         fragment[0].apply_redactions(images=0, graphics=0, text=0)
                     from linguafloat.document_clip import show_source_region
-                    show_source_region(fragment[0],rect,source,number)
+                    show_source_region(fragment[0],rect,source,number,actual_text=region.get('actual_text'))
                 measured("局部原文恢复", started, number)
                 if enhance:
                     enhance(source[number],fragment[0])
+                native_tables = [r for r in regions if r.get('native_vertical_table')]
+                if native_tables:
+                    from linguafloat.document_graphic_layout import native_grid_cells
+                    from linguafloat.document_native_identifiers import restore_field_copy, table_field_cells
+                    for region in native_tables:
+                        cells = native_grid_cells(source[number], region['native_vertical_table'])
+                        restore_field_copy(source[number], fragment[0], table_field_cells(source[number], cells))
                 if any(r.get('preserve_reason')=='inline_publication' for r in regions):
                     from linguafloat.document_inline_publication import rows, write_row
                     for row in rows(source[number]):

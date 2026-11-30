@@ -78,7 +78,8 @@ def test_main_entries_are_outside_provider_editor(dialog):
             assert not w.config_scroll.isAncestorOf(button)
             assert w.rect().contains(QRect(button.mapTo(w, QPoint()), button.size()))
             assert button.width() >= button.minimumSizeHint().width()
-        assert [a.text() for a in w.dashboard.add_button.menu().actions()] == ["OpenCode Go", "Now Coding", "自定义"]
+        assert [a.text() for a in w.dashboard.add_button.menu().actions()] == [
+            "OpenCode Go", "Now Coding", "官方 API 预设", "自定义"]
     finally:
         w.allow_close(); w.close()
 

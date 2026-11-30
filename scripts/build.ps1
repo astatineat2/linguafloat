@@ -34,6 +34,8 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed. Check the errors above."
     }
+    Copy-Item -LiteralPath docs\public -Destination dist\LinguaFloat\help -Recurse -Force
+    Copy-Item -LiteralPath LICENSE,THIRD_PARTY_NOTICES.md -Destination dist\LinguaFloat -Force
 }
 finally {
     $env:PATH = $OriginalPath

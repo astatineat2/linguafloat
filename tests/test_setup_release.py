@@ -105,6 +105,7 @@ def test_setup_helper_checks_outcome_before_restart(tmp_path, monkeypatch, exit_
     monkeypatch.setattr(helper, 'check_setup_target', lambda *args: owners.append(args))
     def run(cmd, cwd):
         assert cmd[0] == str(setup) and '/DIR='+str(target) in cmd and cwd == job
+        assert '/VERYSILENT' in cmd
         if updated:
             (target/'VERSION.txt').write_text('LinguaFloat v0.21.0\n')
         return SimpleNamespace(returncode=exit_code)
@@ -119,8 +120,26 @@ def test_setup_helper_checks_outcome_before_restart(tmp_path, monkeypatch, exit_
             core.atomic_json(job / 'healthy.json', dict(nonce='fixture', target=str(path), version=release.version, pid=5))
         return SimpleNamespace(pid=5, poll=lambda: None if ack else 1)
     monkeypatch.setattr(helper, 'verify_payload', verify)
+    steps = []
     with nullcontext() if ack else pytest.raises(core.UpdateError):
-        helper.install(job, launch=launch, health_timeout=1)
+        helper.install(job, launch=launch, health_timeout=1, progress=steps.append)
+    assert steps[:2] == ['checking_package', 'installing']
+    assert ('reopening' in steps) == (phase in {'committed', 'restart_failed'})
     assert owners[0] == (target,)
     assert launched == ([(target, job)] if phase in {'committed', 'restart_failed'} else [])
     assert json.loads((job / 'state.json').read_text())['phase'] == phase
+
+
+def test_window_handoff_without_parent_approval_never_starts_setup(tmp_path, monkeypatch):
+    from linguafloat import update_install as helper
+    from test_updates import install_fixture
+
+    target, job = install_fixture(tmp_path, monkeypatch)
+    request = json.loads((job / 'request.json').read_text())
+    core.atomic_json(job / 'request.json', dict(request, window_handoff=True))
+    release = parse(manifest(b'MZ'), monkeypatch)
+    monkeypatch.setattr(helper, 'parse_manifest', lambda *args: release)
+    monkeypatch.setattr(helper, 'check_setup_target', lambda *args: None)
+    monkeypatch.setattr(helper, 'install_setup', lambda *a, **kw: pytest.fail('unapproved install'))
+    with pytest.raises(core.UpdateError, match='交接'):
+        helper.install(job)

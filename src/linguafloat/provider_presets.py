@@ -1,4 +1,4 @@
-"""In-memory, credential-free projections of existing provider configuration."""
+"""Built-in and projected provider presets, without credentials."""
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -21,6 +21,26 @@ class ProviderPreset:
     model: str
     models: tuple[str, ...] = ()
     native_auth: str = "api_key"
+    thinking_mode: str = ""
+    vendor: str = ""
+    model_catalog: str = ""
+
+
+CLOUD_PRESETS = (
+    ProviderPreset("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "chat_completions", "glm-5.3-flash",
+                   ("glm-5.3-flash", "glm-5.3"), vendor="zhipu", model_catalog="recommendations"),
+    ProviderPreset("硅基流动 SiliconFlow", "https://api.siliconflow.cn/v1", "chat_completions", "Qwen/Qwen3-8B",
+                   ("Qwen/Qwen3-8B",), vendor="siliconflow", model_catalog="chat"),
+    ProviderPreset("通义千问 DashScope", "https://dashscope.aliyuncs.com/compatible-mode/v1", "chat_completions",
+                   "qwen-plus", ("qwen-plus", "qwen-turbo"), thinking_mode="qwen_off",
+                   vendor="dashscope", model_catalog="recommendations"),
+    ProviderPreset("豆包（火山方舟）", "https://ark.cn-beijing.volces.com/api/v3", "chat_completions",
+                   "doubao-seed-2-0-lite-260428", ("doubao-seed-2-0-lite-260428",),
+                   vendor="ark", model_catalog="recommendations"),
+    ProviderPreset("DeepSeek 官方", "https://api.deepseek.com", "chat_completions", "deepseek-flash",
+                   ("deepseek-flash", "deepseek-v4-pro"), thinking_mode="deepseek_off",
+                   vendor="deepseek", model_catalog="remote"),
+)
 
 
 def _name_key(value):
@@ -52,6 +72,13 @@ def presets_for(kind, profiles=(), *, confirmed_names=()):
     Names only identify local candidates, not a vendor's public identity. A caller
     can pass additional names after the user has confirmed the configuration.
     """
+    if kind == "cloud":
+        return list(CLOUD_PRESETS)
+    if kind.startswith("cloud:"):
+        for preset in CLOUD_PRESETS:
+            if kind == "cloud:" + preset.vendor:
+                return [preset]
+        raise ValueError("未知官方 API 预设。")
     if kind not in {"go", "no_coding", "custom"}:
         raise ValueError("未知供应商类型。")
     if kind == "custom":

@@ -4,15 +4,11 @@ from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QToolButton
     QHBoxLayout, QVBoxLayout, QScrollArea, QStackedWidget, QSizePolicy, QMenu, QDialog, QLayout)
 import qtawesome as qta
 from linguafloat.config import validate_provider
+from linguafloat.model_branding import ModelBadge
+from linguafloat.provider_presets import CLOUD_PRESETS
 import copy
 from linguafloat.workbench import AppDialog
 
-SOURCES = {
-    "all": ("全部配置", "ALL"), "manual": ("手动配置", "M"),
-    "codex": ("Codex", "CX"), "claude": ("Claude Code", "CL"),
-    "claude-desktop": ("Claude Desktop", "CD"), "gemini": ("Gemini CLI", "GM"),
-    "opencode": ("OpenCode", "OC"), "openclaw": ("OpenClaw", "CW"),
-}
 MODES = {"responses": "Responses API", "chat_completions": "Chat Completions",
          "anthropic": "Anthropic Messages", "gemini": "Gemini generateContent"}
 STYLE = """
@@ -23,7 +19,7 @@ QFrame#providerCard, QFrame#dataCard { background: #FFFFFF; border: 1px solid #E
 QFrame#providerCard[active="true"] { background: #FFFFFF; border: 1px solid #DCD5FA; }
 QFrame#providerCard[viewed="true"] { border: 1px solid #6241D3; }
 QLabel#providerName { font-size: 16px; font-weight: 600; color: #1C2238; }
-QLabel#providerBadge { background: #EEECFB; border: 1px solid #DCD5FA; border-radius: 6px; color: #6241D3; font-size: 13px; font-weight: 600; }
+QLabel#providerBadge { background: #FFFFFF; border: 1px solid #E2E6EC; border-radius: 6px; }
 QLabel#cardStatus { font-size: 12px; color: #147A50; }
 QLabel#cardStatus[missing="true"] { color: #995B10; }
 QWidget#dataActions { background: transparent; }
@@ -112,8 +108,13 @@ class ConfigDashboard(QWidget):
         self.add_button = QPushButton("添加供应商"); self.add_button.setObjectName("primary")
         self.add_button.setIcon(qta.icon("mdi6.plus",color="white"))
         add_menu = QMenu(self.add_button)
-        for label, kind in (("OpenCode Go", "go"), ("Now Coding", "no_coding"), ("自定义", "custom")):
+        for label, kind in (("OpenCode Go", "go"), ("Now Coding", "no_coding")):
             add_menu.addAction(label, lambda checked=False, value=kind: self.preset_requested.emit(value))
+        official = add_menu.addMenu("官方 API 预设")
+        for preset in CLOUD_PRESETS:
+            official.addAction(preset.name, lambda checked=False, vendor=preset.vendor:
+                               self.preset_requested.emit("cloud:" + vendor))
+        add_menu.addAction("自定义", lambda: self.preset_requested.emit("custom"))
         self.add_button.setMenu(add_menu); header.addWidget(self.add_button); page.addLayout(header)
         self.search = QLineEdit(); self.search.setPlaceholderText("搜索供应商、地址或模型")
         self.search.textChanged.connect(self.render_cards); page.addWidget(self.search)
@@ -211,7 +212,8 @@ class ConfigDashboard(QWidget):
             card.setMinimumHeight(128)
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             row=QHBoxLayout(card); row.setContentsMargins(16,16,14,16); row.setSpacing(14)
-            badge=QLabel(SOURCES.get(p.source_app,SOURCES['manual'])[1]); badge.setObjectName("providerBadge"); badge.setFixedSize(44,44); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); row.addWidget(badge)
+            badge = ModelBadge(p.model)
+            row.addWidget(badge)
             text_widget=QWidget(); text_widget.setMinimumWidth(0); texts=QVBoxLayout(text_widget); texts.setContentsMargins(0,0,0,0); texts.setSpacing(5)
             name=ElidedLabel(p.name); name.setObjectName("providerName"); texts.addWidget(name)
             address=ElidedLabel(p.base_url or "尚未填写接口地址"); address.setObjectName("muted"); texts.addWidget(address)
@@ -222,10 +224,22 @@ class ConfigDashboard(QWidget):
             except ValueError:missing=True
             missing |= self.credential_status.get(p.id)=="missing"
             controls=QVBoxLayout(); controls.setSpacing(8)
-            state=QLabel("当前使用 · 待补全" if missing and p.id==self.active_id else "待补全" if missing else "当前使用" if p.id==self.active_id else "未测试连接")
-            state.setObjectName("cardStatus"); state.setProperty("missing",missing); state.setAlignment(Qt.AlignmentFlag.AlignRight); controls.addWidget(state)
+            is_active = p.id == self.active_id
+            if missing or is_active:
+                status = "当前使用 · 待补全" if is_active and missing else "当前使用" if is_active else "待补全"
+                state = QLabel(status)
+                state.setObjectName("cardStatus")
+                state.setProperty("missing", missing)
+                state.setAlignment(Qt.AlignmentFlag.AlignRight)
+                controls.addWidget(state)
+            controls.addStretch(1)
             buttons=QHBoxLayout(); buttons.setSpacing(6)
-            use=QPushButton("正在使用" if p.id==self.active_id else "使用此配置"); use.setEnabled(p.id!=self.active_id and not missing)
+            use = QPushButton("使用此配置", card)
+            use.ensurePolished()
+            use.setFixedWidth(max(108, use.fontMetrics().horizontalAdvance(use.text()) + 36))
+            if is_active:
+                use.setText("正在使用")
+            use.setEnabled(not is_active and not missing)
             use.clicked.connect(lambda checked=False,i=p.id:self.use_requested.emit(i)); buttons.addWidget(use)
             edit=QToolButton(); edit.setIcon(qta.icon("mdi6.pencil-outline",color="#65758a")); edit.setToolTip("编辑 "+p.name); edit.setAccessibleName("编辑 "+p.name)
             edit.clicked.connect(lambda checked=False,i=p.id:self._edit(i)); buttons.addWidget(edit)

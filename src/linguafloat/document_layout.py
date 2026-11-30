@@ -198,6 +198,7 @@ class LayoutPolicy:
         if source:
             import pymupdf
             with pymupdf.open(source) as document:
+                field_names = None
                 for number, page in enumerate(document):
                     if pages is not None and number not in pages:
                         continue
@@ -214,6 +215,26 @@ class LayoutPolicy:
                     self.native_blocks[number] = plans(page)
                     from linguafloat.document_structure import source_structure
                     self.source_structures[number] = source_structure(page)
+                    from linguafloat.document_native_identifiers import bullet_entries, document_field_names, list_envelopes
+                    entries = bullet_entries(page)
+                    if entries and any(not r.get('preserve_box') for r in entries):
+                        if field_names is None:
+                            if translator:
+                                translator.control.checkpoint()
+                            field_names = document_field_names(document)
+                        entries = bullet_entries(page, field_names=field_names)
+                    fields = [r for r in entries if r.get('preserve_box')]
+                    envelopes = list_envelopes(page, entries)
+                    self.source_structures[number]['list_entries'] = fields
+                    self.source_structures[number]['list_envelopes'] = envelopes
+                    for region in envelopes:
+                        x0,y0,x1,y1 = region['box']
+                        self.retained_regions[number].append(dict(box=[x0,height-y1,x1,height-y0],
+                            kind='graphic_source', preserve_reason='list_envelope'))
+                    for row in fields:
+                        x0,y0,x1,y1 = row['preserve_box']
+                        self.retained_regions[number].append(dict(box=[x0,height-y1,x1,height-y0],
+                            kind='graphic_source', preserve_reason='list_field', actual_text=row.get('copy_text')))
                     if translator and translator.job.target == 'zh-Hans':
                         from linguafloat.document_inline_publication import rows
                         self.source_structures[number]['preserve'].extend(rows(page))
@@ -876,6 +897,7 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
                 from linguafloat.document_structure import split_structures
                 structure = policy.source_structures.get(page.page_number, dict(headings=[], authors=[], preserve=[]))
+                exclude_graphic_glyphs(page, structure.get('list_envelopes', []))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_structures(page, structure))
                 exclude_graphic_glyphs(page, policy.graphic_regions.get(page.page_number, []))
                 exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind']=='identifier'])

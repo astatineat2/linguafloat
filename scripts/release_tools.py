@@ -77,7 +77,7 @@ def write_source(output: Path):
     fixed = ["pyproject.toml", "LinguaFloat.spec", "LinguaFloatUpdater.spec", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md",
              "app-requirements.lock.txt", "document-requirements.lock.txt"]
     build_scripts = ["build_documents.ps1", "build.ps1", "check_build.py", "prepare_document_runtime.py",
-                     "prepare_assets.py", "document_worker_entry.py", "updater_entry.py", "collect_licenses.py",
+                     "prepare_assets.py", "document_worker_entry.py", "updater_entry.py", "updater_window.py", "collect_licenses.py",
                      "publish_portable.py", "release_tools.py", "github_publish.py", "complete_release_sources.py",
                      "finalize_release_inventory.py", "build_distribution.py", "build_installer.ps1"]
     committed = set(subprocess.check_output(
@@ -103,6 +103,7 @@ def write_source(output: Path):
         locked = json.loads((materials / 'source-lock.json').read_text(encoding='utf-8'))['archives']
         if not locked or len({item['file'] for item in locked}) != len(locked):
             raise ValueError('Empty or duplicate corresponding-source inventory')
+        included = set(archive.namelist())
         for item in locked:
             filename = item['file']
             path = materials / filename
@@ -111,7 +112,7 @@ def write_source(output: Path):
                     or path.stat().st_size != item['size'] or sha256_file(path) != item['sha256']):
                 raise ValueError('Invalid corresponding-source archive: ' + filename)
             entry = 'source-materials/' + filename
-            if entry not in archive.NameToInfo:
+            if entry not in included:
                 archive.write(path, entry, compress_type=zipfile.ZIP_STORED)
 
 

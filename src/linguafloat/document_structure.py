@@ -339,14 +339,17 @@ def split_structures(page, structure):
     height = crop.y2
     plans = [dict(p, kind='heading') for p in structure.get('headings', [])]
     plans += [dict(p, kind='author') for p in structure.get('authors', [])]
+    list_entries = structure.get('list_entries', [])
+    plans += [dict(p, kind='list_entry') for p in list_entries if p['box'] != p['preserve_box']]
 
     def area(box, padding=1):
         x0, y0, x1, y1 = box
         return Box(x0-padding, height-y1-padding, x1+padding, height-y0+padding)
 
-    areas = [area(p['box']) for p in plans]
+    areas = [area(p['box'], padding=0 if p['kind']=='list_entry' else 1) for p in plans]
     restored = [(r['kind'], area(r['glyph_box'], padding=0)) for r in structure.get('preserve', [])
                 if r['kind'] in ('decoration', 'navigation', 'page_number', 'running_metadata', 'inline_publication')]
+    restored.extend(('list_field', area(r['preserve_box'], padding=0)) for r in list_entries)
     rebuilt, changes = [], []
     for paragraph in page.pdf_paragraph:
         segments = []

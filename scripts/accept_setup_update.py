@@ -22,7 +22,8 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from linguafloat.setup_gate import INCOMPLETE, INSTALL_LOCK, INTENT, verify_payload
+from linguafloat.setup_gate import INCOMPLETE, INSTALL_LOCK, INTENT, UI_ACCEPTED, verify_payload, visible_update_window
+from linguafloat.update_core import atomic_json
 
 BASE = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 PRODUCT = '{7AB27613-3319-49B5-A2EB-796458D9C0F6}_is1'
@@ -186,14 +187,16 @@ def run(old_setup, new_setup, metadata, signature, output, scenario):
             baseline = dict(phase='prepared', target=str(target))
             (job / 'state.json').write_text(json.dumps(baseline))
             updater = job / 'LinguaFloatUpdater.exe'
-            if scenario == 'normal-new-helper':
+            new_helper = scenario in {'normal-new-helper', 'reclick-new-helper'}
+            if new_helper:
                 shutil.copyfile(new_setup.parent / 'build-input/LinguaFloat' / updater.name, updater)
-                (target / INTENT).write_text(json.dumps(dict(nonce=guid, created=time.time())))
+                request['window_handoff'] = True
+                atomic_json(target / INTENT, dict(nonce=guid, created=time.time(), job=job.name))
             else:
                 shutil.copyfile(target / updater.name, updater)
                 if scenario == 'release':
                     (target / INTENT).write_text(json.dumps(dict(nonce=guid, created=time.time())))
-            request['parent_pid'] = old_health['pid']
+            request['parent_pid'] = os.getpid() if new_helper else old_health['pid']
             (job / 'request.json').write_text(json.dumps(request))
 
             attempts = []
@@ -228,12 +231,28 @@ def run(old_setup, new_setup, metadata, signature, output, scenario):
                                       original_path=str(exe), recovery='passed')), flush=True)
                 return
 
+            handoff_parent = None
+            if new_helper:
+                handoff_parent = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                                  stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+                request['parent_pid'] = handoff_parent.pid
+                atomic_json(job / 'request.json', request)
             helper = subprocess.Popen([str(updater), '--job', str(job)], cwd=job, env=env)
             try:
-                if scenario == 'reclick':
+                if handoff_parent:
+                    hwnd = wait_for(lambda: visible_update_window(job, guid), 35, 'Update window did not open')
+                    assert not (job / 'setup.log').exists()
+                    atomic_json(job / UI_ACCEPTED, {'nonce': guid})
+                    handoff_parent.stdin.close()
+                    assert handoff_parent.wait(10) == 0
+                if scenario in {'reclick', 'reclick-new-helper'}:
                     log = job / 'setup.log'
                     wait_for(lambda: log.is_file() and b'Starting the installation process.' in log.read_bytes(),
                              50, 'Setup did not start replacing files')
+                    if handoff_parent:
+                        from PIL import ImageGrab
+                        assert visible_update_window(job, guid) == hwnd
+                        ImageGrab.grab(window=hwnd).save(root / 'update-window-during-setup.png')
                     for _ in range(240):
                         if not (target / INCOMPLETE).exists():
                             break
@@ -244,10 +263,15 @@ def run(old_setup, new_setup, metadata, signature, output, scenario):
                         else:
                             assert launch.wait(8) == 0, 'An early click did not exit cleanly'
                             attempts.append('candidate refused early launch')
+                            if handoff_parent:
+                                assert visible_update_window(job, guid) == hwnd
                         time.sleep(.25)
                     assert attempts
                 assert helper.wait(260) == 0
             finally:
+                if handoff_parent and handoff_parent.poll() is None:
+                    handoff_parent.stdin.close()
+                    handoff_parent.wait(10)
                 if helper.poll() is None:
                     raise RuntimeError('Update assistant remains active; do not change its target until it exits')
             state = json.loads((job / 'state.json').read_text())
@@ -293,5 +317,5 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ('old_setup', 'new_setup', 'metadata', 'signature', 'output'):
         parser.add_argument(arg, type=Path)
-    parser.add_argument('scenario', choices=('normal', 'normal-new-helper', 'reclick', 'failure', 'release'))
+    parser.add_argument('scenario', choices=('normal', 'normal-new-helper', 'reclick', 'reclick-new-helper', 'failure', 'release'))
     run(**{k: v.resolve() if isinstance(v, Path) else v for k, v in vars(parser.parse_args()).items()})

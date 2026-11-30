@@ -94,11 +94,11 @@ class Workbench(QWidget):
         self.navigation.blockSignals(True)
         self.navigation.setCurrentRow(index)
         self.navigation.blockSignals(False)
-        self.location.setText("工作台  /  " + self.labels[index])
+        self.location.setText(self.labels[index])
 
     def resizeEvent(self, event):
         compact = self.width() < 1000
-        self.rail.setFixedWidth(68 if compact else 192)
+        self.rail.setFixedWidth(68 if compact else 216)
         self.brand.setVisible(not compact)
         self.version.setVisible(not compact)
         self.help.setText("" if compact else "帮助与更新")
@@ -202,7 +202,11 @@ class AppDialog(QDialog):
             self.dialog_heading.setTextFormat(Qt.TextFormat.PlainText)
             self.windowTitleChanged.connect(self.dialog_heading.setText)
             row.addWidget(self.dialog_heading, 1)
-            if self.header_close_visible:
+            flags = self.windowFlags()
+            native_close = not flags & Qt.WindowType.FramelessWindowHint and (
+                bool(flags & Qt.WindowType.WindowCloseButtonHint) or not flags & Qt.WindowType.CustomizeWindowHint
+            )
+            if self.header_close_visible and not native_close:
                 close = QToolButton()
                 close.setIcon(icon("close"))
                 close.setToolTip("关闭")

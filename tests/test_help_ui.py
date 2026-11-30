@@ -1,10 +1,12 @@
+from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 from test_credentials_ui import application, controller
 from linguafloat import help_ui
 
 
-def test_guide_can_be_reopened_and_does_not_call_translation(controller, application):
+def test_guide_can_be_reopened_and_does_not_call_translation(controller, application, monkeypatch):
     app, _, _ = controller
     app.settings.update_auto_check = False
     app.settings.first_run_complete = False
@@ -16,7 +18,20 @@ def test_guide_can_be_reopened_and_does_not_call_translation(controller, applica
     app.help.show(guide=True)
     application.processEvents()
     assert app.help.dialog.guide.isVisibleTo(app.help.dialog)
-    assert "开始使用 LinguaFloat" in app.help.dialog.guide.toPlainText()
+    guide = app.help.dialog.guide
+    text = guide.toPlainText()
+    for section in ("开始使用 LinguaFloat", "官方 API 预设", "查看推荐模型", "图表翻译（测试中）",
+                    "模板导入", "预览所选", "译后校对", "常见问题"):
+        assert section in text
+    base = Path(guide.document().baseUrl().toLocalFile())
+    assert (base / "CC-Switch导入.md").is_file()
+    assert guide.find("配置交换指南")
+    href = guide.textCursor().charFormat().anchorHref()
+    assert href
+    opened = []
+    monkeypatch.setattr(help_ui.QDesktopServices, "openUrl", opened.append)
+    guide.anchorClicked.emit(help_ui.QUrl(href))
+    assert [Path(url.toLocalFile()) for url in opened] == [base / "CC-Switch导入.md"]
     assert app.help.dialog.guide.viewport().height() > 100
     app.help.dialog.close()
     assert app.settings.first_run_complete
@@ -83,6 +98,41 @@ def test_install_wait_never_cancels_running_document_process(controller, monkeyp
     app.help._try_install()
     assert not calls and app.documents.process is process
     app.documents.process = None
+
+
+def test_update_exits_only_after_visible_window_ready(controller, monkeypatch, tmp_path):
+    app, _, _ = controller
+    h = app.help
+    from linguafloat import setup_gate
+
+    exited = []
+    nonce = 'handoff'
+    h.job = tmp_path
+    process = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(app, 'quit', lambda **kw: exited.append(kw))
+    monkeypatch.setattr(setup_gate, 'visible_update_window', lambda *args: None)
+    h._await_update_window(process, tmp_path, nonce)
+    assert not exited and h.window_timer.isActive()
+    assert not (h.job / setup_gate.UI_ACCEPTED).exists()
+    monkeypatch.setattr(setup_gate, 'visible_update_window', lambda *args: 123)
+    h._check_update_window()
+    assert exited == [{'for_update': True}] and not h.window_timer.isActive()
+    assert setup_gate.ui_accepted(h.job, nonce)
+    assert not setup_gate.ui_accepted(h.job, 'wrong-job')
+
+
+def test_update_window_start_failure_keeps_main_app_open(controller, monkeypatch, tmp_path):
+    app, _, _ = controller
+    h = app.help
+    from linguafloat import setup_gate
+
+    monkeypatch.setattr(app, 'quit', lambda **kw: pytest.fail('main app must remain open'))
+    help_ui.atomic_json(tmp_path / setup_gate.INTENT, {'nonce': 'handoff'})
+    h.job = tmp_path
+    h._await_update_window(SimpleNamespace(poll=lambda: 1), tmp_path, 'handoff')
+    assert not h.window_timer.isActive() and not h.install_pending
+    assert not (tmp_path / setup_gate.INTENT).exists()
+    assert '未更改' in h.dialog.status.text()
 
 
 def test_update_wait_blocks_new_document_jobs_without_changing_existing_queue(controller):

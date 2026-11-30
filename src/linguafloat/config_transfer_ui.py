@@ -14,7 +14,7 @@ from linguafloat.workbench import AppDialog
 from linguafloat.model_picker import ModelSelector
 from linguafloat.provider_presets import presets_for
 from linguafloat.provider_tools import ProviderTask
-from linguafloat.api_compat import safe_text
+from linguafloat.api_compat import normalize_base_url, safe_text
 
 MODE_LABELS = [("未确定", ""), ("Responses API", "responses"), ("Chat Completions", "chat_completions"),
                ("Anthropic Messages", "anthropic"), ("Gemini generateContent", "gemini")]
@@ -23,23 +23,28 @@ APP_LABELS = {"codex": "Codex", "claude": "Claude Code", "claude-desktop": "Clau
 
 
 class ProviderPresetDialog(AppDialog):
-    """A local draft; only the explicit model-list action starts a request."""
+    """A local draft; fetching models or testing is always explicit."""
 
     def __init__(self, kind="custom", profiles=(), parent=None, *, confirmed_names=()):
         from linguafloat.config import create_provider_id
 
         super().__init__(parent)
-        self.kind = kind
         self.presets = presets_for(kind, profiles, confirmed_names=confirmed_names)
-        self._provider_id = create_provider_id(kind)
+        self.cloud_preset = self.presets[0] if kind.startswith("cloud:") else None
+        self.kind = kind = "cloud" if self.cloud_preset else kind
+        if kind == "cloud" and self.cloud_preset is None:
+            raise ValueError("请先选择官方 API 供应商。")
+        self._provider_id = create_provider_id(self.kind)
         self._thread_pool = QThreadPool.globalInstance()
         self._token = 0
         self._revision = 0
         self._pending = None
         self._model_task = None
         self._candidate = None
+        self._test_task = None
         titles = {"go": "OpenCode Go", "no_coding": "Now Coding", "custom": "自定义供应商"}
-        self.setWindowTitle("添加 " + titles[kind])
+        title = self.cloud_preset.name if self.cloud_preset else titles[kind]
+        self.setWindowTitle("添加 " + title)
         self.resize(640, 470)
         self.setMinimumWidth(420)
         layout = QVBoxLayout(self)
@@ -53,12 +58,12 @@ class ProviderPresetDialog(AppDialog):
         self.preset_combo.setMinimumContentsLength(12)
         self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for preset in self.presets:
-            self.preset_combo.addItem(preset.name + " · " + preset.base_url)
+            self.preset_combo.addItem(preset.name if kind == "cloud" else preset.name + " · " + preset.base_url)
         if len(self.presets) > 1:
-            form.addRow("本地配置", self.preset_combo)
+            form.addRow("供应商" if kind == "cloud" else "本地配置", self.preset_combo)
         else:
             self.preset_combo.hide()
-        self.name = QLineEdit("" if kind == "custom" else titles[kind])
+        self.name = QLineEdit("" if kind == "custom" else title)
         self.name.setAccessibleName("服务名称")
         self.address = QLineEdit()
         self.address.setAccessibleName("接口地址")
@@ -133,6 +138,10 @@ class ProviderPresetDialog(AppDialog):
         self.buttons.accepted.connect(self._confirm)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+        if kind == "cloud":
+            self.test_button = self.buttons.addButton("测试连接", QDialogButtonBox.ButtonRole.ActionRole)
+            self.test_button.setToolTip("发送一条简短翻译样例，可能产生供应商用量。")
+            self.test_button.clicked.connect(self._test_cloud_connection)
         for control in (self.name, self.address, self.key):
             control.textChanged.connect(self._changed)
         self.model.currentTextChanged.connect(self._changed)
@@ -141,8 +150,6 @@ class ProviderPresetDialog(AppDialog):
         self.preset_combo.currentIndexChanged.connect(self._apply_preset)
         if self.presets:
             self._apply_preset(0)
-        elif kind == "no_coding":
-            self.status.setText("未找到预设，请填写地址、模型并在高级设置中确认协议。")
 
     def _toggle_advanced(self, checked):
         self.advanced.setVisible(checked)
@@ -150,6 +157,13 @@ class ProviderPresetDialog(AppDialog):
 
     def _changed(self, *_):
         self._revision += 1
+        if self.kind == "cloud":
+            self._cancel_cloud_test()
+            self.status.clear()
+            recommendations = self._cloud_catalog() == "recommendations"
+            self.fetch_models_button.setText("查看推荐模型" if recommendations else "获取模型")
+            self.fetch_models_button.setToolTip("查看内置推荐；不是服务端列表" if recommendations else
+                                                "使用当前地址、协议和 API Key 获取模型列表")
 
     def _show_error(self, message):
         secret = self._candidate.secret if self._candidate is not None else ""
@@ -172,6 +186,8 @@ class ProviderPresetDialog(AppDialog):
 
     def clear_sensitive(self):
         self._cancel_models()
+        if self.kind == "cloud":
+            self._cancel_cloud_test()
         if self._candidate is not None:
             self._candidate.secret = ""
         self._candidate = None
@@ -196,22 +212,85 @@ class ProviderPresetDialog(AppDialog):
         self.model.clear()
         self.model.addItems(preset.models)
         self.model.setEditText(preset.model)
-        self.status.setText("已填入预设；具体模型权限以账号为准。" if preset.model else "请填写模型，或输入 API Key 后获取模型。")
+        self.status.clear()
+
+    def _is_cloud_endpoint(self):
+        if not self.cloud_preset or self.mode.currentData() != self.cloud_preset.api_mode:
+            return False
+        try:
+            return normalize_base_url(self.address.text().strip()) == self.cloud_preset.base_url
+        except ValueError:
+            return False
+
+    def _cloud_catalog(self):
+        return self.cloud_preset.model_catalog if self._is_cloud_endpoint() else ""
 
     def _profile(self, *, listing=False):
         from linguafloat.config import ProviderProfile, clean_models, validate_provider
 
+        model = self.model.currentText().strip()
+        thinking = (self.cloud_preset.thinking_mode if self._is_cloud_endpoint()
+                    and model == self.cloud_preset.model else "")
         profile = ProviderProfile(self._provider_id, self.name.text().strip(), self.address.text().strip(),
-            self.model.currentText().strip() or ("model-list" if listing else ""),
+            model or ("model-list" if listing else ""),
             self.mode.currentData() or "", env_key="", native_auth=self.native_auth.currentData(),
+            thinking_mode=thinking,
             models=clean_models([self.model.currentText(), *(self.model.itemText(i) for i in range(self.model.count()))]))
         validate_provider(profile)
         return profile
+
+    def _cancel_cloud_test(self):
+        task, self._test_task = self._test_task, None
+        if task is not None:
+            task.cancel()
+        self.test_button.setEnabled(True)
+
+    def _test_cloud_connection(self):
+        from linguafloat.cc_switch import _key_value
+
+        if self._test_task is not None or not self.test_button.isEnabled():
+            return
+        key = _key_value(self.key.text())
+        if not key:
+            self.status.setText("请先填写有效 API Key。")
+            return
+        try:
+            profile = self._profile()
+        except ValueError:
+            self._validation_failed()
+            return
+        self._token += 1
+        task = ProviderTask(self._token, profile, key, "connect")
+        self._test_task = task
+        self.test_button.setEnabled(False)
+        self.status.setText("正在测试连接…")
+        task.signals.finished.connect(self._cloud_test_finished)
+        try:
+            self._thread_pool.start(task)
+        except Exception:
+            self._cancel_cloud_test()
+            self.status.setText("无法启动连接测试，请重试。")
+
+    @Slot(int, object, str)
+    def _cloud_test_finished(self, token, result, error):
+        if self._test_task is None or token != self._test_task.token:
+            return
+        self._test_task = None
+        self.test_button.setEnabled(True)
+        if error:
+            self._show_error("连接失败：" + error)
+        else:
+            self.status.setText("连接成功，所选模型已返回样例译文。")
 
     def _fetch_models(self):
         from linguafloat.cc_switch import _key_value
 
         if self._pending is not None:
+            return
+        catalog = self._cloud_catalog()
+        if catalog == "recommendations":
+            self.status.setText("内置推荐模型，非服务端列表。")
+            self.model.showPopup()
             return
         key = _key_value(self.key.text())
         if not key:
@@ -227,7 +306,7 @@ class ProviderPresetDialog(AppDialog):
         self.fetch_models_button.setEnabled(False)
         self.cancel_models_button.show()
         self.status.setText("正在获取模型列表…")
-        task = ProviderTask(self._token, profile, key, "models")
+        task = ProviderTask(self._token, profile, key, "models", chat_models_only=catalog == "chat")
         self._model_task = task
         task.signals.finished.connect(self._models_finished)
         try:
@@ -292,6 +371,8 @@ class ProviderPresetDialog(AppDialog):
 
     def done(self, result):
         self._cancel_models()
+        if self.kind == "cloud":
+            self._cancel_cloud_test()
         if result != QDialog.DialogCode.Accepted:
             self.clear_sensitive()
         super().done(result)

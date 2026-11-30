@@ -40,3 +40,6 @@ LinguaFloat 的适用源码按 AGPL-3.0-only 分发。每个第三方组件保�
 打包的 RapidOCR 三个 ONNX 模型按 v3.9.2 default_models.yaml 校验，来源及 Apache 2.0 模型卡留存于 LICENSES/assets。PDF 处理时按需下载的 DocLayout ONNX 模型卡声明 Apache 2.0；布局代码的 AGPL 许可与权重分开记录。BabelDOC 字体/模型下载缓存不随此便携包再分发，首次 PDF 使用可能需要联网取得相应资源。不要将本机已下载缓存的总体积当作每位新用户的必需下载量。
 
 缺少单独 LICENSE 的上游 Python sdist（antlr4、ffmpy、gradio_client、Tencent SDK）补充了上游许可证文本。Qt 原生模块的匹配源归档、第三方声明与构建映射随对应源码包提供。对应源码包不包含开发 Git 历史、发布私钥、个人配置、论文、翻译结果或用户数据库。
+## 模型识别图标
+
+随包图标的出处、品牌使用限制和许可声明见 [LICENSES/model-icon-sources.md](LICENSES/model-icon-sources.md)。

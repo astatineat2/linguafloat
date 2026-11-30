@@ -14,7 +14,7 @@ from pathlib import Path
 
 from linguafloat.update_core import (UpdateError, atomic_json, check_archive, load_channel,
                                     parse_manifest, update_directory)
-from linguafloat.setup_gate import INCOMPLETE, clear_intent, offer_repair, verify_payload
+from linguafloat.setup_gate import INTENT, INCOMPLETE, clear_intent, offer_repair, ui_accepted, verify_payload
 
 
 def check_target_path(target: Path) -> None:
@@ -204,16 +204,20 @@ def rollback(directory: Path, state: dict, *, relaunch=True) -> None:
         launch_application(target)
 
 
-def install_setup(directory, target, archive, request, release, launch, health_timeout):
+def install_setup(directory, target, archive, request, release, launch, health_timeout, progress=None):
     state_path = directory / 'state.json'
     state = dict(phase='setup_running', target=str(target), version=release.version, nonce=request['nonce'])
     atomic_json(state_path, state)
     try:
-        result = subprocess.run([str(archive), '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+        if progress:
+            progress('installing')
+        result = subprocess.run([str(archive), '/VERYSILENT' if progress else '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
                                  '/SP-', '/NOCLOSEAPPLICATIONS', '/DIR=' + str(target),
                                  '/LOG=' + str(directory / 'setup.log')], cwd=directory)
         if result.returncode:
             raise UpdateError(f'Setup 未完成（返回码 {result.returncode}）。请在原目录修复，不要先卸载。')
+        if progress:
+            progress('verifying')
         check_setup_target(target, release.version)
         if (target / INCOMPLETE).exists():
             raise UpdateError('Setup 尚有未完成记录，不能启动程序。')
@@ -224,6 +228,8 @@ def install_setup(directory, target, archive, request, release, launch, health_t
     state['phase'] = 'setup_installed'
     atomic_json(state_path, state)
     try:
+        if progress:
+            progress('reopening')
         process = launch(target, directory)
         state['child_pid'] = process.pid
         deadline = time.monotonic() + health_timeout
@@ -240,7 +246,7 @@ def install_setup(directory, target, archive, request, release, launch, health_t
     raise UpdateError('安装已完成，但未能确认自动打开。请从开始菜单打开 LinguaFloat，无需重装。')
 
 
-def install(directory: Path, *, recover=False, launch=launch_application, health_timeout=60) -> None:
+def install(directory: Path, *, recover=False, launch=launch_application, health_timeout=60, progress=None) -> None:
     request = load_request(directory)
     target = Path(request["target"])
     with installation_lock(target):
@@ -264,9 +270,14 @@ def install(directory: Path, *, recover=False, launch=launch_application, health
             check_portable_folder(target)
         deadline = time.monotonic() + 180
         while process_alive(int(request["parent_pid"])):
+            if request.get('window_handoff') and not handoff_current(target, request['nonce']):
+                raise UpdateError('更新窗口交接已取消，当前安装未更改。')
             if time.monotonic() >= deadline:
                 raise UpdateError("等待主程序退出超时，当前安装未更改。")
             time.sleep(.25)
+        if request.get('window_handoff') and not (ui_accepted(directory, request['nonce'])
+                                                  and handoff_current(target, request['nonce'])):
+            raise UpdateError('未确认更新窗口交接，当前安装未更改。')
         if running_in(target):
             raise UpdateError("程序或文档后台仍在使用安装目录，请安全退出后重试。")
         if release.version == request["current"]:
@@ -277,12 +288,14 @@ def install(directory: Path, *, recover=False, launch=launch_application, health
         if (target / "VERSION.txt").read_text(encoding="utf-8").splitlines()[0] != f"LinguaFloat v{request['current']}":
             raise UpdateError("当前目录版本已变化，请重新检查更新。")
         archive = directory / ('Setup.exe' if release.setup else 'package.zip')
+        if progress:
+            progress('checking_package')
         check_archive(archive, release)
         if shutil.disk_usage(target.parent).free < release.unpacked_size + 128 * 1024**2:
             raise UpdateError("安装盘空间不足，当前程序未更改。")
         if release.setup:
             try:
-                install_setup(directory, target, archive, request, release, launch, health_timeout)
+                install_setup(directory, target, archive, request, release, launch, health_timeout, progress)
             finally:
                 clear_intent(target, request['nonce'])
             return
@@ -333,6 +346,13 @@ def install(directory: Path, *, recover=False, launch=launch_application, health
             raise
 
 
+def handoff_current(target: Path, nonce: str) -> bool:
+    try:
+        return json.loads((target / INTENT).read_text(encoding='utf-8')).get('nonce') == nonce
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def healthy(directory: Path, state: dict) -> bool:
     try:
         value = json.loads((directory / "healthy.json").read_text(encoding="utf-8"))
@@ -363,20 +383,18 @@ def pending_recovery(target: Path) -> Path | None:
     return None
 
 
-def main() -> int:
+def main(window_runner=None) -> int:
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--recover", action="store_true")
     args = parser.parse_args()
-    try:
-        install(args.job, recover=args.recover)
-        return 0
-    except Exception as exc:
+    request = {}
+
+    def record_failure(exc):
         try:
-            request = load_request(args.job)
             clear_intent(Path(request['target']), request['nonce'])
-        except (OSError, ValueError, TypeError, KeyError, UpdateError):
+        except (ValueError, TypeError, KeyError):
             pass
         message = str(exc) if isinstance(exc, (UpdateError, OSError)) else "更新助手遇到错误，旧版备份及恢复记录仍保留。"
         title = "LinguaFloat 更新未完成"
@@ -396,7 +414,17 @@ def main() -> int:
             atomic_json(args.job / "error.json", {"message": message})
         except OSError:
             pass
-        if os.name == "nt":
+        return title, message, state
+
+    try:
+        request = load_request(args.job)
+        if window_runner and os.name == 'nt' and not args.recover:
+            return window_runner(args.job, request, lambda progress: install(args.job, progress=progress), record_failure)
+        install(args.job, recover=args.recover)
+        return 0
+    except Exception as exc:
+        title, message, state = record_failure(exc)
+        if os.name == "nt" and not request.get('window_handoff'):
             if state.get('phase') == 'setup_failed':
                 offer_repair(Path(state['target']), state['version'], message)
             else:

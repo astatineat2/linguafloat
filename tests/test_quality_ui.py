@@ -30,7 +30,7 @@ def test_new_task_body_only_and_font_snapshot_after_explicit_ack(controller, tmp
     page.font_ack.setChecked(True)
     c.documents.start()
     job, _, _ = c.documents.queue[0]
-    assert job.workflow == 'body' and not job.translate_figures and job.translate_tables
+    assert job.workflow == 'body' and not job.translate_figures and not job.translate_tables
     assert job.chinese_font == 'simsun' and job.latin_font == 'times'
     page.chinese_font.setCurrentIndex(1)
     assert job.chinese_font == 'simsun'

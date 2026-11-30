@@ -35,13 +35,14 @@ class ProviderSignals(QObject):
 
 
 class ProviderTask(QRunnable):
-    def __init__(self, token, profile, key, operation):
+    def __init__(self, token, profile, key, operation, *, chat_models_only=False):
         super().__init__()
         self.token, self.profile, self.key, self.operation = token, copy.deepcopy(profile), key, operation
         self.signals = ProviderSignals()
         self._cancelled = Event()
         self._client_lock = Lock()
         self._client = None
+        self.chat_models_only = chat_models_only
 
     @property
     def cancelled(self):
@@ -81,9 +82,21 @@ class ProviderTask(QRunnable):
                         entries = payload.get("data", []) if self.profile.api_mode == "anthropic" else payload.get("models", [])
                         result = clean_models([item.get("id", item.get("name", "")).removeprefix("models/") for item in entries])
                     else:
-                        result = clean_models([item.id for item in client.models.list().data])
+                        options = {"extra_query": {"sub_type": "chat"}} if self.chat_models_only else {}
+                        result = clean_models([item.id for item in client.models.list(**options).data])
                 if not result:
                     error = "模型列表为空，可以手动填写服务商提供的模型名称。"
+            elif self.operation == "connect":
+                with OpenAI(api_key=key, base_url=normalize_base_url(self.profile.base_url),
+                            timeout=12, max_retries=0) as client:
+                    with self._client_lock:
+                        self._client = client
+                    if self.cancelled:
+                        return
+                    try:
+                        result = OpenAITranslator(key, self.profile, client=client).translate("Hello.")
+                    except TranslationError as exc:
+                        error = str(exc)
             else:
                 result = []
                 errors = []

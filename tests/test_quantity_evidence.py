@@ -35,6 +35,27 @@ def test_fragment_quantity_evidence(source,good,bad):
     assert _formula_fragment_problem(source,bad,[])
 
 
+@pytest.mark.parametrize('source,target', [
+    ('January 6, 2023', '2023\u5e741\u67086\u65e5'),
+    ('Published August 2,2024; 7 nm', '2024\u5e748\u67082\u65e5\uff1b7 nm'),
+    ('February 29, 2024', '29 February 2024'),
+])
+def test_complete_date_can_change_written_order(source, target):
+    from linguafloat.document_quantities import assess
+    assert assess(source, target) == ('', '')
+
+
+@pytest.mark.parametrize('source,target', [
+    ('January 6, 2023', '2023\u5e746\u67081\u65e5'),
+    ('29 February 2024', '29 February 2023'),
+    ('6 January 2023', '20230106'),
+    ('January 6, 2023; 7 nm', '2023\u5e741\u67086\u65e5; 7 mm'),
+    ('Dose 2 mg, model JAN2024', 'Dose 3 mg, model JAN2024'),
+])
+def test_complete_date_cannot_hide_changed_components_or_quantities(source, target):
+    assert _formula_fragment_problem(source, target, [])
+
+
 @pytest.mark.parametrize('source,good,bad', [
     ('3 times lower', '降至原来的三分之一', '降至原来的四分之一'),
     ('3 times lower', '降至原来的1/3', '增加到原来的三倍'),

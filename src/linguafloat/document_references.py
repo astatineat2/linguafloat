@@ -22,6 +22,23 @@ COMPACT_CITATION = re.compile(
     r"[^\W\d_][\w'\-]+\s+[A-Z]{1,3})*\s+(?:18|19|20)\d{2}\s+"
     r"(?:[A-Z][A-Za-z]*\.?\s+){2,10}\d{1,4}\s+(?:[A-Za-z]?\d{4,}|\d+[-\u2013]\d+)\.?\s*$")
 
+_YEAR = r"(?:18|19|20)\d{2}"
+_PAGES = r"(?:,\s*pp?\.\s*\d+(?:\s*[-\u2013\u2212]\s*\d+)?)?"
+_ONLINE_SUFFIX = r"(?:\s*(?:\[Online\]\.?(?:\s*Available:)?\s*)?(?:https?://|(?:doi\s*:\s*)?10\.\d{4,9}/)\S+)?"
+_TYPED_SOURCE = re.compile(
+    r"(?:\b(?:technical\s+report|tech\.\s*rep\.|report)\s+(?:no\.?\s*)?"
+    r"(?=[A-Z0-9./-]*\d)[A-Z0-9]+(?:[-./][A-Z0-9]+)*"
+    r"|\b(?:(?:[A-Z]{2}|U\.S\.|United States)\s+)?patent\s+(?:no\.?\s*)?"
+    r"(?:[A-Z]{1,2}\s*)?(?:\d{1,3}(?:,\d{3})+|\d{4,})(?:\s*[A-Z]\d?)?"
+    r"|\b(?:doctoral dissertation|ph\.?\s*d\.?\s+thesis|master['\u2019]?s thesis)\s*,\s*[^,]{3,120})"
+    rf"{_PAGES}\s*,\s*{_YEAR}\s*\.?{_ONLINE_SUFFIX}$", re.I)
+_CITED_TITLE = re.compile(r'[,;.]\s*["\u201c][^"\u201d]+["\u201d]\s*[,.;]?\s*$')
+_INSTITUTIONAL_AUTHOR = re.compile(
+    r"^[^,]{3,120}\b(?:University|Laboratory|Institute|Foundation|Department|Center|Centre|"
+    r"Accelerator|Agency|Council|Association|Ltd\.|Inc\.),\s*(?=[\"\u201c])", re.I)
+_DATED_ONLINE_SOURCE = re.compile(rf"\b{_YEAR}\s*\.?\s*(?:\[Online\]\.?(?:\s*Available:)?\s*)?https?://", re.I)
+_REPEATED_AUTHOR = re.compile(r"^(?:(?:[\u2013\u2014]\s*){1,3}|-{2,3})\s*[,;.]\s*")
+
 
 def _section_text(text):
     # A single publisher ornament, not arbitrary leading punctuation or words.
@@ -187,9 +204,19 @@ def _bibliographic_publication(text):
                 or ieee_publication or volume_year_pages or dated_source or dated_publisher)
 
 
+def _typed_publication(text):
+    # A mention of a patent or report in prose is not a publication suffix.
+    source = _TYPED_SOURCE.search(text)
+    return bool(source and _CITED_TITLE.search(text[:source.start()]))
+
+
 def _bibliographic_entry(text):
     """Independent author, date and publication evidence, including Unicode names."""
-    return bool(AUTHOR.match(text) and _bibliographic_publication(text) or COMPACT_CITATION.fullmatch(text)
+    personal_author = AUTHOR.match(text) or COMPACT_AUTHORS.match(text)
+    institution = _INSTITUTIONAL_AUTHOR.match(text)
+    return bool((personal_author or institution) and _typed_publication(text)
+                or institution and _DATED_ONLINE_SOURCE.search(text)
+                or AUTHOR.match(text) and _bibliographic_publication(text) or COMPACT_CITATION.fullmatch(text)
                 or COMPACT_AUTHORS.match(text) and (JOURNAL_LOCATOR.search(text) or re.search(
                     r'\b(?:University Press|Academic Press|Wiley|Springer|Elsevier);\s*(?:18|19|20)\d{2}\.\s*$', text)))
 
@@ -292,18 +319,32 @@ def _numbered_citation_evidence(texts, start=None, count=2):
         match = None if DOI.match(text.strip()) else NUMBER.match(text)
         if match:
             if current:
-                entries.append(" ".join(current))
+                entries.append((number, " ".join(current)))
                 if len(entries) == count:
                     break
-            if start is not None and int(next(g for g in match.groups() if g)) != len(entries) + start:
+            number = int(next(g for g in match.groups() if g))
+            if start is not None and number != len(entries) + start:
                 return False
             current = [LABEL.sub("", text, count=1)]
         elif current:
             current.append(text)
     else:
         if current:
-            entries.append(" ".join(current))
-    return len(entries) == count and all(_bibliographic_entry(text) for text in entries)
+            entries.append((number, " ".join(current)))
+    if len(entries) != count:
+        return False
+    previous = None
+    for number, text in entries:
+        if not _numbered_entry(text, number, previous):
+            return False
+        previous = number
+    return True
+
+
+def _numbered_entry(text, number, previous):
+    # A ditto mark borrows author evidence only from the confirmed preceding entry.
+    return (_bibliographic_entry(text) or previous == number - 1 and _REPEATED_AUTHOR.match(text)
+            and (_typed_publication(text) or _bibliographic_publication(text)))
 
 
 def _citation_lines(rows):
@@ -311,20 +352,42 @@ def _citation_lines(rows):
             else r['text'] for r in rows if r.get('horizontal', True)]
 
 
+def _citation_rows_without_folio(rows, page):
+    # A centered, detached folio is not the final token of a publication.
+    width, height = page.rect.width, page.rect.height
+    last = max(rows, key=lambda r: r['box'][1], default=None)
+    if last is None:
+        return rows
+    x0, top, x1, _ = last['box']
+    if (not re.fullmatch(r'\d{1,4}', last['text'].strip()) or top < height * .8
+            or abs((x0 + x1) / 2 - width / 2) > 3):
+        return rows
+    previous = max((r['box'][3] for r in rows if r is not last), default=top)
+    if top - previous < max(15, last['size'] * 2):
+        return rows
+    return [r for r in rows if r is not last]
+
+
 def _numbered_body_after_citations(rows):
     """An independent numbered block after real citations is not necessarily a citation."""
     starts = [i for i, row in enumerate(rows) if _reference_number(row) is not None]
     seen = False
+    previous = None
     for start, stop in zip(starts, starts[1:] + [len(rows)]):
         row = rows[start]
-        texts = _citation_lines(rows[start:stop])
-        if _numbered_citation_evidence(texts, count=1):
+        text = " ".join(_citation_lines(rows[start:stop]))
+        clean = LABEL.sub('', text, count=1).strip()
+        number = _reference_number(row)
+        if _numbered_entry(clean, number, previous):
             seen = True
-        elif seen and row.get('horizontal', True) and not _bibliographic_publication(' '.join(texts)):
+            previous = number
+            continue
+        previous = None
+        if seen and row.get('horizontal', True) and not _bibliographic_publication(text):
             entry = LABEL.sub('', row.get('citation_text', row['text']), count=1).strip()
             # A book without a locator can sit between confirmed references.
             # Require the independently confirmed next item before bridging it.
-            title = COMPACT_AUTHORS.sub('', LABEL.sub('', ' '.join(texts).strip(), count=1), count=1)
+            title = COMPACT_AUTHORS.sub('', clean, count=1)
             book_title = re.fullmatch(r"[A-Z][\w'’ -]{2,70}:\s+[A-Z][\w'’ -]{3,85}\.", title)
             bridge = (book_title and COMPACT_AUTHORS.match(entry) and stop < len(rows)
                       and _reference_number(rows[stop]) == _reference_number(row) + 1
@@ -830,7 +893,7 @@ def _pdf_start(source, control, emit):
                 r for r in following_rows if r.get('horizontal') and r.get('confidence', 0) >= .95
                 and _bibliographic_entry(r['text'].strip())]
             evidence_rows = following_rows if scanned else _join_numbered_publication_lines(following_rows, None)
-            following = _citation_lines(evidence_rows)
+            following = _citation_lines(evidence_rows if scanned else _citation_rows_without_folio(evidence_rows, page))
             numbered = _numbered_citation_evidence(following)
             # Only use the next page or column to complete an evidenced start.
             if not numbered and top > page.rect.height * .7 and _numbered_citation_evidence(following, count=1):
@@ -1055,7 +1118,18 @@ def _reference_section_end(row, lines, page, split, scanned):
         anchor = max(anchors, key=lambda r: r["box"][1])
         if (x0 - anchor["box"][0] > max(3, row.get("size", 0) * .7)
                 and y0 - closest["box"][3] <= max(8, (y1 - y0) * .9)):
-            return False  # An indented, even bold, annotation belongs to its citation.
+            # An actual section may start at the hanging indent. In that case
+            # require a standalone label, a new heading style, and aligned prose.
+            if (scanned or not AFTER_REFERENCES.fullmatch(text) or not row.get('bold')
+                    or row['size'] < closest['size'] * 1.15
+                    or y0 - closest['box'][3] < closest['size'] * .55):
+                return False
+            following = min((r for r in lines if r['box'][1] >= y1 and abs(r['box'][0] - x0) <= 3),
+                            key=lambda r: r['box'][1], default=None)
+            return bool(following and not following.get('bold') and len(following['text']) > 25
+                        and _reference_number(following) is None
+                        and following['box'][1] - y1 <= following['size'] * 2
+                        and row['size'] >= following['size'] * 1.15)
     return bool(row.get("bold") and not closest.get("bold")
                 or row.get("size", 0) > closest.get("size", float("inf")) * 1.1
                 or y0 - closest["box"][3] > max(8, (y1 - y0) * .9))
@@ -1176,7 +1250,7 @@ def pdf_boundary(source, control, emit):
         prefix = lines[:lines.index(end)] if end else lines
         inside = [r for r in prefix if r['horizontal'] and not is_heading(r['text'])
                   and any(b[0] <= r['box'][0] < b[2] and b[1] <= r['box'][1] < b[3] for b in boxes)]
-        numbered_body = _numbered_body_after_citations(inside)
+        numbered_body = _numbered_body_after_citations(inside if scanned else _citation_rows_without_folio(inside, page))
         if numbered_body is not None:
             end = numbered_body
             prefix = lines[:lines.index(end)]

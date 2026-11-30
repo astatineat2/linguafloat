@@ -15,7 +15,7 @@ from test_credentials_ui import application
 def test_navigation_keeps_page_indexes_and_compacts(application):
     w = MainWindow(AppSettings(), "missing")
     w.show()
-    for width, rail in ((1060, 192), (860, 68)):
+    for width, rail in ((1060, 216), (860, 68)):
         w.resize(width, 620)
         application.processEvents()
         assert w.workbench.rail.width() == rail
@@ -24,8 +24,9 @@ def test_navigation_keeps_page_indexes_and_compacts(application):
         for i in range(4):
             w.workbench.navigation.setCurrentRow(i)
             assert w.pages.currentIndex() == i
+            assert w.workbench.location.text() == w.pages.tabText(i)
         assert w.pages.currentWidget() is w.latex
-        assert w.workbench.navigation.item(3).toolTip() == '转为 LaTeX'
+        assert w.workbench.navigation.item(3).toolTip() == '转为 LaTeX（测试中）'
         assert not w.activity.isVisible()
         assert application.activeModalWidget() is prior_modal
         assert not any(b.text() == '转为 LaTeX' for b in w.documents.findChildren(QPushButton))

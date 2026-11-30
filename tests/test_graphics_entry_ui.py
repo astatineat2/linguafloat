@@ -30,7 +30,7 @@ def test_graphics_disabled_without_eligible_body_and_lives_in_footer(controller)
     c, _, _ = controller
     page = c.window.documents
     assert not page.graphics_button.isEnabled()
-    assert page.graphics_button.text() == '图表翻译'
+    assert page.graphics_button.text() == '图表翻译（测试中）'
     assert page.graphics_button.parentWidget() is page.start_button.parentWidget()
     page.set_busy(True)
     assert not page.graphics_button.isEnabled()

@@ -76,6 +76,106 @@ def stationary_axis_label(page, area, box):
     return False
 
 
+def plot_legend_rows(page, area, lines):
+    """Require aligned full labels paired with short, repeated line swatches."""
+    import numpy as np
+    import pymupdf as f
+
+    bounds = f.Rect(area['box'])
+    eligible = [(line['text'], f.Rect(line['box']), line.get('confidence', 0)) for line in lines
+                if not line.get('rotation')
+                and re.fullmatch(r'[A-Za-z][A-Za-z \-/]{1,45} [A-Z0-9]{1,3}', line['text'])]
+    for _, anchor, _ in eligible:
+        rows = [(text, b, score) for text, b, score in eligible if abs(b.x0-anchor.x0) <= 3]
+        # Uncertain text can belong to a measured legend without being eligible for translation.
+        if len(rows) < 3 or sum(score >= .96 for _, _, score in rows) < 2 or len({row[0] for row in rows}) != len(rows):
+            continue
+        rows.sort(key=lambda row: row[1].y0)
+        centers = [(b.y0+b.y1)/2 for _, b, _ in rows]
+        steps = [b-a for a, b in zip(centers, centers[1:])]
+        if min(steps) < 5 or max(steps) > 1.4*min(steps):
+            continue
+        swatches = []
+        for _, box, _ in rows:
+            y = (box.y0+box.y1)/2
+            lane = f.Rect(box.x0-34, y-3, box.x0-2, y+3) & bounds
+            if lane.width < 14:
+                break
+            pix = page.get_pixmap(matrix=f.Matrix(4,4), clip=lane, colorspace=f.csRGB)
+            rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+            ink = rgb.min(axis=2)<190
+            index = ink.sum(axis=1).argmax()
+            xs = np.flatnonzero(ink[index])
+            if len(xs) < 25 or xs[-1]-xs[0] < 36 or np.count_nonzero(ink.sum(axis=1)>20)>8:
+                break
+            colors = rgb[index, xs].astype(int)
+            swatches.append(((pix.x+xs[-1])/4, np.any(colors.max(axis=1)-colors.min(axis=1)>40)))
+        if len(swatches)==len(rows) and sum(color for _, color in swatches)>=2:
+            edges = [x for x, _ in swatches]
+            if max(edges)-min(edges) <= 4:
+                return {text for text, _, _ in rows}
+    return set()
+
+
+def place_plot_legend(source, target, area, records, resolver, *, independent=False):
+    """Use genuinely empty page space without moving the figure or its keys."""
+    import pymupdf as f
+    from linguafloat.document_fonts import FontPolicyError
+
+    if not records or not resolver or target.rect != source.rect:
+        return False
+    bounds = f.Rect(area['box'])
+    size, height = 8, 11
+    boxes = [f.Rect(bounds.x1+6, bounds.y0, source.rect.x1-9, bounds.y1),
+             f.Rect(9, bounds.y0, bounds.x0-6, bounds.y1)]
+    remaining = sorted(records, key=lambda r: (r['box'][1], r['box'][0]))
+    planned = []
+    try:
+        for lane in boxes:
+            if lane.width < 76:
+                continue
+            ready, y = [], lane.y0+size+2
+            for record in remaining:
+                text = f"{record['source_line']}: {record['translation']}"
+                metrics = GraphicFontMetrics(resolver, text)
+                lines = wrapped_lines(text, metrics, size, lane.width-4, intact_literals=True)
+                end = y + len(lines)*height+4
+                if (not lines or max(metrics.text_length(t, size) for t in lines) > lane.width-4
+                        or end > lane.y1):
+                    if independent:
+                        continue
+                    break
+                used = f.Rect(lane.x0, y-size-2, lane.x1, end)
+                if any(min(p.get_pixmap(clip=used, matrix=f.Matrix(3,3), colorspace=f.csGRAY).samples) < 249
+                       for p in (source, target)):
+                    break
+                ready.append((record, lines, y))
+                y = end
+            if not ready or (not independent and len(ready) != len(records)):
+                continue
+            planned.extend((lane, record, lines, y) for record, lines, y in ready)
+            placed = {id(record) for record, _, _ in ready}
+            remaining = [record for record in remaining if id(record) not in placed]
+            if not remaining:
+                break
+        if not planned:
+            return False
+        with f.open() as buffer:
+            canvas = buffer.new_page(width=target.rect.width, height=target.rect.height)
+            for lane, _, lines, y in planned:
+                for i, line in enumerate(lines):
+                    resolver.draw_line(canvas, (lane.x0+2, y+i*height), line, fontsize=size)
+            target.show_pdf_page(target.rect, buffer, 0)
+        for lane, record, lines, y in planned:
+            record.update(status='legend', legend_box=[lane.x0,y-size,lane.x1,y+len(lines)*height],
+                          reason='译文列于原图旁，与完整原标签对照；未擦除底图。' if independent else
+                          '译文列于原图旁，按完整原标签对应曲线；未改动图例线型和数据。')
+        return True
+    except FontPolicyError:
+        return False
+    return False
+
+
 def native_grid_cells(page, area):
     """Read vector grid cells with the existing PDF engine, not OCR row bands.
 
@@ -88,6 +188,8 @@ def native_grid_cells(page, area):
     words = visible_native_words(page, bounds)
     if not words:
         return []
+    if area.get('evidence') == 'native-vertical-table-rules':
+        return [c for box, grid in vertical_rule_grids(page, words) if bounds.contains(box) for c in grid]
     cells, headers = [], []
     for grid, table in enumerate(page.find_tables(clip=bounds, strategy='lines').tables):
         extended = three_line_cells(page, area, words, [table])
@@ -274,6 +376,73 @@ def three_line_cells(page, area, words, headers):
     return []
 
 
+def vertical_rule_grids(page, words, drawings=None):
+    """Use coextensive vector rules and occupied cells, never gaps alone."""
+    import pymupdf as f
+    if not words or page.rotation:
+        return []
+    height = median(w[3] - w[1] for w in words)
+    if height <= 0:
+        return []
+    parallels = {}
+    for path in page.get_drawings() if drawings is None else drawings:
+        for item in path['items']:
+            if item[0] != 'l':
+                continue
+            a, b = item[1:]
+            if abs(a.x-b.x) > .25 or abs(a.y-b.y) < height*.65:
+                continue
+            ends = tuple(round(v, 1) for v in sorted((a.y, b.y)))
+            parallels.setdefault(ends, set()).add(round((a.x+b.x)/2, 1))
+    runs = []
+    for (y0, y1), rules in sorted(parallels.items()):
+        xs = sorted(rules)
+        if len(xs) < 3 or min(b-a for a, b in zip(xs, xs[1:])) < height:
+            continue
+        if runs and runs[-1][0] == xs and abs(runs[-1][1][-1]-y0) <= .5:
+            edges = runs[-1][1]
+            edges[-1] = (edges[-1]+y0)/2
+            edges.append(y1)
+        else:
+            runs.append((xs, [y0, y1]))
+    result = []
+    for xs, edges in runs:
+        box = f.Rect(xs[0], edges[0], xs[-1], edges[-1])
+        native = [w for w in words if box.contains(((w[0]+w[2])/2, (w[1]+w[3])/2))]
+        if not native or any(w[0] < box.x0-.5 or w[2] > box.x1+.5 or
+                             any(w[0]+.5 < x < w[2]-.5 for x in xs[1:-1]) for w in native):
+            continue
+        if len(edges) == 2:
+            # Continuous vertical rules: accept only distinct, corroborated
+            # single-line rows. Wrapped/ambiguous rows require more evidence.
+            bands = []
+            for w in sorted(native, key=lambda w:(w[1]+w[3])/2):
+                cy = (w[1]+w[3])/2
+                if bands and cy-bands[-1][0] <= height*.4:
+                    bands[-1][1].append(w)
+                else:
+                    bands.append((cy, [w]))
+            if any(b-a < height*.8 for (a, _), (b, _) in zip(bands, bands[1:])):
+                continue
+            edges = [box.y0, *[(a+b)/2 for (a, _), (b, _) in zip(bands, bands[1:])], box.y1]
+        if len(edges) < 4:
+            continue
+        cells = []
+        for row, (top, bottom) in enumerate(zip(edges, edges[1:]), 1):
+            members = [w for w in native if top <= (w[1]+w[3])/2 < bottom]
+            occupied = 0
+            for col, (left, right) in enumerate(zip(xs, xs[1:]), 1):
+                tokens = [w[4] for w in members if left <= (w[0]+w[2])/2 < right]
+                occupied += bool(tokens)
+                cells.append(dict(box=[left, top, right, bottom], row=row, column=col, grid=len(result),
+                                  native_reliable=bool(tokens) and all('\ufffd' not in t and t.isprintable() for t in tokens)))
+            if occupied < 2:
+                break
+        else:
+            result.append((box, cells))
+    return result
+
+
 def native_table_regions(page):
     """Recover populated vector tables the area model omitted.
 
@@ -302,6 +471,15 @@ def native_table_regions(page):
             continue
         result.append(dict(kind='table', box=list(box), coordinates='top-left',
                            confidence=1, evidence='native-table-rules'))
+    for box, _ in vertical_rule_grids(page, words, drawings):
+        overlapping = [r for r in result if f.Rect(r['box']).intersects(box)]
+        if not overlapping:
+            result.append(dict(kind='table', box=list(box), coordinates='top-left',
+                               confidence=1, evidence='native-vertical-table-rules'))
+        elif len(overlapping) == 1 and all(abs(a-b) <= 1 for a, b in zip(overlapping[0]['box'], box)):
+            # A horizontal header rule can make a fully detected area expose
+            # only its header cells. Keep the area, use the measured full grid.
+            overlapping[0]['evidence'] = 'native-vertical-table-rules'
     for cap in words:
         if cap[4].lower() != 'table' or not any(re.fullmatch(r'\d+[.:]?',w[4]) and
                 0 <= w[0]-cap[2] < 12 and abs(w[1]-cap[1]) < 3 for w in words):
@@ -339,13 +517,17 @@ def native_cell_layout(page, area):
             entry = next((c for c in area.get('cells', [])
                           if c.get('evidence') == 'native-rules-and-gutters'
                           and all(f.Rect(c['box']).contains((w.tl+w.br)/2) for w in own)), None)
-        if region.get('prose_cell'):
+        if region.get('prose_cell') or region.get('whole_description'):
             # Discovery assigned each word by its center. Ascenders and
             # descenders can straddle the midpoint between adjacent rows.
             entry = next((c for c in area.get('cells', [])
-                          if c['box'] == region['cell_box'] and c.get('prose_cell')), None)
+                          if c['box'] == region['cell_box'] and
+                          (c.get('prose_cell') or c.get('whole_description'))), None)
             if entry:
-                result[region['id']] = dict(layout_box=list(f.Rect(entry['box'])+(1,1,-1,-1)),
+                # Short ruled rows still need room for full font metrics. The
+                # final pixel check independently protects the rule and neighbors.
+                inset = .65 if region.get('whole_description') else 1
+                result[region['id']] = dict(layout_box=list(f.Rect(entry['box'])+(1,inset,-1,-inset)),
                     cell_box=entry['box'], row=entry['row'], column=entry['column'],
                     geometry='table-rules', native_cell=True)
                 continue
@@ -614,11 +796,16 @@ def plan_area(page, area):
                 r['layout_box'] = list(lane)
         is_y=r.get('rotation') in (90, 270)
         # Axis candidates must lie outside the plot, not among legends/ticks.
-        is_x=bool(plot and b.y0>plot.y1 and b.width>b.height*2)
+        is_x=bool((plot and b.y0>plot.y1 and b.width>b.height*2) or r.get('axis_literal') and not is_y)
         if is_y or is_x:
             if plot is None:
                 if is_y and stationary_axis_label(page, area, b):
                     r.update(geometry='axis-in-place', group=area['id']+'-'+r['id'], layout_box=list(b))
+                    if r.get('axis_literal'):
+                        r['axis'] = 'y'
+                    continue
+                if is_x and r.get('axis_literal'):
+                    r.update(axis='x', geometry='axis-in-place', group=area['id']+'-'+r['id'])
                     continue
                 # In a multipanel figure a reliable local label need not move
                 # to a guessed axis. Use its measured blank lane in place.
@@ -647,7 +834,7 @@ def plan_area(page, area):
                     if aligned and adjacent:
                         suffixes.append(wb)
             suffix=None
-            if suffixes:
+            if suffixes and not r.get('axis_literal'):
                 suffix=suffixes[0]
                 for wb in suffixes[1:]:suffix |= wb
                 # Include only a tightly bounded run next to the name.
@@ -667,12 +854,16 @@ def plan_area(page, area):
     return regions
 
 
-def wrapped_lines(text,font,size,width):
+def wrapped_lines(text,font,size,width, *, intact_literals=False):
     """Unicode wrapping; prefer whitespace, never drop characters."""
     lines=[]
     for paragraph in text.splitlines() or ['']:
         current=''
-        for char in paragraph:
+        tokens = paragraph
+        if intact_literals:
+            import re
+            tokens = re.findall(r'\([^()\s]+\)|\uff08[^\uff08\uff09\s]+\uff09|[!-~]+|.', paragraph)
+        for char in tokens:
             if current and font.text_length(current+char,fontsize=size)>width:
                 cut=current.rfind(' ')
                 if cut>0 and not char.isspace():
@@ -784,9 +975,10 @@ def compose_native_headers(source, area, prepared, records):
     from linguafloat.document_graphics import glyph_patch
     if area['kind'] != 'table':
         return prepared
-    headers = [c for c in area.get('cells', []) if (c['row'] == 1 or c.get('prose_cell')) and c['native_reliable']]
+    headers = [c for c in area.get('cells', []) if not c.get('whole_description')
+               and (c['row'] == 1 or c.get('prose_cell')) and c['native_reliable']]
     eligible = [e for e in prepared if (e[0].get('row') == 1 or e[0].get('prose_cell')) and e[0].get('native_cell')
-                and e[0].get('source') == 'native' and not e[0].get('rotation')]
+                and e[0].get('source') == 'native' and not e[0].get('rotation') and not e[0].get('whole_description')]
     rejected = set()
     for cell in headers:
         bounds = f.Rect(cell['box'])
@@ -1105,7 +1297,10 @@ def fit_label(page,region,text,target,control,size,source=None):
     sh=(suffix.width if rotated else suffix.height) if suffix else 0
     gap=size*.35 if suffix else 0
     axis=bool(region.get('axis'))
-    lines=[text] if axis else wrapped_lines(text,font,size,width)
+    lines=[text] if axis else wrapped_lines(text,font,size,width, intact_literals=region.get('whole_description'))
+    baseline = region.get('source_baseline')
+    anchored = (not rotated and source is not None and len(lines)==1 and baseline is not None
+                and region.get('row') and not region.get('cell_box') and box.y0 < baseline < box.y1)
     line_height=size*1.12
     ink_height=size  # CJK glyph body, with consistent baselines across each row.
     if resolver is not None:
@@ -1113,7 +1308,8 @@ def fit_label(page,region,text,target,control,size,source=None):
         ink_height = (font.ascender-font.descender)*size+top+bottom
         line_height = max(line_height, ink_height)
     total_height=(len(lines)-1)*line_height+ink_height
-    if not lines or max(font.text_length(s,fontsize=size) for s in lines)+sw+gap>width or max(total_height,sh)>height+.25:
+    if (not lines or max(font.text_length(s,fontsize=size) for s in lines)+sw+gap>width
+            or not anchored and max(total_height,sh)>height+.25):
         region['_fit_failure']=f'可用区域 {width:.1f}×{height:.1f}pt 放不下完整译文（已尝试换行和统一 {size:g}pt 字号）；需检查单元格/轴标题边界。'
         return None
     region.pop('_fit_failure',None)
@@ -1131,6 +1327,8 @@ def fit_label(page,region,text,target,control,size,source=None):
         y=10+offset+size*.88
         if resolver is not None:
             y=10+offset+font.ascender*size+top
+        if anchored:
+            y=10+baseline-box.y0
         for i,line in enumerate(lines):
             if region.get('header_cell'):
                 x=10+(width-font.text_length(line,fontsize=size))/2
@@ -1139,6 +1337,16 @@ def fit_label(page,region,text,target,control,size,source=None):
             else:
                 resolver.draw_line(p, (x+left, y+i*line_height), line, fontsize=size,
                                    bold=font.bold, italic=font.italic, color=(.12,.12,.12))
+        if anchored:
+            # Check painted glyphs at the measured baseline, not a font's
+            # maximum metrics for scripts unused in this particular cell.
+            pix = p.get_pixmap(matrix=f.Matrix(4,4), colorspace=f.csGRAY)
+            import numpy as np
+            yy, xx = np.where(np.frombuffer(pix.samples, np.uint8).reshape(pix.height,pix.width) < 210)
+            if (not len(xx) or xx.min() < 40 or yy.min() < 40 or
+                    xx.max()+1 > 4*(10+width)+1 or yy.max()+1 > 4*(10+height)+1):
+                region['_fit_failure'] = '统一基线上的实际字形超出安全行带。'
+                return None
         if suffix:
             sx=x+font.text_length(text,fontsize=size)+gap
             dest=f.Rect(sx,10+(height-sh)/2,sx+sw,10+(height+sh)/2)

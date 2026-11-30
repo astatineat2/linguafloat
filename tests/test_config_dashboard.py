@@ -44,6 +44,42 @@ def test_cards_navigation_and_data_fit(application, size):
     w.allow_close(); w.close()
 
 
+def test_cards_only_show_actionable_or_active_status(controller):
+    c, _, _ = controller
+    dashboard = c.window.dashboard
+    dashboard.set_credentials({"test": "present", "second": "present"})
+    assert dashboard.cards["test"].findChild(QLabel, "cardStatus").text() == "当前使用"
+    assert dashboard.cards["second"].findChild(QLabel, "cardStatus") is None
+
+    dashboard.set_credentials({"second": "missing"})
+    assert dashboard.cards["second"].findChild(QLabel, "cardStatus").text() == "待补全"
+
+
+@pytest.mark.parametrize("size", [(860, 620), (1060, 840)])
+def test_card_actions_line_up_with_or_without_status(application, size):
+    profiles = [ProviderProfile(str(i), name, "https://example.test/v1", "model")
+                for i, name in enumerate(("Active", "Ready", "Missing"))]
+    window = MainWindow(AppSettings(providers=profiles, active_provider="0"), "stored")
+    window.resize(*size)
+    window.pages.setCurrentIndex(1)
+    window.show()
+    try:
+        dashboard = window.dashboard
+        dashboard.set_credentials({"0": "present", "1": "present", "2": "missing"})
+        application.processEvents()
+        buttons = [card.findChild(QPushButton) for card in dashboard.cards.values()]
+        positions = [button.mapTo(button.parentWidget(), QPoint()) for button in buttons]
+        assert positions == [positions[0]] * len(profiles)
+        assert positions[0].y() > dashboard.cards["0"].height() // 2
+        assert len({button.size().toTuple() for button in buttons}) == 1
+        for button in buttons:
+            assert button.width() >= 108
+            assert button.width() - button.fontMetrics().horizontalAdvance(button.text()) >= 36
+    finally:
+        window.allow_close()
+        window.close()
+
+
 def test_browsing_editing_not_activation_and_key_hidden(controller, application):
     c, secrets, store=controller; w=c.window; d=w.dashboard
     w.show(); w.pages.setCurrentIndex(1); application.processEvents()

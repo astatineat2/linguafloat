@@ -392,7 +392,7 @@ class DocumentPage(QWidget):
         self.copy_details.clicked.connect(self.copy_report)
         details_actions.addWidget(self.expand_details)
         details_actions.addStretch()
-        self.graphics_button = QPushButton("图表翻译")
+        self.graphics_button = QPushButton("图表翻译（测试中）")
         self.graphics_button.setIcon(qta.icon("mdi6.chart-box-outline"))
         self.graphics_button.setToolTip("从正文结果选择任务，按需补译图内文字和独立表格。")
         self.graphics_button.clicked.connect(self.request_graphics)

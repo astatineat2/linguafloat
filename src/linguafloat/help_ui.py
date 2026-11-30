@@ -25,57 +25,25 @@ from linguafloat.update_core import (UpdateError, atomic_json, check_latest, dow
                                     load_channel, parse_manifest, update_directory)
 
 
-GUIDE = """
-<h2>开始使用 LinguaFloat</h2>
-<p>运行 Windows x64 Setup 安装程序，再从开始菜单打开 LinguaFloat。以后从“帮助与更新”更新；卸载时先退出程序，再点击开始菜单里的“卸载 LinguaFloat”。无需安装 Python。</p>
-<h3>1 · 添加翻译服务</h3>
-<p>首次启动可在“配置翻译服务”单页选择服务、填写 API Key 和模型，点击“完成并保存”后启用；
-也可“跳过，稍后配置”，后续从“配置设置 → 添加供应商”继续添加。保存和跳过后不会再次自动弹出。</p>
-<p>打开“配置设置 → 添加供应商 → 自定义”，填写供应商、接口地址、API Key、模型，并按供应商文档选择
-Responses、Chat Completions、Anthropic Messages 或 Gemini generateContent。保存后，在卡片或“功能设置”明确启用该配置。</p>
-<p>配置页直接显示全部供应商卡片，可搜索名称、地址和模型。右上方“数据管理”与“添加供应商”并排，数据管理页可返回全部配置。
-点击“数据管理 → 选择 SQL 文件”，一次导入文件中全部类别的兼容配置，无需逐条勾选。
-重复项跳过，缺失项在结果详情中点击“补全”。本机配置直接读取入口已移除，使用 CC Switch 导出的 SQL 文件交换。
-导入不自动启用，不测试连接。网页登录、托管凭据或不支持的协议会明确说明限制。</p>
-<p>“导出 SQL 备份”仅包含兼容供应商和必要结构，目标格式为 CC Switch SQL。
-目标端会替换整库，请先备份。默认不包含密钥，主动勾选“包含 API Key”才写入明文密钥。
-官方程序隔离恢复尚未实测。OpenCode 官方模型服务可从“添加供应商”菜单配置。</p>
-<p>点击“测试连接”会发送一次真实短文本请求，可能产生 API 费用。首次启动不会自动测试、
-翻译或上传文件。请确认供应商的隐私政策。</p>
-<h3>2 · 选择翻译方式</h3>
-<p>快捷键框点击后直接按组合键录入，Esc 取消，录入后点击底部“保存功能设置”。冲突会显示原因，不替换旧快捷键。
-区域框四角与四边中点缩放，其余绿色边框拖动平移；点击浮窗“移动识别区域”可在框内拖动。
-框选稳定约 1 秒后开始 OCR；译文分段显示。浮窗计时图标可调整识别与翻译最短间隔，设置同步到主界面。
-首次 OCR 初始化和供应商响应仍需时间；分段请求可能比整段请求增加提示词开销。</p>
-<p><b>选中翻译：</b>选中文字后按 Ctrl+Alt+T，或使用右键翻译入口。<br>
-<b>输入翻译：</b>默认快捷键 Ctrl+Alt+Y，可在功能设置修改。<br>
-<b>区域翻译：</b>选择屏幕区域，本地 OCR 后发送文字翻译；可暂停、继续、移动和缩放。
-游戏模式仅保留区域翻译。<br>
-<b>文件翻译：</b>添加 PDF、Word 或 PPTX，选择输出目录和输出选项，再开始。
-文件翻译跟随当前供应商及模型；已启动任务保留原配置快照。
-保留版式 PDF 首次翻译正文和独立题注；图片与表格内部保留原文。完成后使用“图表翻译”按需补译并另存。
-图片结果编号另存，不覆盖正文或旧结果。旧任务未译表格不会因图片补译而自动处理。</p>
-<h3>3 · PDF 与 OCR 资源</h3>
-<p>屏幕 OCR 模型随完整包提供。首次 PDF 处理可能需要联网下载缺失的布局模型、字体等资源，
-具体大小取决于本机缺失项。资源下载与翻译 API 计费是两件事；下载资源本身不调用翻译模型。
-遇到下载失败请检查网络或代理，不要删除原文件。PDF 默认保留版式；不会自动改成阅读版。</p>
-<h3>设置、密钥与结果</h3>
-<p>设置：<code>%APPDATA%\\LinguaFloat\\config.json</code><br>
-任务与缓存：<code>%APPDATA%\\LinguaFloat\\documents</code><br>
-PDF 资源：<code>%USERPROFILE%\\.cache\\babeldoc</code><br>
-API Key 使用 Windows 凭据管理器或指定的环境变量，不放进软件发布包。
-输出文件保存在你选择的目录。移动软件目录不会迁移密钥；换电脑通常需重新配置。</p>
-<h3>常见问题</h3>
-<p><b>快捷键无效：</b>检查是否被其他程序占用，并查看监听错误。<br>
-<b>API 调用失败：</b>核对地址、接口模式、模型权限和账户余额；具体错误显示在界面中。<br>
-<b>无法保存：</b>选择当前用户可写的输出目录。<br>
-<b>OCR 或 PDF 资源缺失：</b>检查安装是否完整及资源下载网络。<br>
-<b>系统提示未知发布者：</b>当前版本未做 Windows 程序签名，请从项目正式发布页下载并核对校验值；
-不需要关闭安全软件。</p>
-<h3>更新</h3>
-<p>默认每天首次启动检查公开稳定版，可关闭。检查只访问 GitHub 发布信息，不上传文件、配置或密钥。
-点击“立即更新”后下载并校验完整包，等待任务安全结束，再自动安装并重启。更新失败会尝试回退。</p>
-"""
+def load_guide(browser: QTextBrowser):
+    frozen = getattr(sys, "frozen", False)
+    root = Path(sys.executable).parent if frozen else Path(__file__).resolve().parents[2]
+    guide_dir = root / ("help" if frozen else "docs/public")
+    base_url = QUrl.fromLocalFile(guide_dir.as_posix() + "/")
+    try:
+        markdown = (guide_dir / "首次使用指南.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        markdown = "# 开始使用 LinguaFloat\n\n无法读取本地指南。请检查安装目录中的 `help` 文件夹，或使用完整安装包修复。"
+
+    def local_link(name):
+        return bytes(QUrl.fromLocalFile(str(root / name)).toEncoded()).decode("ascii")
+
+    browser.document().setBaseUrl(base_url)
+    browser.setMarkdown(markdown + "\n\nLinguaFloat：AGPL-3.0-only，可依许可再分发，无担保。"
+                        f"[许可证]({local_link('LICENSE')}) · [开源致谢与第三方声明]({local_link('THIRD_PARTY_NOTICES.md')}) · "
+                        "[公开版本对应源码](https://github.com/astatineat2/linguafloat-releases/releases)")
+    browser.setOpenLinks(False)
+    browser.anchorClicked.connect(lambda url: QDesktopServices.openUrl(base_url.resolved(url)))
 
 
 class UpdateStatusLabel(QLabel):
@@ -138,14 +106,7 @@ class HelpDialog(AppDialog):
         body.addLayout(actions)
         self.tabs.addTab(updates, "软件更新")
         self.guide = QTextBrowser()
-        notice_root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
-        notice_url = QUrl.fromLocalFile(str(notice_root / "THIRD_PARTY_NOTICES.md")).toString()
-        license_url = QUrl.fromLocalFile(str(notice_root / "LICENSE")).toString()
-        self.guide.setHtml(GUIDE + '<p style="color:#66717d;font-size:small">LinguaFloat：AGPL-3.0-only，可依许可再分发，无担保。'
-                          f'<a href="{license_url}">许可证</a> · <a href="{notice_url}">开源致谢与第三方声明</a> · '
-                          '<a href="https://github.com/astatineat2/linguafloat-releases/releases">公开版本对应源码</a></p>')
-        self.guide.setOpenLinks(False)
-        self.guide.anchorClicked.connect(QDesktopServices.openUrl)
+        load_guide(self.guide)
         configure = QPushButton("打开配置设置")
         configure.clicked.connect(self.configure_requested)
         body_guide = QWidget()
@@ -203,6 +164,10 @@ class HelpController(QObject):
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._try_install)
+        self.window_timer = QTimer(self)
+        self.window_timer.setInterval(100)
+        self.window_timer.timeout.connect(self._check_update_window)
+        self._window_handoff = None
         self.dialog.check_requested.connect(lambda: self.check(manual=True))
         self.dialog.download_requested.connect(self.download)
         self.dialog.cancel_download_requested.connect(self.cancel_action)
@@ -215,6 +180,8 @@ class HelpController(QObject):
         self.app.window.bring_to_front()
 
     def cancel_action(self):
+        if self._window_handoff is not None:
+            return
         if not self.install_pending:
             self.cancelled.set()
             return
@@ -373,13 +340,13 @@ class HelpController(QObject):
             (self.job / "update.json.sig").write_bytes(signature)
             nonce = uuid.uuid4().hex
             atomic_json(self.job / "request.json", {"target": str(target), "current": __version__,
-                        "parent_pid": os.getpid(), "nonce": nonce})
+                        "parent_pid": os.getpid(), "nonce": nonce, "window_handoff": True})
             atomic_json(self.job / "state.json", {"phase": "prepared", "target": str(target)})
             outside_helper = self.job / "LinguaFloatUpdater.exe"
             shutil.copy2(helper, outside_helper)
-            atomic_json(target / INTENT, {"nonce": nonce, "created": time.time()})
+            atomic_json(target / INTENT, {"nonce": nonce, "created": time.time(), "job": self.job.name})
             intent = (target, nonce)
-            subprocess.Popen([str(outside_helper), "--job", str(self.job)], cwd=self.job, creationflags=0x08000000)
+            process = subprocess.Popen([str(outside_helper), "--job", str(self.job)], cwd=self.job, creationflags=0x08000000)
         except Exception as exc:
             if intent:
                 clear_intent(*intent)
@@ -391,4 +358,33 @@ class HelpController(QObject):
             self.dialog.download_button.setEnabled(True)
             self.dialog.status.setText(str(exc) if isinstance(exc, (UpdateError, OSError)) else "无法启动更新助手，当前程序未更改。")
             return
+        self._await_update_window(process, target, nonce)
+
+    def _await_update_window(self, process, target, nonce):
+        self._window_handoff = (process, target, nonce, time.monotonic() + 30)
+        self.dialog.cancel_button.setEnabled(False)
+        self.dialog.status.setText("正在打开更新窗口…")
+        self.window_timer.start()
+        self._check_update_window()
+
+    def _check_update_window(self):
+        from linguafloat.setup_gate import UI_ACCEPTED, clear_intent, visible_update_window
+
+        if self._window_handoff is None:
+            return
+        process, target, nonce, deadline = self._window_handoff
+        try:
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise UpdateError("未能打开更新窗口，当前安装未更改。请重试。")
+            if not visible_update_window(self.job, nonce):
+                return
+            atomic_json(self.job / UI_ACCEPTED, {"nonce": nonce})
+        except (OSError, UpdateError) as exc:
+            self.window_timer.stop()
+            self._window_handoff = None
+            clear_intent(target, nonce)
+            self.cancel_action()
+            self.dialog.status.setText(str(exc) if isinstance(exc, UpdateError) else "无法确认更新交接，当前安装未更改。")
+            return
+        self.window_timer.stop()
         self.app.quit(for_update=True)

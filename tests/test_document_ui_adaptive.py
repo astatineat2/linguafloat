@@ -1,6 +1,6 @@
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QStackedLayout
 import pytest
 
 from test_credentials_ui import application
@@ -38,21 +38,17 @@ def test_adaptive_columns_fill_viewport_and_keep_data_readable(page, name, index
 
 
 def test_long_names_are_elided_without_expanding_columns_and_rows_can_scroll(page, tmp_path):
-    # Let the enclosing scroll area's initial width reach the table before sampling.
-    for _ in range(20):
-        QTest.qWait(25)
-        if sum(widths(page.files)) == page.files.viewport().width():
-            before_viewport = page.files.viewport().width()
-            QTest.qWait(50)
-            if before_viewport == page.files.viewport().width():
-                break
+    # Compare populated lists; leaving the empty state may change the viewport.
+    page.add_files([str(tmp_path / 'short.pdf')])
+    QTest.qWait(100)
+    viewport = page.files.viewport().width()
     before = widths(page.files)
     paths = [tmp_path / ("long_research_title_" * 6 + f"_{i}.pdf") for i in range(30)]
     page.add_files([str(paths[0])])
     QTest.qWait(30)
-    assert widths(page.files) == before
+    assert page.files.viewport().width() == viewport and widths(page.files) == before
     assert page.files.textElideMode() == Qt.TextElideMode.ElideMiddle
-    assert page.files.topLevelItem(0).toolTip(0) == str(paths[0].resolve())
+    assert page.files.topLevelItem(1).toolTip(0) == str(paths[0].resolve())
     page.add_files([str(path) for path in paths[1:]])
     QTest.qWait(30)
     assert page.files.verticalScrollBar().maximum() > 0
@@ -139,12 +135,19 @@ def test_double_click_fit_switches_to_fixed_width_until_adaptive_is_clicked(page
 
 
 def test_empty_and_populated_tabs_have_equal_expanding_table_heights(page, tmp_path):
+    page.resize(1100, 1350)
+    QTest.qWait(80)
+
     def heights():
         result = []
         for name, index in (("files", 0), ("history", 1)):
             page.file_tabs.setCurrentIndex(index)
             QTest.qWait(30)
-            result.append(getattr(page, name).height())
+            tree = getattr(page, name)
+            panel = page.file_tabs.currentWidget()
+            if isinstance(panel.layout(), QStackedLayout):
+                assert tree.geometry() == panel.contentsRect()
+            result.append(panel.height())
         assert result[0] == result[1]
         return result[0]
 
@@ -152,7 +155,7 @@ def test_empty_and_populated_tabs_have_equal_expanding_table_heights(page, tmp_p
     page.add_files([str(tmp_path / "paper.pdf")])
     page.set_history([("job", "paper.pdf", "completed", 0, "{}")])
     assert heights() == empty_height
-    page.resize(1100, 1400)
+    page.resize(1100, 1550)
     assert heights() > empty_height
     page.remove_row(next(iter(page.rows)))
     page.set_history([])
@@ -164,7 +167,7 @@ def test_details_stay_between_list_and_settings_and_scroll_inside(page):
     QTest.qWait(30)
     content = page.scroll.widget()
     layout = content.layout()
-    assert layout.indexOf(page.report) == layout.indexOf(page.file_tabs) + 1
+    assert layout.indexOf(page.file_tabs) < layout.indexOf(page.review) < layout.indexOf(page.report)
     assert page.report.mapTo(content, QPoint()).y() < page.source_language.mapTo(content, QPoint()).y()
     assert page.report.verticalScrollBar().maximum() > 0
     compact = page.report.height()

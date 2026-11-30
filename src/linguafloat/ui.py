@@ -781,7 +781,7 @@ class MainWindow(QMainWindow):
         self.documents = DocumentPage(self)
         self.pages.addTab(self.documents, qta.icon("mdi6.file-document-outline", color="#626980"), "文件翻译")
         self.latex = LatexPage(self.documents, worker_command)
-        self.pages.addTab(self.latex, qta.icon('mdi6.file-code-outline', color='#626980'), '转为 LaTeX')
+        self.pages.addTab(self.latex, qta.icon('mdi6.file-code-outline', color='#626980'), '转为 LaTeX（测试中）')
         self.pages.currentChanged.connect(lambda _: self.activity.setVisible(self.pages.currentWidget() not in (self.documents, self.latex)))
 
         self.workbench = Workbench(self.pages, self.help_button, self.version_label,
