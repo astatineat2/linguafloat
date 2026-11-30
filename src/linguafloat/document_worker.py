@@ -132,11 +132,17 @@ def execute(job, key, store, control, emit, translator=None):
             work = Path(temporary)
             emit({"type": "progress", "stage": "解析中", "value": None, "message": "解析文档"})
             extension = Path(job.source).suffix.lower()
+            reference_doubts=[]
             if job.skip_references and job.workflow != "graphics" and extension not in {".docx", ".pptx"}:
                 from linguafloat.document_pdf import open_document
                 from linguafloat.document_references import pdf_boundary
                 with open_document(job.source) as document:
                     job.reference_boundary = pdf_boundary(document, control, emit) or {}
+                    if not job.reference_boundary:
+                        from linguafloat.document_references import unconfirmed_headings
+                        reference_doubts=unconfirmed_headings(document,control)
+                        for doubt in reference_doubts:
+                            emit({'type':'progress','stage':'解析中','value':None,'message':doubt})
                 store.record_usage(job, {"reference_boundary": job.reference_boundary})
                 emit({"type": "progress", "stage": "解析中", "value": None,
                       "message": (f"已定位第 {job.reference_boundary['page'] + 1} 页起的参考文献范围；后续章节继续翻译"
@@ -165,7 +171,7 @@ def execute(job, key, store, control, emit, translator=None):
                 (work / "reference-skip.json").write_text(json.dumps(dict(
                     enabled=True, boundary=boundary, requests_for_skipped_content=0), ensure_ascii=False, indent=2), encoding="utf-8")
             elif job.skip_references:
-                warnings.append("未可靠确认参考文献范围；这不代表文档没有参考文献，请核对输出中的相关内容。")
+                warnings.extend(reference_doubts or ["未可靠确认参考文献范围；这不代表文档没有参考文献，请核对输出中的相关内容。"])
             control.checkpoint()
             emit({"type": "progress", "stage": "保存中", "value": None, "message": "校验并保存输出文件"})
             if len(outputs) != int(job.mono) + int(job.bilingual):
@@ -188,6 +194,11 @@ def execute(job, key, store, control, emit, translator=None):
             if (work / "reference-skip.json").is_file():
                 shutil.copy2(work / "reference-skip.json", publish / "reference-skip.json")
             local_issues = list(getattr(translator, "local_issues", []))
+            rejection_path=getattr(translator,'rejection_evidence_path',None)
+            if rejection_path and rejection_path.is_file():
+                warnings.append(f'被拒公式片段的对照记录（仅保存在本机，请勿随论文转发）：{rejection_path}')
+            if getattr(translator,'rejection_evidence_error',False):
+                warnings.append('部分片段的本地校验证据未能保存；缺失回复不可从日志还原。')
             if (work / "layout-report.json").is_file():
                 layout = json.loads((work / "layout-report.json").read_text(encoding="utf-8"))
                 def metadata(value):

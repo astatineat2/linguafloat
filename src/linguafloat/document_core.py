@@ -350,6 +350,15 @@ class JobControl:
             raise error
 
 
+MAX_FORMULA_CONTENT_REPAIRS = 20
+
+
+def formula_content_repair_limit(value=None):
+    if value is None:
+        return MAX_FORMULA_CONTENT_REPAIRS
+    return max(0, min(MAX_FORMULA_CONTENT_REPAIRS, int(value)))
+
+
 class DocumentTranslator:
     def __init__(self, job, key, store, control, emit, client=None):
         from openai import OpenAI, DefaultHttpxClient
@@ -374,12 +383,13 @@ class DocumentTranslator:
         self.attempt_started = {}
         self.last_request = 0.0
         self._locations = threading.local()
+        self.rejection_evidence_error = False
         self._owner_thread = threading.get_ident()
         self._default_location = "文档"
         self.location = "文档"
         self.graphic_failure = None
         self.retries = max(0, min(3, int(self.provider.get("retries", 2))))
-        self.content_repairs = max(0, min(3, int(self.provider.get("formula_content_repairs", 2))))
+        self.content_repairs = formula_content_repair_limit(self.provider.get("formula_content_repairs"))
         self.token_usage = dict(input_tokens=0, output_tokens=0, total_tokens=0,
                                unreported_requests=0, reported_requests=0)
         from linguafloat.document_context import SourceContext, GraphicContext
@@ -532,6 +542,46 @@ class DocumentTranslator:
             self.store.record_usage(self.job, {"requests": self.calls, "cache_hits": self.hits})
             self.emit({"type": "usage", "usage_state": "measured", "requests": self.calls, "cache_hits": self.hits, **self.token_usage})
 
+    @property
+    def rejection_evidence_path(self):
+        identity = self.job.job_id
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', identity):
+            identity = hashlib.sha256(identity.encode()).hexdigest()
+        return self.store.path.parent / 'validation-evidence' / f'job-{identity}.jsonl'
+
+    def record_fragment_rejection(self, item, candidate, compared, reason, difference, stage, sent_fragment=None):
+        # Thread-local receipt: concurrent batches can reject different members at once.
+        request_id, origin, digest = getattr(self._locations, 'receipt', (None, 'unknown', None))
+        row = dict(schema=1, job_id=self.job.job_id, location=self.location, model=self.provider.get('model'),
+                   timestamp=time.time(), request_id=request_id, origin=origin, cache_key=digest,
+                   fragment_id=item['id'], stage=stage, source=item['input'], candidate=candidate,
+                   reason=reason, difference=difference)
+        if compared != candidate:
+            row['compared_candidate'] = compared
+        if sent_fragment is not None and sent_fragment != item['input']:
+            row['sent_fragment'] = sent_fragment
+        for field in ('source','candidate','compared_candidate','sent_fragment'):
+            value=row.get(field)
+            if isinstance(value,str):
+                cleaned=value.replace(self._key,'[已隐藏密钥]') if self._key else value
+                cleaned=re.sub(r'(?i)\bBearer\s+[^\s,;"\']+|\bsk-[A-Za-z0-9_-]{12,}', '[已隐藏密钥]',cleaned)
+                if cleaned!=value:
+                    row[field]=cleaned
+                    row['redacted']=True
+            elif field in row and value is not None:
+                row[field]=None
+                row[field+'_type']=type(value).__name__
+        with self.lock:
+            try:
+                path=self.rejection_evidence_path
+                path.parent.mkdir(parents=True,exist_ok=True)
+                with path.open('a',encoding='utf-8',errors='backslashreplace') as output:
+                    output.write(json.dumps(row,ensure_ascii=False)+'\n')
+            except OSError:
+                if not self.rejection_evidence_error:
+                    self.emit({'type':'activity','message':'被拒片段的本地证据未能完整保存；翻译校验仍然有效。'})
+                self.rejection_evidence_error=True
+
     def request(self, messages, *, budget=None, adaptive=False, part="", recover_transport=False, validate=None):
         import openai
         digest = self.cache_key(messages)
@@ -555,6 +605,7 @@ class DocumentTranslator:
                 self.hits += 1
                 self.usage()
                 self.trace_request(identity, "cached", label, digest, started)
+                self._locations.receipt = identity, 'cache', digest
                 return cached
             if self.job.relayout_only:
                 raise DocumentError(f"[仅重新排版：译文缓存不完整] {label} · 缓存编号 {digest[:12]}\n"
@@ -575,12 +626,14 @@ class DocumentTranslator:
                 self.hits += 1
                 self.usage()
                 self.trace_request(identity, "shared", label, digest, started)
+                self._locations.receipt = identity, 'shared', digest
             return value
         try:
             self.trace_request(identity, "queued", label, digest, started)
             value = self._send(self.contextual_messages(messages), budget, adaptive, label, digest, identity, started, validate)
             future.set_result(value)
             self.control.checkpoint()
+            self._locations.receipt = identity, 'provider', digest
             return value
         except BaseException as exc:
             if (isinstance(exc, DocumentRequestError) and not (adaptive and exc.timeout)

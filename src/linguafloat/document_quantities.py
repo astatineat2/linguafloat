@@ -23,6 +23,8 @@ SUPERSCRIPTS = str.maketrans('⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹','+-0123456789')
 
 def plain(text):
     text = SLOT.sub(' | ', STYLE_TAG.sub('', text))
+    text = re.sub(r'\b((?:ratios?|values?|coefficients?)\s+(?:approach(?:es|ing|ed)?|near|close to|equal to)\s+)unity\b',
+                  r'\g<1>1', text, flags=re.I)
     text = re.sub(r'\bNo\.(?=\d)', 'No. ',text,flags=re.I)
     text = EN_DATE.sub(lambda m: f' {m[3]}{MONTHS.index(m[2].title())+1:02d}{int(m[1]):02d} ',text)
     text = ZH_DATE.sub(lambda m: f' {m[1]}{int(m[2]):02d}{int(m[3]):02d} ',text)

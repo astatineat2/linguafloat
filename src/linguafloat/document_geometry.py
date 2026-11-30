@@ -288,6 +288,9 @@ def split_caption_groups(page, words):
                 linked.append(p)
         if linked and len(prefixes) <= 1 and (prefixes or marker.match(first.unicode or '')):
             group = [*anchors, *linked, *(p for p in prefixes if p not in linked)]
+            # One detector region can cover adjacent, separately numbered captions.
+            if sum(bool(marker.match((p.unicode or '').lstrip())) for p in group) != 1:
+                continue
             left = min(p.box.x for p in group)
             for p in fallback:
                 if (p in group or p.xobj_id != first.xobj_id or abs(p.pdf_style.font_size-size) > .35

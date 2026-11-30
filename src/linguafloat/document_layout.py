@@ -173,6 +173,7 @@ class LayoutPolicy:
         self._saved = {}
         self.source_words = {}
         self.caption_words = {}
+        self.native_blocks = {}
         self.source_lines = {}
         self.source_characters = {}
         self.source_subscripts = {}
@@ -209,6 +210,8 @@ class LayoutPolicy:
                     if page.rotation or page.cropbox.x0 or page.cropbox.y0:
                         continue
                     height = page.rect.height
+                    from linguafloat.document_native_blocks import plans
+                    self.native_blocks[number] = plans(page)
                     from linguafloat.document_structure import source_structure
                     self.source_structures[number] = source_structure(page)
                     if translator and translator.job.target == 'zh-Hans':
@@ -296,6 +299,11 @@ class LayoutPolicy:
             changed = normalize_cjk_runs(paragraph) + normalize_prose_spaces(paragraph)
             if changed:
                 self.geometry_repairs.append(dict(page=page.page_number+1, kind='cjk_boundary_spaces', runs=changed))
+        from linguafloat.document_native_blocks import reflow_captions, reflow_numbered
+        self.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
+            reflow_numbered(page,self.native_blocks.get(page.page_number,()),self.failed_paragraphs,self.row_order_offsets,self.source_words.get(page.page_number,())))
+        self.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
+            reflow_captions(page,self.native_blocks.get(page.page_number,()),self.failed_paragraphs,self.source_words.get(page.page_number,())))
         page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if id(p) not in self.failed_paragraphs]
         self.exclude_frontmatter(page)
         for paragraph in list(page.pdf_paragraph):
@@ -862,6 +870,9 @@ class LayoutPolicy:
         def translated(engine, docs, method):
             for page in docs.page:
                 from linguafloat.document_geometry import split_source_columns, exclude_graphic_glyphs
+                from linguafloat.document_native_blocks import repair_linked_rows
+                policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
+                    repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
                 from linguafloat.document_structure import split_structures
                 structure = policy.source_structures.get(page.page_number, dict(headings=[], authors=[], preserve=[]))
@@ -920,6 +931,9 @@ class LayoutPolicy:
                 paragraph.unicode, paragraph.pdf_style = original.unicode, original.pdf_style
                 paragraph.box = original.box
                 policy.warnings.append(f"原始第 {number + 1} 页：保留公式上下标 {original.unicode}，不按普通文字翻译或缩小。")
+            if translator and translator.job.target=='zh-Hans':
+                from linguafloat.document_native_blocks import bind_adjacent_pages
+                bind_adjacent_pages(docs.page,source_pairs,policy.failed_paragraphs)
             if translator and hasattr(translator, "graphic_context"):
                 for page in docs.page:
                     for paragraph in page.pdf_paragraph:
@@ -972,6 +986,8 @@ class LayoutPolicy:
                         and not (policy.scientific and missing_body_translation(translate_input.unicode, text,
                             policy.scientific.translator.job.target)))
         def post_translate_impl(engine, paragraph, tracker, translate_input, translated_text):
+            from linguafloat.document_scientific import bind_phase_adjective
+            translated_text=bind_phase_adjective(translate_input,translated_text)
             from linguafloat.document_scientific import translate_formula_segments, attach_measurement_nucleus, restore_percentage_continuations
             translator = policy.scientific.translator if policy.scientific else None
             translated_text=attach_measurement_nucleus(translate_input,translated_text)
@@ -987,6 +1003,7 @@ class LayoutPolicy:
                     translator.location = locations.get(id(paragraph), "段落 " + str(paragraph.debug_id))
                     try:
                         translated_text = translate_formula_segments(translate_input, translator)
+                        translated_text = bind_phase_adjective(translate_input,translated_text)
                         translated_text = attach_measurement_nucleus(translate_input,translated_text)
                     finally:
                         translator.location = previous

@@ -735,7 +735,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     with open_document(job.source) as native:
         has_operator_repair=bool(operator_maps(native))
     snapshot = LayoutSnapshot(translator.store.path.parent, job, pages,
-                              policy_key=("native-symbols-v3-" if has_operator_repair else "")+"source-columns-v1-richtext-v6-quantity-v4-native-structure-v4-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v2-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
+                              policy_key=("native-symbols-v3-" if has_operator_repair else "")+"source-columns-v1-richtext-v6-quantity-v5-native-structure-v6-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v3-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
                               ("-bibliography-only-v5-"+hashlib.sha256(json.dumps(job.reference_boundary,sort_keys=True).encode()).hexdigest()
                                if job.skip_references else ""))
     settings = SettingsModel.model_validate({

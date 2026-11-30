@@ -20,7 +20,9 @@ def restore(source, target, offset=(0,0)):
         if not same:
             term=re.sub(r'^(?:https?://|mailto:)','',uri,flags=re.I)
             if len(term)<6 or not (uri.lower().startswith('mailto:') or '.' in term):continue
-            terms=[term]
+            # Prefer the complete visible URL; matching only the host and path
+            # leaves the scheme drawn in the PDF but outside the clickable area.
+            terms=[uri,term] if not uri.lower().startswith('mailto:') else [term]
             if re.match(r'^doi\.org/10\.\d{4,9}/',term,re.I):terms.append(term.split('/',1)[1])
             if re.fullmatch(r'www\.[\w.-]+/?',term,re.I):terms.append(term[4:].rstrip('/'))
             found=[]

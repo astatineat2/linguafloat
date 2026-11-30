@@ -26,7 +26,7 @@ for path in (root / "src/linguafloat").glob("*.py"):
     if path.stem in {"__main__", "cc_switch_ui"}:
         continue
     module = "linguafloat" if path.stem == "__init__" else f"linguafloat.{path.stem}"
-    if path.stem in {'document_panel_text','document_clip','document_reviewed','document_glyph_patch',
+    if path.stem in {'document_native_blocks','document_panel_text','document_clip','document_reviewed','document_glyph_patch',
                      'document_accents','document_scan_consensus','document_rotated_notes',
                      'document_inline_publication','document_link_anchors','document_source_fidelity',
                      'document_quantities','document_layout_review','latex_manuscript'}:

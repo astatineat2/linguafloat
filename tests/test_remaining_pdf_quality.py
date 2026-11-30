@@ -52,6 +52,16 @@ def test_caption_rejoins_only_source_proven_fragments_before_translation():
     assert not repair_split_captions(page, [('after', (43, 59, 58, 67))])
     assert page.pdf_paragraph == [prefix, suspected]
 
+    # A reused detector region ID is not evidence that two captions are one.
+    prefix = part('Fig. 1. afte', 10, 60)
+    continuation = part('r OH', 46, 60, 'figure_caption', 1)
+    next_caption = part('Fig. 2. Control', 10, 40, 'figure_caption', 1)
+    original = [prefix, continuation, next_caption]
+    page.pdf_paragraph = original.copy()
+    assert not repair_split_captions(page, words)
+    assert [id(p) for p in page.pdf_paragraph] == [id(p) for p in original]
+    assert [p.unicode for p in page.pdf_paragraph] == ['Fig. 1. afte', 'r OH', 'Fig. 2. Control']
+
 
 def test_outlined_color_prose_requires_glyph_evidence_and_preserves_rules():
     from linguafloat.document_scan_layout import ink_patch

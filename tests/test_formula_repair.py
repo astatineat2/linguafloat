@@ -52,7 +52,7 @@ def test_persistent_bad_reply_stops_at_shared_budget(translator):
     translator.request = request
     with pytest.raises(DocumentError, match="公式标记"):
         translate_formula_segments(formula_input(), translator)
-    assert len(calls) == 3 and all(b is calls[0] for b in calls)
+    assert len(calls) == 21 and all(b is calls[0] for b in calls)
     assert calls[0][0] == 2
 
 
@@ -70,9 +70,30 @@ def test_content_repair_is_independent_of_transport_budget(translator):
     assert len(calls) == 2
 
 
+def test_partial_store_never_certifies_a_paragraph_or_resends_good_sibling(translator):
+    translator.content_repairs=0
+    translator.request=lambda *a,**kw:'[{"id":0,"output":"不合格{v1}"},{"id":2,"output":"位于"}]'
+    with pytest.raises(DocumentError,match='已单独保留 1 个通过片段'):
+        translate_formula_segments(formula_input(),translator)
+    translator.content_repairs=1
+    def fix(messages,**kw):
+        assert json.loads(messages[1]['content'])['fragment']=='Since '
+        return '由于'
+    translator.request=fix
+    assert translate_formula_segments(formula_input(),translator)=='由于{v1}位于{v2}'
+
+
+def test_last_allowed_repair_can_succeed(translator):
+    replies = iter(['[{"id":0,"output":""},{"id":2,"output":"位于"}]'] + ['bad {v1}'] * 19 + ['由于'])
+    translator.request = lambda *args, **kwargs: next(replies)
+    assert translate_formula_segments(formula_input(), translator) == '由于{v1}位于{v2}'
+    assert next(replies, None) is None
+
+
 def test_zero_network_retries_records_numeric_difference_on_exhaustion(translator):
     from linguafloat.document_failures import diagnostic
     translator.retries = 0
+    translator.content_repairs = 2
     calls=[]
     def request(messages, **kw):
         calls.append(kw['budget'][0]);return '[{"id":0,"output":"误差 50%"}]' if len(calls)==1 else '误差 50%'

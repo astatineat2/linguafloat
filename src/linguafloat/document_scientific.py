@@ -857,6 +857,21 @@ def _formula_fragment_problem(source, text, tokens):
     return ""
 
 
+def bind_phase_adjective(ti, output):
+    if not isinstance(output,str):return output
+    src=STYLE_TAG.sub('',ti.unicode)
+    for ph in ti.placeholders:
+        formula=getattr(ph,'formula',None)
+        if not formula:continue
+        glyph=''.join(c.char_unicode or '' for c in formula.pdf_character).strip()
+        if not re.fullmatch('[α-ω][-‐‑−]',glyph):continue
+        token=re.escape(ph.placeholder)
+        name=re.search(token+r'\s*((?:[A-Z][a-z]?){1,6})[-‐‑]based\b',src)
+        if name:
+            output=re.sub('('+token+r'(?:'+STYLE+r')*\s*)基于\s*(?='+re.escape(name[1])+r'(?![A-Za-z]))',r'基于\1',output)
+    return output
+
+
 def lost_elevated_comparison(source, output):
     # The first statistical result must not borrow the qualifier of a later comparison.
     plain=lambda s: STYLE_TAG.sub('', s)
@@ -949,7 +964,7 @@ def _translate_label_sentences(ti, translator, budget):
 def translate_formula_segments(translate_input, translator):
     """Reconstruct immutable formulas around translated, explicitly keyed prose."""
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
-    from linguafloat.document_core import DocumentError
+    from linguafloat.document_core import DocumentError, formula_content_repair_limit
     placeholders = [p for p in translate_input.placeholders if isinstance(p, FormulaPlaceholder)]
     tokens = [p.placeholder for p in placeholders]
     pattern = "(" + "|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True)) + ")" if tokens else None
@@ -993,10 +1008,16 @@ def translate_formula_segments(translate_input, translator):
             constraints.append(f"Fragment {item['id']}: explicitly translate the direction and significance for each comparator; do not move either to a later clause.")
     if constraints: messages[0]['content']+=' '+' '.join(constraints)
     # Both allowances are per paragraph, never replenished for each fragment.
-    content_left = max(0, min(3, int(getattr(translator, 'content_repairs', 2))))
+    content_left = formula_content_repair_limit(getattr(translator, 'content_repairs', None))
     store = getattr(translator, "store", None)
     control = getattr(translator, "control", None)
     recovered = False
+    partial_key=None
+    if store is not None:
+        signature=[(p.placeholder,''.join(c.char_unicode or '' for c in p.formula.pdf_character) if p.formula else '') for p in placeholders]
+        partial_key='formula-partial-v1:'+translator.cache_key(messages)+':'+json.dumps(signature,ensure_ascii=False)
+    saved=store.get(partial_key) if partial_key else None
+    accepted={}
 
     def checkpoint():
         if control is not None:
@@ -1005,6 +1026,12 @@ def translate_formula_segments(translate_input, translator):
     def discard(request):
         if store is not None:
             store.discard(translator.cache_key(request))
+
+    def rejected_fragment(item, candidate, compared, problem, stage, sent_fragment=None):
+        record = getattr(translator, 'record_fragment_rejection', None)
+        if record:
+            difference = _numeric_difference(item['input'], compared, problem) if isinstance(compared,str) else ''
+            record(item, candidate, compared, problem, difference, stage, sent_fragment)
 
     evidence = ''
     def stop(reason):
@@ -1020,11 +1047,18 @@ def translate_formula_segments(translate_input, translator):
         if getattr(getattr(translator, "job", None), "relayout_only", False):
             stop(reason + "；仅重新排版不会发送补译请求")
         if content_left <= 0:
+            if partial_key and accepted:
+                store.put(partial_key,json.dumps(accepted,ensure_ascii=False))
+                reason+=f'；已单独保留 {len(accepted)} 个通过片段，未把整段标为通过'
             stop(reason + "；内容纠错额度已用尽")
         content_left -= 1
         recovered = True
 
-    while True:
+    previous={}
+    if saved:
+        try:previous={int(k):v for k,v in json.loads(saved).items() if isinstance(v,str)}
+        except (ValueError,AttributeError,TypeError):store.discard(partial_key)
+    while not previous:
         response = translator.request(messages, budget=budget, part="公式间文字补译")
         checkpoint()
         try:
@@ -1033,6 +1067,9 @@ def translate_formula_segments(translate_input, translator):
         except ValueError as exc:
             discard(messages)
             reserve(str(exc))
+    if previous:
+        values={f['id']:previous.get(f['id']) for f in fragments}
+        recovered=True
 
     anchors = _enzyme_prefixes(translate_input)
     split_head = (len(pieces)>2 and _split_crystal_head(pieces[0]) and
@@ -1051,8 +1088,16 @@ def translate_formula_segments(translate_input, translator):
     problems = {item["id"]: problem_for(item, values[item["id"]])
                 for item in fragments}
     if any(problems.values()):
+        if not previous:  # A missing entry in a partial cache is not a model reply.
+            for item in fragments:
+                i=item['id']
+                if problems[i]:
+                    rejected_fragment(item, values[i], values[i], problems[i], '初次片段')
         discard(messages)
     rejected = [item for item in fragments if problems[item['id']]]
+    accepted.update({i:v for i,v in values.items() if not problems[i]})
+    if rejected and partial_key and accepted and not getattr(getattr(translator,'job',None),'relayout_only',False):
+        store.put(partial_key,json.dumps(accepted,ensure_ascii=False))
     if len(rejected)>1 and content_left and not getattr(getattr(translator,'job',None),'relayout_only',False):
         packet=[]
         for item in rejected:
@@ -1078,6 +1123,11 @@ def translate_formula_segments(translate_input, translator):
         else:
             values.update(replacements)
             problems.update((item['id'],problem_for(item,values[item['id']])) for item in rejected)
+            for item in rejected:
+                i=item['id']
+                if problems[i]:
+                    rejected_fragment(item, replacements[i], replacements[i], problems[i], '分组纠错')
+            accepted.update({i:v for i,v in replacements.items() if not problems[i]})
             if any(problems.values()): discard(group)
     for item in fragments:
         identity, source = item["id"], item["input"]
@@ -1100,7 +1150,7 @@ def translate_formula_segments(translate_input, translator):
         if identity and pieces[identity-1] in anchors:
             single[0]['content'] += (' The preceding immutable prefix '+anchors[pieces[identity-1]]+
                 ' modifies the enzyme name at the beginning of this fragment. Begin with that enzyme name, not its identifier. Do not repeat the prefix.')
-        if split_head and identity==2 and not _has_crystal_head(values[0]):
+        if split_head and identity==2 and not _has_crystal_head(values[0] or ''):
             single[0]['content'] += (' Chinese word order places the head noun from the preceding fragment after its modifier. '
                 'Keep the crystal structure of the named entity as the subject, not the entity alone. Include 晶体结构 (or 晶體結構) in its first sentence.')
         if constraints: single[0]['content']+=' '+' '.join(c for c in constraints if c.startswith(f'Fragment {identity}:'))
@@ -1129,6 +1179,7 @@ def translate_formula_segments(translate_input, translator):
                     single[1]['content'] = json.dumps(dict(fragment=source, context=translate_input.unicode[:6000], numeric_check=diff),ensure_ascii=False)
                 context_repair_tried = True
             text = translator.request(request, budget=budget, part=f"公式间文字补译 · 片段 {identity}")
+            returned_text = text
             checkpoint()
             if locked is not None:
                 text = _restore_repair_numbers(text, locked)
@@ -1137,9 +1188,13 @@ def translate_formula_segments(translate_input, translator):
             if not problem and text.lstrip().startswith(("```", '[{', '{"')):
                 problem = "单片段补译未返回纯文本"
             if problem:
+                rejected_fragment(item, returned_text, text, problem,
+                                  '数字占位纠错' if locked is not None else '单片段纠错',
+                                  masked if locked is not None else None)
                 discard(request)
             else:
                 values[identity] = text
+                accepted[identity] = text
                 evidence = ''
 
     for identity, text in values.items():
@@ -1153,6 +1208,7 @@ def translate_formula_segments(translate_input, translator):
         stop(problem)
     checkpoint()
     if recovered and store is not None:
+        if partial_key:store.discard(partial_key)
         store.put(translator.cache_key(messages), json.dumps(
             [dict(id=item["id"], output=values[item["id"]]) for item in fragments], ensure_ascii=False))
     return result

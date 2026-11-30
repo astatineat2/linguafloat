@@ -14,6 +14,9 @@ AUTHOR = re.compile(r"(?:[^\W\d_][\w'’\-]+(?:\s+[^\W\d_][\w'’\-]+)*,\s*(?:[A
 
 
 DOI = re.compile(r"\b(?:doi\s*:\s*|(?:dx\.)?doi\.org/)?10\.\d{4,9}/[^\s<>]+", re.I)
+_NAME_INITIALS = r"(?:(?:van|von|de|der|del|da)\s+){0,2}[^\W\d_]+(?:[-'’][^\W\d_]+)*\s+[A-Z]{1,4}(?:-[A-Z]{1,3})?"
+COMPACT_AUTHORS = re.compile(rf'^(?:{_NAME_INITIALS},\s*)*{_NAME_INITIALS}\.\s+')
+JOURNAL_LOCATOR = re.compile(r'\b[^\W\d_][\w .&()\-]{1,75}\.\s*(?:18|19|20)\d{2};\s*\d+(?:\(\d+\))?(?::\s*[A-Za-z]?\d+|\.(?=\s+https?://))')
 COMPACT_CITATION = re.compile(
     r"^[^\W\d_][\w'\-]+\s+[A-Z]{1,3}(?:\s*(?:,|&|\band\b)\s*"
     r"[^\W\d_][\w'\-]+\s+[A-Z]{1,3})*\s+(?:18|19|20)\d{2}\s+"
@@ -28,6 +31,23 @@ def _section_text(text):
 
 def is_heading(text):
     return bool(HEADING.fullmatch(_section_text(text)))
+
+
+def unconfirmed_headings(document, control):
+    """Report conflicting evidence, without declaring the whole page a bibliography."""
+    pending=[]
+    for number,page in enumerate(document,1):
+        control.checkpoint()
+        lines=page.get_text('text',sort=True).splitlines()
+        for i,line in enumerate(lines):
+            if not is_heading(line):continue
+            tail=' '.join(lines[i+1:])
+            dois=len(set(DOI.findall(tail)))
+            locators=len(JOURNAL_LOCATOR.findall(tail))
+            if dois>=2 or locators>=2:
+                pending.append(f'原始第 {number} 页：“{line.strip()}”后有 {dois} 个 DOI、{locators} 处期刊卷页线索，但未确认文献边界；未跳过整页，请复核该区。')
+                break
+    return pending
 
 
 def numbered_evidence(lines):
@@ -169,7 +189,9 @@ def _bibliographic_publication(text):
 
 def _bibliographic_entry(text):
     """Independent author, date and publication evidence, including Unicode names."""
-    return bool(AUTHOR.match(text) and _bibliographic_publication(text) or COMPACT_CITATION.fullmatch(text))
+    return bool(AUTHOR.match(text) and _bibliographic_publication(text) or COMPACT_CITATION.fullmatch(text)
+                or COMPACT_AUTHORS.match(text) and (JOURNAL_LOCATOR.search(text) or re.search(
+                    r'\b(?:University Press|Academic Press|Wiley|Springer|Elsevier);\s*(?:18|19|20)\d{2}\.\s*$', text)))
 
 
 def _aligned_author_entries(lines):
@@ -300,7 +322,14 @@ def _numbered_body_after_citations(rows):
             seen = True
         elif seen and row.get('horizontal', True) and not _bibliographic_publication(' '.join(texts)):
             entry = LABEL.sub('', row.get('citation_text', row['text']), count=1).strip()
-            if entry and not AUTHOR.match(entry):
+            # A book without a locator can sit between confirmed references.
+            # Require the independently confirmed next item before bridging it.
+            title = COMPACT_AUTHORS.sub('', LABEL.sub('', ' '.join(texts).strip(), count=1), count=1)
+            book_title = re.fullmatch(r"[A-Z][\w'’ -]{2,70}:\s+[A-Z][\w'’ -]{3,85}\.", title)
+            bridge = (book_title and COMPACT_AUTHORS.match(entry) and stop < len(rows)
+                      and _reference_number(rows[stop]) == _reference_number(row) + 1
+                      and _numbered_citation_evidence(_citation_lines(rows[stop:]), count=1))
+            if entry and not (AUTHOR.match(entry) or bridge):
                 return row
     return None
 
@@ -958,7 +987,7 @@ AFTER_REFERENCES = re.compile(
     r"^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.\s]+)?"
     r"(?:appendi(?:x|ces)\b|supplement(?:ary|al)?\b|supporting information\b|"
     r"acknowledg(?:e)?ments?\b|author contributions\b|data availability\b|"
-    r"methods\b|materials and methods\b|"
+    r"publisher['’]s\s+note\s*[:.]?$|methods\b|materials and methods\b|"
     r"conflicts? of interest\b|附录|补充材料|致谢|作者贡献|数据可用性)", re.I)
 
 
