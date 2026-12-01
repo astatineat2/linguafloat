@@ -9,6 +9,7 @@ import linguafloat.app as app_module
 import linguafloat.config as config_module
 from linguafloat.config import AppSettings, ConfigStore, ProviderProfile
 from linguafloat.ui import MainWindow, apply_ui_font
+from linguafloat.workbench import MessageBox
 
 
 @pytest.fixture
@@ -29,6 +30,14 @@ def controller(application, monkeypatch, tmp_path):
     monkeypatch.setattr(config_module.keyring, "delete_password", lambda service, name: secrets.pop(name, None))
     monkeypatch.setattr(app_module, "ConfigStore", lambda: store)
     monkeypatch.setattr(app_module.AppController, "_configure_triggers", lambda *args: None)
+    question = MessageBox.question
+
+    def decline_review_images(parent, title, *args, **kwargs):
+        if title == "发送截图复核":
+            return MessageBox.StandardButton.Cancel
+        return question(parent, title, *args, **kwargs)
+
+    monkeypatch.setattr(MessageBox, "question", decline_review_images)
     instance = app_module.AppController(application)
     try:
         yield instance, secrets, store

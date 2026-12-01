@@ -441,9 +441,11 @@ class BabelDOCFontPolicy:
                     # named ICC/Separation spaces. This keeps q/Q scope and uses
                     # exactly the same page/form resource, without converting ink.
                     operand = rb"(?:[-+]?(?:\d+(?:\.\d*)?|\.\d+)|/[^\s<>\[\](){}%/]+)"
-                    colors = re.compile(rb"((?:" + operand + rb"\s+)+)(cs|scn|sc|rg|g|k)(?=\s|$)")
-                    mirrored = colors.sub(lambda m: m[0] + b" " + m[1] + m[2].upper(), before)
-                    expected = len(re.findall(rb"(?<![/\w])(cs|scn|sc|rg|g|k)(?=\s|$)", before))
+                    colors = re.compile(rb"((?:" + operand + rb"\s+)+)(cs|scn|sc|rg|g|k|CS|SCN|SC|RG|G|K)(?=\s|$)")
+                    # The source stroke color may belong to an earlier path,
+                    # even when it is explicitly emitted AFTER the text fill.
+                    mirrored = colors.sub(lambda m: m[0] + b" " + m[1] + m[2].upper() if m[2].islower() else b" ", before)
+                    expected = len(re.findall(rb"(?<![/\w])(cs|scn|sc|rg|g|k|CS|SCN|SC|RG|G|K)(?=\s|$)", before))
                     if len(list(colors.finditer(before))) != expected:
                         raise FontPolicyError("填充色指令无法安全映射到合成粗体描边；已停止输出。")
                     data = b"q 0 G " + mirrored + data[len(before):] + b" Q "

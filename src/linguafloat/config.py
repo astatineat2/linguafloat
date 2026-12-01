@@ -98,6 +98,7 @@ class AppSettings:
     document_pdf_mode: str = "layout"
     document_mono: bool = True
     document_bilingual: bool = True
+    document_post_review: bool = True
     document_bilingual_layout: str = "side_by_side"
     document_column_widths: dict = field(default_factory=dict)
     document_chinese_font: str = "simsun"
@@ -186,6 +187,7 @@ class ConfigStore:
             document_pdf_mode=option("document_pdf_mode",{"reading","layout"},"layout"),
             document_mono=raw.get("document_mono",True) is True,
             document_bilingual=raw.get("document_bilingual",True) is True,
+            document_post_review=raw.get("document_post_review",True) is True,
             document_bilingual_layout=option("document_bilingual_layout",{"side_by_side","alternating"},"side_by_side"),
             document_column_widths=self._column_widths(raw.get("document_column_widths")),
             document_chinese_font=option("document_chinese_font", {"simsun", "msyh"}, "simsun"),

@@ -28,6 +28,11 @@ def normalized(text):
     return re.sub(r'[\s\u00ad\u200b]+', '', unicodedata.normalize('NFKC', text).casefold())
 
 
+def copy_key(text):
+    """Ignore layout whitespace for anchors, but preserve case, symbols and scripts."""
+    return re.sub(r'[\s\u00ad\u200b]+', '', text)
+
+
 def prose(text):
     return (len(WORDS.findall(text)) >= 17 and len(PROSE.findall(text)) >= 2
             and (not REFERENCE.match(text) or FIGURE_CAPTION.match(text)))
@@ -127,11 +132,11 @@ def _runs(group):
         yield current
 
 
-def _cover_group(group, panels, number, issues, pairs, *, aligned):
+def _cover_group(group, panels, number, issues, pairs, *, aligned, full=False):
     from pymupdf import Rect
 
     source = '\n'.join(text for _, text in group)
-    if not prose(source):
+    if not prose(source) and not (full and len(WORDS.findall(source)) >= 4 and not REFERENCE.match(source)):
         return
     # A native PDF block can contain both translated and untranslated lines.
     # Use long whole-line anchors, then consolidate consecutive hits.
@@ -158,7 +163,7 @@ def _cover_group(group, panels, number, issues, pairs, *, aligned):
     if not neighbors and len(normalized(source)) >= 100:
         issues.append(_finding('missing', 'suspected', number, output, group,
                                evidence='原文区域在译文侧没有对应的可复制文字。需要核对重排、裁切或文字层。'))
-    if len(neighbors) != 1 or not RISK.search(source):
+    if len(neighbors) != 1 or (not full and not RISK.search(source)):
         return
     block = neighbors[0]
     target_box = _area(block)
@@ -168,7 +173,7 @@ def _cover_group(group, panels, number, issues, pairs, *, aligned):
     if abs(target_box.y0 - source_box.y0) > 10:
         return
     target = '\n'.join(text for _, text in block)
-    if len(HAN.findall(target)) < 12:
+    if len(HAN.findall(target)) < (2 if full else 12):
         return
     first, second = COMPARISON.findall(source), COMPARISON.findall(target)
     if len(first) == len(second) == 1:
@@ -179,11 +184,11 @@ def _cover_group(group, panels, number, issues, pairs, *, aligned):
             issues.append(_finding('comparison', 'suspected', number, output, group, target,
                                    f'原译文中同一个比较量的符号可能不同：{op} → {other}。'))
     pairs.append(dict(source_page=number + 1, pdf_page=output, source=source, target=target,
-                      box=list(source_box)))
+                      box=list(source_box), target_box=list(target_box)))
 
 
 def inspect(source_path, dual_path, *, mapping=(), arrangement='side_by_side', protected=None,
-            protected_pdf_coordinates=False, boundary=None, collect_pairs=False, trace=()):
+            protected_pdf_coordinates=False, boundary=None, collect_pairs=False, trace=(), full=False, checkpoint=lambda: None):
     import pymupdf as pdf
     from linguafloat.document_references import headed_numbered_columns, reference_boxes, reference_page_only
     from linguafloat.document_layout_review import findings
@@ -191,13 +196,19 @@ def inspect(source_path, dual_path, *, mapping=(), arrangement='side_by_side', p
     report = dict(issues=[], checked_pages=[], unchecked_pages=[], excluded_pages=[], pairs=[],
                   layout_checked_pages=[], layout_unchecked_pages=[], layout_reference_checked_pages=[])
     trace_pages = defaultdict(list)
+    if full:
+        report['unpaired'] = []
     for row in trace:
         trace_pages[row['page']].append(row)
     with pdf.open(source_path) as source, pdf.open(dual_path) as dual:
         sheets = _sheets(source, dual, mapping, arrangement)
         selected = {r['source']: r.get('selected', True) for r in mapping}
         for page in source:
+            checkpoint()
             number = page.number
+            if full and mapping and number not in selected:
+                report['excluded_pages'].append(number + 1)
+                continue
             fragments = sheets.get(number, [])
             layout_valid = bool(fragments and not page.rotation and not any(dual[r[0]-1].rotation for r in fragments))
             if layout_valid:
@@ -232,20 +243,24 @@ def inspect(source_path, dual_path, *, mapping=(), arrangement='side_by_side', p
             if protected_pdf_coordinates:
                 graphic_masks = [box * page.transformation_matrix for box in graphic_masks]
             source_groups = _lines(page, page.rect)
-            if not any(prose(' '.join(t for _, t in group)) for group in source_groups):
+            if not full and not any(prose(' '.join(t for _, t in group)) for group in source_groups):
                 report['unchecked_pages'].append(number + 1)
                 continue
             report['checked_pages'].append(number + 1)
             clip = fragments[0][3]
             aligned = len(fragments) == 1 and abs(clip.width - page.rect.width) < 1 and abs(clip.height - page.rect.height) < 1
             page_pairs = []
+            eligible = []
             first_issue = len(report['issues'])
             for group in source_groups:
                 is_caption = bool(FIGURE_CAPTION.match(group[0][1]))
                 visible = [(box, text if not _masked(box, masks) and
                             (is_caption or not _masked(box, graphic_masks)) else None) for box, text in group]
                 for run in _runs(visible):
-                    _cover_group(run, panels, number, report['issues'], page_pairs, aligned=aligned)
+                    text = '\n'.join(t for _, t in run)
+                    if full and (prose(text) or (len(WORDS.findall(text)) >= 4 and not REFERENCE.match(text))):
+                        eligible.append(dict(source_page=number+1, pdf_page=fragments[0][0], source=text, box=list(_area(run))))
+                    _cover_group(run, panels, number, report['issues'], page_pairs, aligned=aligned, full=full)
             for finding in report['issues'][first_issue:]:
                 if finding['kind'] in {'retained', 'missing'}:
                     _explain_trace(finding, trace_pages[number], page.transformation_matrix, panels)
@@ -254,7 +269,14 @@ def inspect(source_path, dual_path, *, mapping=(), arrangement='side_by_side', p
                 seen = defaultdict(list)
                 for pair in page_pairs:
                     seen[normalized(pair['target'])].append(pair)
-                report['pairs'].extend(group[0] for group in seen.values() if len(group) == 1)
+                matched = [group[0] for group in seen.values() if len(group) == 1]
+                report['pairs'].extend(matched)
+                if full:
+                    paired = {(tuple(r['box']), r['source']) for r in matched}
+                    report['unpaired'].extend(r for r in eligible if (tuple(r['box']), r['source']) not in paired)
+                    if not eligible:
+                        report['checked_pages'].remove(number+1)
+                        report['unchecked_pages'].append(number+1)
     return report
 
 

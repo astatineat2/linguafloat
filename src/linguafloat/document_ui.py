@@ -23,6 +23,7 @@ from linguafloat.document_export import choices as export_choices, resolve_resul
 from linguafloat.document_review_ui import ReviewPanel
 from linguafloat.theme import COLORS, section_heading, set_state
 from linguafloat.ui_layout import FieldGrid
+from linguafloat.workbench import MessageBox
 
 
 class TaskProgress(QProgressBar):
@@ -447,6 +448,8 @@ class DocumentPage(QWidget):
         form.add_field("输出文件", formats)
         self.relayout_only = QCheckBox("仅重新排版")
         self.relayout_only.setToolTip("复用已有译文，不调用翻译 API")
+        for signal in (self.relayout_only.toggled,self.review.ai.toggled):
+            signal.connect(lambda _: self.review.images.setEnabled(self.review.ai.isChecked() and not self.relayout_only.isChecked() and not self.busy))
         self.translate_graphics=QCheckBox("图片翻译（历史偏好）")
         self.translate_graphics.setToolTip("兼容旧版偏好；新正文不自动补译图表。")
         self.translate_graphics.hide()  # Retain the old preference; never auto-start graphics.
@@ -1005,11 +1008,6 @@ class DocumentPage(QWidget):
     def set_profiles(self, profiles, active_id):
         self.profiles = {p.id: p for p in profiles}
         self.active_id = active_id
-        profile = self.profiles.get(active_id)
-        stamp = (profile.id, profile.base_url, profile.model, profile.api_mode) if profile else None
-        if stamp != getattr(self, '_review_profile', None):
-            self.review.ai.setChecked(False)
-            self._review_profile = stamp
         self.graphics_refresh_requested.emit()
 
     def preferences(self):
@@ -1021,6 +1019,7 @@ class DocumentPage(QWidget):
             document_graphics_figures=self.graphics_figures, document_graphics_tables=self.graphics_tables,
             document_mono=self.mono.isChecked(),
             document_bilingual=self.bilingual.isChecked(),
+            document_post_review=self.review.ai.isChecked(),
             document_bilingual_layout="side_by_side" if self.side_by_side.isChecked() else "alternating",
             document_column_widths={name: [getattr(self, name).columnWidth(i) for i in range(getattr(self, name).columnCount())]
                                     for name in ("files", "history") if not self._auto_columns[name]})
@@ -1046,10 +1045,11 @@ class DocumentPage(QWidget):
         self.graphics_figures, self.graphics_tables = settings.document_graphics_figures, settings.document_graphics_tables
         self.mono.setChecked(settings.document_mono)
         self.bilingual.setChecked(settings.document_bilingual)
+        self.review.ai.setChecked(settings.document_post_review)
         (self.side_by_side if settings.document_bilingual_layout=="side_by_side" else self.alternating).setChecked(True)
         for widget in (self.source_language,self.target,self.pdf_mode,self.chinese_font,self.latin_font):
             widget.currentIndexChanged.connect(lambda: self.preferences_changed.emit(self.preferences()))
-        for widget in (self.translate_graphics,self.mono,self.bilingual,self.side_by_side,self.alternating):
+        for widget in (self.translate_graphics,self.mono,self.bilingual,self.side_by_side,self.alternating,self.review.ai):
             widget.toggled.connect(lambda: self.preferences_changed.emit(self.preferences()))
 
     def choose_files(self):
@@ -1185,6 +1185,8 @@ class DocumentPage(QWidget):
 
     def set_busy(self, busy):
         self.busy = busy
+        self.review.ai.setEnabled(not busy)
+        self.review.images.setEnabled(not busy and self.review.ai.isChecked() and not self.relayout_only.isChecked())
         if not busy and self.progress.maximum() == 0:
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
@@ -1325,6 +1327,7 @@ class DocumentController(QObject):
                     bilingual_layout="side_by_side" if self.page.side_by_side.isChecked() else "alternating",
                     request_timeout=profile.document_timeout,
                     relayout_only=self.page.relayout_only.isChecked(),
+                    post_review=self.page.review.ai.isChecked(),
                     workflow="body" if layout_pdf else "legacy",
                     chinese_font=self.page.chinese_font.currentData() if layout_pdf else "",
                     latin_font=self.page.latin_font.currentData() if layout_pdf else "",
@@ -1344,6 +1347,7 @@ class DocumentController(QObject):
             set_state(self.page.status, "error")
             self.page.report.setPlainText("启动检查失败：" + self.page.status.text())
             return
+        self.confirm_review_images([job for job, _, _ in self.queue])
         self.cancelled = self.paused = False
         self.page._has_started_task=True
         self.total_requests = self.total_hits = 0
@@ -1356,6 +1360,22 @@ class DocumentController(QObject):
         for row_id in self.batch_ids:
             self.page.update_row(row_id, "待处理", 0, "等待处理")
         self.next_job()
+
+    def confirm_review_images(self, jobs):
+        from linguafloat.document_preflight import review_enabled
+        eligible = [j for j in jobs if review_enabled(j) and not j.relayout_only
+                    and j.provider.get('api_mode') in {'chat_completions', 'responses'}
+                    and QUrl(j.provider.get('base_url', '')).scheme() == 'https']
+        if not self.page.review.images.isChecked() or not eligible:
+            return
+        provider = eligible[0].provider
+        host = QUrl(provider['base_url']).host()
+        answer = MessageBox.question(self.page, '发送截图复核',
+            f"本批 {len(eligible)} 份 PDF 的原文页和译文页截图将发送至 {provider.get('name') or host}（{host}），可能计费。"
+            '不发送 PDF 文件。取消则继续文字校对，不发送截图。')
+        if answer == MessageBox.StandardButton.Yes:
+            for job in eligible:
+                job.review_images = True
 
     def graphics_record(self, identity, *, strict=False):
         """Use the same immutable artifact gate as the worker, without credentials."""
@@ -1657,16 +1677,19 @@ class DocumentController(QObject):
             state = f"已完成，{retained} 处未翻译" if retained else ("试译完成" if self.job.trial else "已完成")
             if event.get('transport_partial'):
                 state = f'部分完成，{retained} 处保留原文'
+            partial = retained or event.get('transport_partial') or event.get('review_partial')
+            if event.get('review_partial'):
+                state = '部分完成，译后校对有待核实项'
             self.page.update_row(self.row_id, state, 100,
                                  "\n".join([*event.get("outputs", []), *event.get("warnings", []), *event.get("issues", [])]))
-            self.batch_results[self.row_id] = "部分完成" if retained or event.get('transport_partial') else "完成"
+            self.batch_results[self.row_id] = "部分完成" if partial else "完成"
             self.update_batch()
             self.page.progress.setRange(0, 100)
             self.page.progress.setValue(100)
             notes = [*event.get("warnings", []), *event.get("issues", [])]
             self.page.status.set_task(Path(self.job.source).name, state,
                                       notes[0] if notes else f"已生成 {len(event.get('outputs', []))} 个结果文件")
-            set_state(self.page.status, "paused" if retained or event.get('transport_partial') else "success")
+            set_state(self.page.status, "paused" if partial else "success")
             self.job_requests, self.job_hits = event.get("requests", 0), event.get("cache_hits", 0)
             self.page.usage.setText(f"成功请求 {self.total_requests + self.job_requests} · 缓存命中 {self.total_hits + self.job_hits}")
             if event.get("performance", {}).get("operation_counts", {}).get("译后中间数据缓存命中"):
@@ -1675,10 +1698,9 @@ class DocumentController(QObject):
             if paths:
                 self.page.last_output = str(Path(paths[0]).parent)
                 self.item.setData(1, Qt.ItemDataRole.UserRole, self.page.last_output)
-                if (self.job.workflow == 'body' and self.job.source_language == 'en' and self.job.target == 'zh-Hans'
-                        and Path(self.job.source).suffix.lower() == '.pdf'):
-                    self.page.review.enqueue(self.job.job_id, self.job.source, event,
-                                             allow_ai=not self.job.relayout_only)
+                if event.get('preflight_sha256'):
+                    self.page.review.latest = self.job.job_id
+                    self.page.review.refresh()
             if self.page.file_tabs.currentIndex() == 0:
                 self.page.show_details(self.row_id)
         elif kind in {"error", "cancelled"}:

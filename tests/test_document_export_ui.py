@@ -77,7 +77,7 @@ def test_windows_liu_pdf_only_export_and_review(controller, application, monkeyp
         capture(prefix)
 
     review = page.review
-    assert review.ai.text() == 'AI 校对' and not review.ai.isChecked() and not hasattr(review, 'cancel')
+    assert review.ai.text() == 'AI校对' and review.ai.isChecked() and not hasattr(review, 'cancel')
     review.open.click()
     until = time.monotonic() + 30
     while review.process and time.monotonic() < until:

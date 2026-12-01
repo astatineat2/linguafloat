@@ -23,6 +23,45 @@ def test_linked_rows_do_not_invent_a_missing_glyph_or_split_a_formula():
     page=Page(pdf_paragraph=[para(t,(1,1,4,5)) for t in ('Ti','tleB','ody')]);assert not repair_linked_rows(page,regions)
 
 
+def test_fragmented_initial_uses_one_native_word_and_one_baseline():
+    from linguafloat.document_native_blocks import reflow_split_tokens
+    a=para('校准：J',(10,41,40,50)); dot=para('.',(40.3,42,42,50),'title'); b=para('P. 参与实验。',(10,12,102,50))
+    dot.pdf_paragraph_composition=[Part(pdf_character=PdfCharacter(char_unicode='.',box=dot.box,pdf_style=dot.pdf_style))]
+    ps=[a,dot,b]; frame=(10,41,102,50); word=('J.P.,',(35,41,48,50))
+    for words,lines,blocked in [([], [frame], set()), ([word], [frame,frame], set()),
+                                ([('J.S.',word[1])],[frame],set()),([word],[frame],{id(b)})]:
+        page=Page(pdf_paragraph=ps.copy()); assert not reflow_split_tokens(page,words,lines,blocked)
+        assert page.pdf_paragraph==ps
+    page=Page(pdf_paragraph=ps.copy()); b.box.x=55
+    assert not reflow_split_tokens(page,[word],[frame],set())  # neighboring column
+    b.box.x=10
+    assert reflow_split_tokens(page,[word],[frame],set())
+    assert len(page.pdf_paragraph)==1 and page.pdf_paragraph[0].unicode=='校准：J.P. 参与实验。'
+
+
+def test_mixed_script_backtrack_requires_actual_ink_at_two_positions():
+    from linguafloat.document_layout_review import ink_conflicts
+    with pymupdf.open() as doc:
+        for x,baseline,expected in [(42,100,True),(102,100,False),(42,116,False)]:
+            page=doc.new_page(); page.insert_text((32,100),'样本标识',fontname='china-s',fontsize=10)
+            page.insert_text((78,100),'Q.',fontsize=10);page.insert_text((x,baseline),'A B',fontsize=10)
+            assert bool(ink_conflicts(page,page.rect)[0])==expected
+
+
+def test_split_token_reflow_leaves_decimal_and_different_style_untouched():
+    from linguafloat.document_native_blocks import reflow_split_tokens
+    for text,word,tail,point_size in [('读数为1','1.4','4 时测量。',8),
+                                     ('浓度为1','1.4%','4% 时测量。',8),
+                                     ('附注：J','J.P.','P. 参与实验。',5)]:
+        a=para(text,(10,41,40,50)); b=para(tail,(10,12,102,50))
+        dot=para('.',(40.3,42,42,50),'title')
+        dot.pdf_paragraph_composition=[Part(pdf_character=PdfCharacter(
+            char_unicode='.',box=dot.box,pdf_style=PdfStyle(font_size=point_size)))]
+        parts=[a,dot,b]; page=Page(pdf_paragraph=parts.copy())
+        assert not reflow_split_tokens(page,[(word,(35,41,48,50))],[(10,41,102,50)],set())
+        assert page.pdf_paragraph==parts
+
+
 def test_addresses_require_each_source_anchor_not_just_multiple_small_numbers():
     anchors=[(1,Box(0,10,3,14),Box(0,10,100,18)),(2,Box(0,2,3,6),Box(0,2,100,10))];ps=[para('标题',(0,17,55,23),'title')]+[para('正文',(0,2,34,10)) for _ in range(3)]
     page=Page(pdf_paragraph=ps.copy());assert not reflow_numbered(page,[('numbered',Box(0,0,100,24),anchors)],set(),{})

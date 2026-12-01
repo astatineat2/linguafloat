@@ -185,8 +185,16 @@ def execute(job, key, store, control, emit, translator=None):
                         if not len(check):
                             raise DocumentError("输出 PDF 没有页面。")
             # Publish the complete set together; never modify the original file.
+            from linguafloat.document_preflight import REPORT, check_staged, review_enabled
+            review = None
+            if review_enabled(job):
+                review = check_staged(job, work, outputs, translator, emit)
+                warnings.insert(0, review['summary'])
+                control.checkpoint()
             publish = work / "publish"
             publish.mkdir()
+            if review is not None:
+                (publish / REPORT).write_text(json.dumps(review, ensure_ascii=False, indent=2), encoding='utf8')
             names = [prefix + (Path(path).stem + supplement + Path(path).suffix if supplement else Path(path).name)
                      for path in outputs]
             for path, name in zip(outputs, names):
@@ -309,6 +317,8 @@ def execute(job, key, store, control, emit, translator=None):
         issues = [f"{r['id']} · " + (f"第 {r['page']} 页" if "page" in r else
                   f"{r.get('location', '文档')} 第 {r.get('paragraph', '?')} 段") + " · " + r["reason"] for r in local_issues]
         result = {"outputs": paths, "warnings": warnings, "untranslated_regions": unresolved,
+                  "review_partial": bool(review and review['partial']),
+                  "preflight_sha256": artifact_digest(target / REPORT) if review else '',
                   "export_manuscript": export_record,
                   "export_unavailable": export_reason,
                   "parent_job_id": job.parent_job_id,
@@ -322,7 +332,7 @@ def execute(job, key, store, control, emit, translator=None):
                   "reference_boundary": job.reference_boundary,
                   "requests": translator.calls, "cache_hits": translator.hits,
                   "performance": emit.summary(), "usage": getattr(translator, "token_usage", {})}
-        store.status(job, "partial" if transport_partial else "completed", result)
+        store.status(job, "partial" if transport_partial or result['review_partial'] else "completed", result)
         row = store.db.execute("SELECT details FROM jobs WHERE id=?", (job.job_id,)).fetchone()
         result["elapsed_seconds"] = json.loads(row[0]).get("elapsed_seconds")
         emit({"type": "finished", **result})

@@ -55,11 +55,15 @@ def keep_decimal_units_together(units):
         text = text or '\ufffc'
         chunks.append(text)
         owners.extend([index] * len(text))
-    for match in re.finditer(r'(?<![A-Za-z0-9_.])[-+\u2212]?\d+\.\d+', ''.join(chunks)):
+    comparison = False
+    for match in re.finditer(r'(?P<comparison>(?:[（(]\s*)?[<>≤≥]\s*\d+\.\d+\s*[ΩΩ]\s*[·∙・⋅]\s*cm\b)'
+                             r'|(?<![A-Za-z0-9_.])[-+\u2212]?\d+\.\d+', ''.join(chunks)):
         start, end = owners[match.start()], owners[match.end()-1]
         if start != end:
             for unit in units[start:end+1]:
                 unit.can_break_line_cache = False
+            comparison |= bool(match['comparison'])
+    return comparison
 
 
 def emails_fit_lines(placed, addresses):
@@ -179,6 +183,8 @@ class LayoutPolicy:
         self.source_subscripts = {}
         self.source_structures = {}
         self.source_identifier_links = {}
+        self.source_wrapped_uris = {}
+        self.source_plot_bases = {}
         self.source_date_rows = {}
         self.source_page_sizes = {}
         self.frontmatter = {}
@@ -240,6 +246,8 @@ class LayoutPolicy:
                         self.source_structures[number]['preserve'].extend(rows(page))
                     from linguafloat.document_publication import split_identifier_links
                     self.source_identifier_links[number] = split_identifier_links(page)
+                    from linguafloat.document_publisher_footer import wrapped_uri_labels
+                    self.source_wrapped_uris[number] = wrapped_uri_labels(page)
                     from linguafloat.document_publication import date_rows
                     self.source_date_rows[number] = date_rows(page)
                     self.source_page_sizes[number] = (page.rect.width,page.rect.height)
@@ -256,6 +264,9 @@ class LayoutPolicy:
                     self.source_lines[number] = [(r[0], height-r[3], r[2], height-r[1])
                                                  for line in lines for r in [line["bbox"]]]
                     spans = [s for line in lines for s in line["spans"]]
+                    if any('inline-eq-' in s['text'] for s in spans):
+                        from linguafloat.document_proof_fragments import plot_base_evidence, plotted_math_lines
+                        self.source_plot_bases[number] = plot_base_evidence(plotted_math_lines(page))
                     candidates = []
                     for span in spans:
                         if span["size"] >= 8 or not re.fullmatch(r"[A-Za-z0-9]{1,12}", span["text"]):
@@ -268,6 +279,8 @@ class LayoutPolicy:
                                 candidates.append((span["text"], (a[0], height - a[3], a[2], height - a[1])))
                                 break
                     self.source_subscripts[number] = candidates
+        from linguafloat.document_proof_fragments import resistivity_witnesses
+        self.source_resistivity = resistivity_witnesses(self.source_words.values())
 
     def obstacles(self, page, paragraph):
         result = [tuple(r["box"]) for r in self.retained_regions.get(page.page_number, [])]
@@ -315,12 +328,42 @@ class LayoutPolicy:
         from linguafloat.document_richtext import protect_author_identities
         protect_author_identities(page, self.source_structures.get(page.page_number, {}), cached=True)
         from linguafloat.document_structure import normalize_cjk_runs
+        from linguafloat.document_formula_binding import bind_formulas, fit_running_page_number
+        from linguafloat.document_native_review import record_runs
         from linguafloat.document_richtext import normalize_prose_spaces
+        from linguafloat.document_publisher_footer import normalize_uri_run, access_notice_heading
         for paragraph in page.pdf_paragraph:
+            if labels := self.source_wrapped_uris.get(page.page_number):
+                runs=[]
+                for part in paragraph.pdf_paragraph_composition:
+                    if run := part.pdf_same_style_unicode_characters:
+                        normalized = normalize_uri_run(run.unicode, labels)
+                        if normalized != run.unicode:
+                            run.unicode = normalized
+                            self.geometry_repairs.append(dict(page=page.page_number+1, kind='wrapped_source_uri'))
+                        runs.append(run)
+                if paragraph.box and any(run.unicode.strip() in labels for run in runs):
+                    b=paragraph.box
+                    source=' '.join(w for w,(x,y,r,t) in self.source_words.get(page.page_number,())
+                                    if b.x-1<=(x+r)/2<=b.x2+1 and b.y-1<=(y+t)/2<=b.y2+1)
+                    idx=access_notice_heading([r.unicode for r in runs],source)
+                    if idx is not None:
+                        runs[idx].unicode=runs[idx].unicode.rstrip()+'：'
+            if fit_running_page_number(paragraph,self.source_words.get(page.page_number,()),page.pdf_paragraph):
+                self.geometry_repairs.append(dict(page=page.page_number+1,kind='running_page_number_width'))
+            if id(paragraph) not in self.failed_paragraphs and paragraph.layout_label in {'plain text','figure_caption','table_caption'} and not paragraph.vertical:
+                from linguafloat.document_proof_fragments import repair_fragments,restore_plot_bases
+                words=self.source_words.get(page.page_number,())
+                self.geometry_repairs.extend(dict(page=page.page_number+1,**r) for r in restore_plot_bases(paragraph,self.source_plot_bases.get(page.page_number,())))
+                self.geometry_repairs.extend(dict(page=page.page_number+1,**r) for r in repair_fragments(
+                    paragraph,words,self.source_characters.get(page.page_number,()),self.source_resistivity))
+                self.geometry_repairs.extend(dict(page=page.page_number+1,**r) for r in bind_formulas(paragraph,self.source_words.get(page.page_number,())))
             changed = normalize_cjk_runs(paragraph) + normalize_prose_spaces(paragraph)
             if changed:
                 self.geometry_repairs.append(dict(page=page.page_number+1, kind='cjk_boundary_spaces', runs=changed))
-        from linguafloat.document_native_blocks import reflow_captions, reflow_numbered
+        from linguafloat.document_native_blocks import reflow_captions, reflow_numbered, reflow_split_tokens
+        self.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
+            reflow_split_tokens(page,self.source_words.get(page.page_number,()),self.source_lines.get(page.page_number,()),self.failed_paragraphs))
         self.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
             reflow_numbered(page,self.native_blocks.get(page.page_number,()),self.failed_paragraphs,self.row_order_offsets,self.source_words.get(page.page_number,())))
         self.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
@@ -386,6 +429,8 @@ class LayoutPolicy:
         for paragraph in page.pdf_paragraph:
             if paragraph.box:
                 self.original_boxes[id(paragraph)] = copy.copy(paragraph.box)
+                if self.scientific:
+                    record_runs(self.scientific.translator,page.page_number,paragraph)
 
     def exclude_frontmatter(self,page):
         from linguafloat.document_frontmatter import paragraph_in_plan
@@ -409,7 +454,7 @@ class LayoutPolicy:
                   and re.search(r"[\u4e00-\u9fff]", p.unicode or "")]
         for paragraph in list(page.pdf_paragraph):
             text = (paragraph.unicode or "").strip()
-            if paragraph.layout_label == 'fallback_line' and re.fullmatch(r'[A-Za-z]', text) and paragraph.box:
+            if paragraph.layout_label in {'fallback_line','title'} and re.fullmatch(r'[A-Za-z]', text) and paragraph.box:
                 x0, y0, x1, y1 = bounds(paragraph)
                 middle = (y0+y1)/2
                 words = self.source_words.get(page.page_number, [])
@@ -418,9 +463,10 @@ class LayoutPolicy:
                            and abs(c-x1) <= 1.5]
                 if len(matches) == 1:
                     a,b,c,d = matches[0]
-                    if any(p.xobj_id == paragraph.xobj_id and p.box.x <= a+.5
+                    owners=titles+[p for p in page.pdf_paragraph if p.layout_label=='abandon' and p.box and re.search('[㐀-鿿]',p.unicode or '')]
+                    if any(p is not paragraph and p.xobj_id == paragraph.xobj_id and p.box.x <= a+.5
                            and abs(p.box.x2-x0) <= 1.5 and p.box.y <= middle <= p.box.y2
-                           for p in titles):
+                           for p in owners):
                         from linguafloat.document_geometry import owns
                         from linguafloat.document_scientific import composition_chars
                         parts = paragraph.pdf_paragraph_composition
@@ -522,7 +568,8 @@ class LayoutPolicy:
         if not paragraph.box:
             raise DocumentError(f"[PDF 段落缺少坐标] 原始第 {page.page_number + 1} 页，无法安全排版。")
         units = self.normalize_dropcap(units, paragraph, page) if apply_layout else units
-        keep_decimal_units_together(units)
+        if keep_decimal_units_together(units):
+            use_english_line_break = True
         addresses = keep_email_units_together(units) if '@' in (paragraph.unicode or '') else []
         original = self.original_boxes.get(id(paragraph), paragraph.box)
         obstacles = self.obstacles(page, paragraph)

@@ -723,6 +723,9 @@ def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
     def project(page, erased, path, dest):
         with fitz.open() as clean:
             clean.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+            if page.parent is source.parent:
+                from linguafloat.document_running_header import preserve_tagged_hyphens
+                preserve_tagged_hyphens(page,clean[0])
             from linguafloat.document_publisher_footer import _explicit_text_matrices
             if erased and not _explicit_text_matrices(clean[0]):
                 raise DocumentError('参考文献文字恢复遇到未验证的内联图像流；已停止保存。')

@@ -1,5 +1,22 @@
 """Local diagnostics on the saved page, independent of translation eligibility."""
 from collections import defaultdict
+from itertools import zip_longest
+
+
+def reference_difference(original, target):
+    def indexed(text): return [(ch,i) for i,ch in enumerate(text) if not ch.isspace()]
+    a,b = indexed(original),indexed(target)
+    delta = [(left,right) for left,right in zip_longest(a,b,fillvalue=('',None)) if left[0]!=right[0]]
+    if not delta: return None
+    def excerpt(text,position):
+        at=len(text) if position is None else position
+        return ('…' if at>80 else '') + text[max(0,at-80):at+100] + ('…' if at+100<len(text) else '')
+    if all(left[0]=='\u00ad' and right[0]=='-' for left,right in delta):
+        detail=f'文献区有 {len(delta)} 处原文软连字符（U+00AD）在成品中复制为普通连字符（U+002D）；其余非空白字符一致。'
+    else:
+        detail='此处原文和成品的可复制文字不同，以下摘录定位到第一处差异。'
+    left,right=delta[0]
+    return detail,excerpt(original,left[1]),excerpt(target,right[1])
 
 
 def ink_conflicts(page, panel):
@@ -7,11 +24,19 @@ def ink_conflicts(page, panel):
 
     cells = defaultdict(list)
     collisions = defaultdict(list)
+    mixed = []
+    previous = None
+    reversal = None
     outside = []
     for i, span in enumerate(page.get_texttrace()):
         if span['type'] not in (0, 1) or span['opacity'] <= .05 or span['dir'][0] < .99:
             continue
         for code, _, point, bounds in span['chars']:
+            if panel.contains(point):
+                size=span['size']
+                if previous and abs(point[1]-previous[1])<size*.16 and point[0]<previous[0]-size:
+                    reversal=(point[0],previous[0],point[1],size)
+                previous=point
             if not chr(code).isalnum():
                 continue
             box = Rect(bounds)
@@ -27,20 +52,32 @@ def ink_conflicts(page, panel):
                     for b in range(int(core.y0//9), int(core.y1//9)+1)]
             matched = set()
             for key in keys:
-                for j, previous, old_seq, old_type in cells[key]:
+                for j, prior_core, old_seq, old_type, prior_code in cells[key]:
                     if j == i or j in matched or (abs(old_seq-span['seqno']) <= 1 and span['type'] != old_type):
                         continue
-                    if abs((previous.y0+previous.y1)/2-y) > max(2, box.height*.36):
+                    if abs((prior_core.y0+prior_core.y1)/2-y) > max(2, box.height*.36):
                         continue
-                    if (core & previous).get_area() > .35*min(core.get_area(), previous.get_area()):
+                    if (core & prior_core).get_area() > .35*min(core.get_area(), prior_core.get_area()):
                         collisions[j, i].append(box)
                         matched.add(j)
-                cells[key].append((i, core, span['seqno'], span['type']))
+                        if reversal and reversal[0]-1<=point[0]<reversal[1] and abs(point[1]-reversal[2])<size*.16:
+                            cross=((0x3400<=code<=0x9fff and chr(prior_code).isascii()) or
+                                   (0x3400<=prior_code<=0x9fff and chr(code).isascii()))
+                            mixed.append((reversal,tuple(box),tuple(prior_core),cross))
+                cells[key].append((i, core, span['seqno'], span['type'],code))
     regions = defaultdict(dict)
     for boxes in collisions.values():
         for box in boxes:
             regions[int(box.y0//20)][tuple(box)] = box
     overlap = next((list(boxes.values()) for boxes in regions.values() if len(boxes) >= 4), ())
+    if not overlap:
+        clusters=defaultdict(dict)
+        crossed=set()
+        for event,box,old,cross in mixed:
+            if cross: crossed.add(event)
+            clusters[event].setdefault(old,box)
+        overlap=next(([Rect(b) for b in hit.values()] for event,hit in clusters.items()
+                      if event in crossed and len(set(hit.values()))>=2),())
     return overlap, outside, bool(cells)
 
 
@@ -71,11 +108,8 @@ def findings(source, saved, panel, reference_areas=(), *, aligned=False):
         box = Rect(area) + offset
         original = source.get_textbox(Rect(area)).strip()
         target = saved.get_textbox(box).strip()
-        compact = lambda text: ''.join(text.split())
-        if original and compact(original) != compact(target):
-            yield issue('layout-reference', 'confirmed', box,
-                        '应原样保留的参考文献区域与原文的可复制文字不一致；可能存在错位、重复绘制或裁切。',
-                        original[:450], target[:450])
+        if original and (difference := reference_difference(original,target)):
+            yield issue('layout-reference', 'confirmed', box, *difference)
         wrong = [item for item in source.get_links() if item.get('uri') and Rect(area).contains(item['from'])
                  and not any(link.get('uri') == item['uri'] and
                              ((Rect(item['from']) + offset) & link['from']).get_area() >= .7*Rect(item['from']).get_area()

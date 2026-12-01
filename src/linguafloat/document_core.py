@@ -186,6 +186,8 @@ class DocumentJob:
     workflow: str = "legacy"
     parent_job_id: str = ""
     graphics_source: str = ""
+    post_review: bool = True
+    review_images: bool = False
 
     def validate(self):
         if self.workflow not in {"legacy", "body", "graphics"}:
@@ -287,7 +289,7 @@ class JobStore:
                     endpoint_sha256=hashlib.sha256(job.provider.get("base_url", "").encode()).hexdigest(),
                     pages=job.pages, target=job.target, source_language=job.source_language,
                     pdf_mode=job.pdf_mode, relayout_only=job.relayout_only,
-                    skip_references=job.skip_references,
+                    skip_references=job.skip_references, post_review=job.post_review, review_images=job.review_images,
                     reference_policy="bibliography-only-v3" if job.skip_references else "disabled",
                     app_version=__version__, mono=job.mono, bilingual=job.bilingual,
                     bilingual_layout=job.bilingual_layout, translate_tables=job.translate_tables,
@@ -529,7 +531,7 @@ class DocumentTranslator:
             message += f"（{details.get('wait_reason', '等待并发名额')}，本轮排队 {details.get('queue_seconds', 0):.0f} 秒）"
         if state == "retry":
             message += f"（退避 {details.get('retry_after', 0):.0f} 秒）"
-        self.emit(dict(type="activity", stage="翻译中", stage_key="requests", value=None,
+        self.emit(dict(type="activity", stage=getattr(self,'request_stage','翻译中'), stage_key="requests", value=None,
                        message=message, request=event))
         if state == "retry":
             self.attempt_started.pop(identity, None)

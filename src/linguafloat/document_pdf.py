@@ -899,6 +899,9 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     def save_snapshot(engine, docs):
         if Path(engine.translation_config.input_file).resolve() != Path(job.source).resolve():
             return
+        if getattr(job,'post_review',False) and job.workflow=='body' and job.bilingual:
+            from linguafloat.document_repair_output import capture_accepted
+            capture_accepted(translator, docs)
         # Older snapshots can split a chemical base and subscript. Recover exact
         # original glyphs locally, without OCR, layout detection or model requests.
         needs_source_geometry = any(part.pdf_formula
@@ -965,6 +968,8 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                 result = PDFCreater(prepared, docs, translation_config, boxes).write(translation_config)
                 result.original_pdf_path = translation_config.input_file
                 return result
+            if getattr(translator,'_native_plan',None):
+                raise DocumentError('局部纠正缺少匹配的排版底稿，未重新翻译。')
         return original_single(monitor, translation_config)
 
     policy.before_layout = save_snapshot
@@ -1188,6 +1193,8 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                 contacts=repair_author_identifiers(source[number],rendered[number],(job.chinese_font,job.latin_font))
                 if contacts:details.extend(contacts)
                 if details:publication[number]=dict(dates=dates,contacts=contacts)
+        from linguafloat.document_running_header import recurring_headers, restore_headers
+        running_headers=recurring_headers(source)
         for ordinal, number in enumerate(pages, 1):
             control.checkpoint()
             page_started = active_clock(control)
@@ -1195,6 +1202,8 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
             if reference_page_only(job.reference_boundary if job.skip_references else {}, number):
                 with fitz.open() as fragment:
                     fragment.insert_pdf(source, from_page=number, to_page=number)
+                    from linguafloat.document_running_header import preserve_tagged_hyphens
+                    preserve_tagged_hyphens(source[number],fragment[0])
                     page_map.append(dict(source=number, start=len(mono), count=len(fragment), selected=False))
                     mono.insert_pdf(fragment)
                     if job.bilingual:
@@ -1290,6 +1299,8 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                 measured("参考文献原文恢复", started, number)
                 from linguafloat.document_publisher_footer import restore_publisher_footer
                 restore_publisher_footer(source[number], fragment[0])
+                if number in running_headers:
+                    restore_headers(source,number,fragment[0],running_headers[number])
                 # Inspect the actual content before adding diagnostic ink near adjacent fields.
                 from linguafloat.document_publisher_footer import restore_printed_urls
                 restore_printed_urls(source[number], fragment[0])

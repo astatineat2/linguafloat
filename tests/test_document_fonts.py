@@ -201,7 +201,7 @@ def test_real_typesetting_embedding_encoding_and_synthetic_rendering(pdf_runtime
                 unit = TypesettingUnit(unicode=char, font=face, original_font=original, font_size=24,
                     style=PdfStyle(font_id="Source", font_size=24,
                                    graphic_state=GraphicState(passthrough_per_char_instruction=
-                                       "/LFColor cs 0.1 0.2 0.3 scn" if named_color else "0.1 0.2 0.3 rg")),
+                                       "/LFColor cs 0.1 0.2 0.3 scn /LFColor CS 1 0 0 SCN" if named_color else "0.1 0.2 0.3 rg 1 0 0 RG")),
                     xobj_id=0).relocate(x, 280-row*65, 1)
                 characters, _, _ = unit.render()
                 page.pdf_character.extend(characters)

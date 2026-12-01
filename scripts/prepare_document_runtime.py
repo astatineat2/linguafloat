@@ -9,6 +9,15 @@ import sys
 from pathlib import Path
 
 
+PREFLIGHT_WORKER_MODULES = (
+    "document_formula_binding",
+    "document_native_review",
+    "document_proof_fragments",
+    "document_repair_output",
+    "document_running_header",
+)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -31,6 +40,9 @@ def main():
     (destination / "python313._pth").write_text(".\nDLLs\nLib\nLib/site-packages\nimport site\n", encoding="ascii")
     target_source = destination / "src" / "linguafloat"
     target_source.mkdir(parents=True, exist_ok=True)
+    for module in (*PREFLIGHT_WORKER_MODULES, "document_preflight"):
+        name = module + ".py"
+        shutil.copy2(project / "src" / "linguafloat" / name, target_source / name)
     for name in ('document_native_blocks.py','document_native_identifiers.py','document_quantities.py','document_export.py','document_word_export.py','document_review.py','document_layout_review.py','latex_project.py','latex_manuscript.py',
                  'document_panel_text.py','document_clip.py','document_reviewed.py','document_glyph_patch.py',
                  'document_accents.py','document_scan_consensus.py','document_rotated_notes.py',

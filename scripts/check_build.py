@@ -3,6 +3,7 @@ from pathlib import Path
 import argparse
 from types import CodeType
 from PyInstaller.archive.readers import ZlibArchiveReader
+from prepare_document_runtime import PREFLIGHT_WORKER_MODULES
 
 
 def fingerprint(code):
@@ -26,7 +27,7 @@ for path in (root / "src/linguafloat").glob("*.py"):
     if path.stem in {"__main__", "cc_switch_ui"}:
         continue
     module = "linguafloat" if path.stem == "__init__" else f"linguafloat.{path.stem}"
-    if path.stem in {'document_native_blocks','document_panel_text','document_clip','document_reviewed','document_glyph_patch',
+    if path.stem in {*PREFLIGHT_WORKER_MODULES, 'document_native_blocks','document_panel_text','document_clip','document_reviewed','document_glyph_patch',
                      'document_accents','document_scan_consensus','document_rotated_notes',
                      'document_inline_publication','document_link_anchors','document_source_fidelity',
                      'document_quantities','document_layout_review','latex_manuscript'}:
@@ -56,5 +57,6 @@ for name in ("document_fonts.py", "document_structure.py", "document_navigation.
     assert (args.dist_dir / "document-runtime/src/linguafloat" / name).read_bytes() == (root / "src/linguafloat" / name).read_bytes()
 assert (args.dist_dir / 'document-runtime/src/linguafloat/document_export.py').read_bytes() == (root / 'src/linguafloat/document_export.py').read_bytes()
 assert (args.dist_dir / 'document-runtime/src/linguafloat/document_review.py').read_bytes() == (root / 'src/linguafloat/document_review.py').read_bytes()
+assert (args.dist_dir / 'document-runtime/src/linguafloat/document_preflight.py').read_bytes() == (root / 'src/linguafloat/document_preflight.py').read_bytes()
 print(f"Portable build verified: {checked} Python modules and 6 image assets match source.")
 assert (args.dist_dir/'document-runtime/src/linguafloat/latex_project.py').read_bytes()==(root/'src/linguafloat/latex_project.py').read_bytes()

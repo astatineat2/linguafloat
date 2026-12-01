@@ -82,6 +82,18 @@ def test_decimal_wrap_guard_joins_native_and_translated_units_without_marking_ci
     assert [u.can_break_line_cache for u in units] == [None, False, False, False, None, None, None, None]
 
 
+def test_protect_inequality_and_resistivity_unit_from_wrapping_apart():
+    from types import SimpleNamespace as NS
+    from linguafloat.document_layout import keep_decimal_units_together
+
+    for unit,atomic in [('Ω·cm',True),('Ω/cm',False)]:
+        measurement=f'(< 0.04 {unit}'
+        units=[NS(try_get_unicode=lambda c=c:c,formular=None,can_break_line_cache=None) for c in ' '+measurement+'，']
+        assert keep_decimal_units_together(units) is atomic
+        assert all(u.can_break_line_cache is False for u in units[1:-1]) is atomic
+        assert units[0].can_break_line_cache is units[-1].can_break_line_cache is None
+
+
 def test_mapped_math_font_and_subscripts_keep_original_glyph_ids():
     paragraph, chars = paragraph_fixture()
     assert protect_math(paragraph, {"math": "AdvP4C4E46", "body": "TimesRoman"})

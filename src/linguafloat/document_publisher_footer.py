@@ -129,6 +129,39 @@ def restore_contact_labels(source,target,lang,font_pair=('','')):
     return count
 
 
+def wrapped_uri_labels(page):
+    """Recover one printed address split across native link rectangles."""
+    from collections import defaultdict
+    if page.rotation:
+        return set()
+    fragments = defaultdict(list)
+    for link in page.get_links():
+        uri = link.get('uri', '')
+        if link['kind'] == fitz.LINK_URI and re.fullmatch(r'https?://[^\s\u200b]+', uri):
+            box = link['from']
+            text = re.sub(r'[\s\u200b]+', '', page.get_text('text', clip=box+(-.05,-.05,.05,.05)))
+            if text:
+                fragments[uri].append((round(box.y0), box.x0, text))
+    return {uri for uri, parts in fragments.items() if len(parts) > 1
+            and ''.join(text for _, _, text in sorted(parts)) in (uri, uri+'.')}
+
+
+def normalize_uri_run(text, labels):
+    key = re.sub(r'[\s\u200b]+', '', text)
+    if key not in labels:
+        return text
+    return text[:len(text)-len(text.lstrip())] + key + text[len(text.rstrip()):]
+
+
+def access_notice_heading(runs, source):
+    if not re.search(r'\bOpen Access\s+This (?:article|work) is licensed\b',source):
+        return None
+    indices=[i for i,t in enumerate(runs) if t.strip()=='开放获取' and 0<i<len(runs)-1
+             and runs[i-1].lstrip().startswith('\u00a9')
+             and re.match(r'\s*(?:本文|本作品).{0,60}(?:许可|协议)',runs[i+1])]
+    return indices[0] if len(indices)==1 else None
+
+
 def restore_printed_urls(source, target, clip=None):
     """Bind a unique, intact printed URL to its original HTTP(S) action."""
     from collections import defaultdict
@@ -137,6 +170,8 @@ def restore_printed_urls(source, target, clip=None):
     if source.rotation or target.rotation:
         return 0  # Link and extracted-word coordinates use different spaces on rotated pages.
     count = 0
+    for uri in wrapped_uri_labels(source):
+        actions[uri].add(uri)
     fitz.JM_refresh_links(target._pdf_page())
     existing=list(target.get_links())
     for item in verified_native_links(source,target,clip):
@@ -196,6 +231,10 @@ def restore_printed_urls(source, target, clip=None):
     for *coords, word, _, _, _ in target.get_text('words', clip=clip):
         if word in actions:
             locations[word].append(fitz.Rect(coords))
+        elif word[-1:] in '.。' and word[:-1] in actions:
+            label = word[:-1]
+            hits = target.search_for(label, clip=fitz.Rect(coords)+(-.1,-.1,.1,.1))
+            locations[label].extend(h for h in hits if target.get_textbox(h).strip() == label)
         elif '：' in word:
             # A Chinese field label can share one PDF word with its URL. Bind
             # only the literal URL glyphs, never the prefix or a longer path.

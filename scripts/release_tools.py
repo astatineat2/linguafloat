@@ -79,7 +79,8 @@ def write_source(output: Path):
     build_scripts = ["build_documents.ps1", "build.ps1", "check_build.py", "prepare_document_runtime.py",
                      "prepare_assets.py", "document_worker_entry.py", "updater_entry.py", "updater_window.py", "collect_licenses.py",
                      "publish_portable.py", "release_tools.py", "github_publish.py", "complete_release_sources.py",
-                     "finalize_release_inventory.py", "build_distribution.py", "build_installer.ps1"]
+                     "finalize_release_inventory.py", "build_distribution.py", "build_installer.ps1",
+                     "check_pdf_sample.py", "replay_quality_samples.py"]
     committed = set(subprocess.check_output(
         ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=ROOT
     ).decode("utf-8").split("\0"))
