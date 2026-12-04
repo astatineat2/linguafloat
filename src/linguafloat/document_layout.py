@@ -600,8 +600,20 @@ class LayoutPolicy:
                         continue
                     if addresses and not emails_fit_lines(placed, addresses):
                         continue
-                    from linguafloat.document_geometry import space_formula_lines
+                    from linguafloat.document_geometry import shift_unit, space_formula_lines
                     placed, fits = space_formula_lines(placed, box, size*scale)
+                    fitted_box = box
+                    if not fits and paragraph.layout_label == 'title' and not paragraph.vertical:
+                        ink = [u for u in placed if not u.is_space]
+                        if ink and all(u.unicode and not u.formular for u in ink) and len({
+                                round(getattr(u, '_lf_line_y', u.box.y), 3) for u in ink}) == 1:
+                            # Latin source ink can be shorter than a single CJK line.
+                            lift = box.y - min(u.box.y for u in ink)
+                            if 0 < lift <= size * scale / 2:
+                                from babeldoc.format.pdf.document_il import Box
+                                fitted_box = Box(box.x, box.y, box.x2, box.y2 + lift)
+                                placed = [shift_unit(u, lift) for u in placed]
+                                fits = True
                     if not fits:
                         continue
                     # The engine tests baselines only; also reject glyphs outside
@@ -609,12 +621,12 @@ class LayoutPolicy:
                     if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox)):
                         continue
                     if apply_layout:
-                        self.apply(engine, paragraph, page, placed, box, scale)
+                        self.apply(engine, paragraph, page, placed, fitted_box, scale)
                         self.records.append(dict(page=page.page_number + 1, text=paragraph.unicode, role=paragraph.layout_label,
                                                  size=size * scale, original_size=size,
                                                  adjustment_reason='原区域安全排版需要局部缩小' if scale < 1 else '',
-                                                 spacing=spacing, box=bounds(box),
-                                                 expanded=bounds(box) != bounds(original)))
+                                                 spacing=spacing, box=bounds(fitted_box),
+                                                 expanded=bounds(fitted_box) != bounds(original)))
                     return scale, placed if apply_layout else None
         if not apply_layout:
             return 1.0, None
@@ -849,6 +861,7 @@ class LayoutPolicy:
         from babeldoc.format.pdf.document_il.midend.il_translator import ILTranslator
         from babeldoc.format.pdf.document_il.midend.il_translator_llm_only import ILTranslatorLLMOnly
         self._saved = dict(relocate=TypesettingUnit.relocate, find=Typesetting._find_optimal_scale_and_layout,
+                           break_width=Typesetting._get_width_before_next_break_point,
                            document=Typesetting.typesetting_document, write=PDFCreater.write,
                            add_font=FontMapper.add_font, units=Typesetting.create_typesetting_units,
                            translate=ILTranslator.translate, translate_llm=ILTranslatorLLMOnly.translate,
@@ -865,6 +878,11 @@ class LayoutPolicy:
             result = policy._saved["relocate"](unit, x, y, scale)
             result._lf_line_y = y
             return result
+
+        def break_width(engine, units, scale):
+            width = policy._saved['break_width'](engine, units, scale)
+            # BabelDOC 0.6.2 includes the current glyph, which its caller already adds.
+            return max(0, width - units[0].width * scale) if width else 0
 
         def document(engine, docs):
             if policy.translation_failures:
@@ -957,7 +975,8 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in attach_detached_citations(page))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in
                     repair_split_captions(page, policy.caption_words.get(page.page_number,
-                                          policy.source_words.get(page.page_number, []))))
+                                          policy.source_words.get(page.page_number, [])),
+                                          policy.native_blocks.get(page.page_number, [])))
                 for index, paragraph in enumerate(page.pdf_paragraph):
                     locations[id(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
             translator = policy.scientific.translator if policy.scientific else None
@@ -1153,6 +1172,7 @@ class LayoutPolicy:
         Typesetting.typesetting_document = document
         Typesetting.render_paragraph = typeset_paragraph
         TypesettingUnit.relocate = relocate
+        Typesetting._get_width_before_next_break_point = break_width
         Typesetting._find_optimal_scale_and_layout = lambda engine, *args, **kwargs: policy.find(engine, *args, **kwargs)
         PDFCreater.write = write
         FontMapper.add_font = add_font
@@ -1176,6 +1196,7 @@ class LayoutPolicy:
         from babeldoc.format.pdf.document_il.midend.il_translator import ILTranslator
         from babeldoc.format.pdf.document_il.midend.il_translator_llm_only import ILTranslatorLLMOnly
         Typesetting._find_optimal_scale_and_layout = self._saved["find"]
+        Typesetting._get_width_before_next_break_point = self._saved['break_width']
         TypesettingUnit.relocate = self._saved["relocate"]
         Typesetting.typesetting_document = self._saved["document"]
         Typesetting.render_paragraph = self._saved["typeset_paragraph"]

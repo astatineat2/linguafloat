@@ -15,45 +15,73 @@ DECIMAL_COMMA = re.compile(r'(?<![\w.,])([0-9]+),([0-9]+)(?![\d.,])', re.ASCII)
 GROUPS = re.compile(r'(?<![\w.,])\d{1,3}(?:,\d{3})+(?![\d,])', re.ASCII)
 COUNT_NOUN = re.compile(r'\s+(?:samples?|patients?|participants?|cases?|cells?|trials?|records?)\b', re.I)
 MONTHS = 'January February March April May June July August September October November December'.split()
-MONTH_NAMES = '|'.join(MONTHS)
-FULL_DATE = re.compile(
-    rf'(?<![A-Za-z0-9_.])(?P<day_first>[0-9]{{1,2}})\s+(?P<month_after>{MONTH_NAMES})\s+(?P<year_after>[0-9]{{4}})(?![A-Za-z0-9_]|\.\d)'
-    rf'|(?<![A-Za-z0-9_])(?P<month_first>{MONTH_NAMES})\s+(?P<day_after>[0-9]{{1,2}})(?:\s*[,\uff0c]\s*|\s+)(?P<year_last>[0-9]{{4}})(?![A-Za-z0-9_]|\.\d)'
-    r'|(?<!\d)(?P<year_zh>\d{4})\s*\u5e74\s*(?P<month_zh>\d{1,2})\s*\u6708\s*(?P<day_zh>\d{1,2})\s*\u65e5', re.I)
-MONTH_DAY = re.compile(r'\b('+MONTH_NAMES+r')\s+(\d{1,2})\b(?!\.\d)',re.I)
+MONTH_NUMBER = {name.lower(): number for number, month in enumerate(MONTHS, 1)
+                for name in (month, month[:3])}
+MONTH_NUMBER['sept'] = 9
+MONTH_NAMES = '|'.join(sorted(MONTH_NUMBER, key=len, reverse=True))
+MONTH = rf'(?:{MONTH_NAMES})\.?'
+DAY = r'[0-9]{1,2}'
+ORDINAL = r'(?:st|nd|rd|th)?'
+YEAR = r'[0-9]{4}(?![A-Za-z0-9_]|[.,]\d)'
+DATE = re.compile(
+    rf'(?<![A-Za-z0-9_.])(?P<day_first>{DAY}){ORDINAL}\s+(?P<month_after>{MONTH})\s+(?P<year_after>{YEAR})'
+    rf'|(?<![A-Za-z0-9_])(?P<month_first>{MONTH})\s+(?P<day_after>{DAY}){ORDINAL}(?:\s*[,\uff0c]\s*|\s+)(?P<year_last>{YEAR})'
+    rf'|(?<![A-Za-z0-9_])(?P<month_only>{MONTH})\s+(?P<year_only>{YEAR})'
+    r'|(?<!\d)(?P<year_zh>\d{4})\s*\u5e74\s*(?P<month_zh>\d{1,2})\s*\u6708'
+    r'(?:\s*(?P<day_zh>\d{1,2})\s*[\u65e5\u53f7])?', re.I)
+MONTH_DAY = re.compile(rf'\b({MONTH})\s+({DAY})\b(?![.,]\d|\s+\d)', re.I)
+TITLE_MONTH = '|'.join(name.title() for name in sorted(MONTH_NUMBER, key=len, reverse=True))
+JOINED_DATE = re.compile(rf'(?i:\b(?:as\s+of|up\s+to|prior\s+to|starting\s+on))'
+                         rf'(?=(?:{TITLE_MONTH})\.?\s+(?:{YEAR}|{DAY}{ORDINAL},?\s+{YEAR}))')
 DIGITS = '零一二三四五六七八九'
 SUPERSCRIPTS = str.maketrans('⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹','+-0123456789')
 
 
-def _calendar_date(match):
+def _calendar_date(match, text):
     if match['year_zh']:
-        y, m, d = map(int, (match['year_zh'], match['month_zh'], match['day_zh']))
+        y, m = map(int, (match['year_zh'], match['month_zh']))
+        d = int(match['day_zh']) if match['day_zh'] else None
     else:
-        y = int(match['year_after'] or match['year_last'])
-        m = MONTHS.index((match['month_after'] or match['month_first']).title()) + 1
-        d = int(match['day_first'] or match['day_after'])
+        name = match['month_after'] or match['month_first'] or match['month_only']
+        if match['month_only'] and (
+                name.rstrip('.') in {'may', 'MAY'}
+                or COUNT_NOUN.match(text, match.end()) or UNIT.match(text, match.end())):
+            return None
+        y = int(match['year_after'] or match['year_last'] or match['year_only'])
+        m = MONTH_NUMBER[name.rstrip('.').lower()]
+        day = match['day_first'] or match['day_after']
+        d = int(day) if day else None
     try:
-        return date(y, m, d)
+        date(y, m, d if d is not None else 1)
+        return y, m, d
     except ValueError:
         return None
 
 
 def plain(text, dates=None):
     text = SLOT.sub(' | ', STYLE_TAG.sub('', text))
+    text = JOINED_DATE.sub(lambda match: match[0] + ' ', text)
     def normalize_date(match):
-        value = _calendar_date(match)
+        value = _calendar_date(match, text)
         if value is None:
             return match[0]
         if dates is None:
-            return f' {value.year:04d}{value.month:02d}{value.day:02d} '
+            year, month, day = value
+            return f' {year:04d}{month:02d}' + (f'{day:02d} ' if day is not None else ' ')
         dates[value] += 1
         return ' | '
 
-    text = FULL_DATE.sub(normalize_date, text)
+    text = DATE.sub(normalize_date, text)
     text = re.sub(r'\b((?:ratios?|values?|coefficients?)\s+(?:approach(?:es|ing|ed)?|near|close to|equal to)\s+)unity\b',
                   r'\g<1>1', text, flags=re.I)
     text = re.sub(r'\bNo\.(?=\d)', 'No. ',text,flags=re.I)
-    text = MONTH_DAY.sub(lambda m:f' {MONTHS.index(m[1].title())+1}月{m[2]}日',text)
+    def normalize_month_day(m):
+        day = int(m[2])
+        if not 1 <= day <= 31 or m[1] == 'may' or COUNT_NOUN.match(text, m.end()) or UNIT.match(text, m.end()):
+            return m[0]
+        return f" {MONTH_NUMBER[m[1].rstrip('.').lower()]}月{day}日"
+
+    text = MONTH_DAY.sub(normalize_month_day,text)
     text = re.sub(r'(?<!\d)(\d{2})\s*世纪\s*(\d0)\s*年代',lambda m:str((int(m[1])-1)*100+int(m[2]))+'s',text)
     text = re.sub(r'\b(\d+)\s+decades?\b',lambda m:str(int(m[1])*10)+' years',text,flags=re.I)
     text = re.sub(r'\$(\d+(?:\.\d+)?)\s+billion\b',lambda m:str(Decimal(m[1])*10)+'亿美元',text,flags=re.I)
@@ -188,7 +216,16 @@ def assess(source, target):
         return '倍数的方向发生变化',''
     ida,idb = (Counter(IDENTIFIER.findall(STYLE_TAG.sub(' ',SLOT.sub(' ',t)))) for t in (source,target))
     if ida != idb:
-        if ida-idb and idb-ida:
+        missing, introduced = ida-idb, idb-ida
+        # A PDF can join a model and a prose word. Require an unchanged base
+        # identifier and independent evidence of that entire trailing word.
+        for identifier, count in list(missing.items()):
+            joined = re.fullmatch(r'([A-Z]{2,}[0-9]+)([a-z]{3,})', identifier)
+            if (joined and introduced[joined[1]] == count
+                    and re.search(r'\b'+re.escape(joined[2])+r'\b', source)):
+                del missing[identifier]
+                del introduced[joined[1]]
+        if missing and introduced:
             return '科学标识与数值对应关系发生变化',''
         review='科学标识的对应关系待核验'
     # A Chinese classifier sometimes spells out a count written as digits in

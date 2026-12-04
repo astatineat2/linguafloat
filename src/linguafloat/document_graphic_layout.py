@@ -875,7 +875,7 @@ def wrapped_lines(text,font,size,width, *, intact_literals=False):
     return lines
 
 
-def add_side_legend(page, source, records, font_pair):
+def add_side_legend(page, source, records, font_pair, *, require_witness=False):
     """Put verified, space-limited figure translations beside the unchanged plot.
 
     The side panel is added only to an explicit graphics follow-up. Its entries
@@ -888,6 +888,7 @@ def add_side_legend(page, source, records, font_pair):
         return []
     eligible=[r for r in records if r.get('status')=='needs_review'
               and r.get('kind')=='figure' and r.get('translation')
+              and (not require_witness or r.get('preview_box'))
               and (r.get('legend_eligible') or '本组未通过统一排版检查' in r.get('reason',''))]
     if not eligible:
         return []
@@ -897,50 +898,64 @@ def add_side_legend(page, source, records, font_pair):
     try:
         formatted=[]
         for number,record in enumerate(eligible,1):
-            source_label=(record.get('source_line') or record.get('text') or '').strip()
+            source_label=(record.get('verified_excerpt') or record.get('source_line') or record.get('text') or '').strip()
             translation=record['translation'].strip()
             if not source_label or not translation:
                 continue
+            if record.get('symbol_image'):
+                translation += '（符号见原图）'
             value=f'#{number}  {source_label}：{translation}'
             metrics=GraphicFontMetrics(resolver,value)
             lines=wrapped_lines(value,metrics,size,width-20)
             if not lines:
                 continue
-            formatted.append((record,number,lines,4+len(lines)*line_height+4))
+            preview = f.Rect(record['preview_box']) & source.rect if record.get('preview_box') else None
+            if require_witness and (preview is None or preview.is_empty):
+                continue
+            preview_height = min(28, preview.height, (width-24)*preview.height/preview.width) if preview else 0
+            formatted.append((record,number,lines,4+len(lines)*line_height+4+preview_height,preview,preview_height))
         if not formatted:
             return []
-        for columns in (2,3):
+        for columns in (1,2,3):
             placements=[]; col=0; y=top
-            for record,number,lines,height in formatted:
+            for record,number,lines,height,preview,preview_height in formatted:
                 if y+height>bottom:
                     col+=1;y=top
                 if col>=columns:
                     break
-                placements.append((record,number,lines,col,y))
+                placements.append((record,number,lines,col,y,preview,preview_height))
                 y+=height
             if len(placements)==len(formatted):
                 break
-        else:
+        if not placements:
             return []
         old_width=page.rect.width
-        page.set_mediabox(f.Rect(0,0,old_width+width*columns+14,source.rect.height))
-        page.draw_line((old_width+6,12),(old_width+6,source.rect.height-12),
-                       color=(.65,.57,.78),width=.6)
+        new_width=old_width+width*columns+14
         with f.open() as overlay:
-            canvas=overlay.new_page(width=page.rect.width,height=page.rect.height)
+            canvas=overlay.new_page(width=new_width,height=page.rect.height)
+            canvas.draw_line((old_width+6,12),(old_width+6,source.rect.height-12),
+                             color=(.65,.57,.78),width=.6)
             resolver.draw_line(canvas,(old_width+15,27),'图内文字补译',fontsize=9,
                                bold=True,color=(.34,.24,.48))
-            for record,number,lines,col,y in placements:
+            for record,number,lines,col,y,preview,preview_height in placements:
                 x=old_width+14+col*width
                 for offset,line in enumerate(lines):
                     resolver.draw_line(canvas,(x,y+offset*line_height),line,fontsize=size,
                                        color=(.14,.14,.14))
-                record.update(status='legend',legend_number=number,
-                              legend_box=[x,y-size,x+width-12,y+len(lines)*line_height],
-                              reason=('分类代码与完整说明列于图旁；保留对应原标签。' if record.get('legend_eligible') else
-                                      '原位空间不足；译文列于图旁，原图标签和数据保持原样。'))
+                if preview:
+                    top=y+len(lines)*line_height-4
+                    pix=source.get_pixmap(matrix=f.Matrix(3,3),clip=preview,alpha=False)
+                    if pix.width and pix.height:
+                        canvas.insert_image(f.Rect(x,top,x+preview_height*preview.width/preview.height,top+preview_height),pixmap=pix)
+            page.set_mediabox(f.Rect(0,0,new_width,source.rect.height))
             page.show_pdf_page(page.rect,overlay,0)
-        return [r for r,_,_,_,_ in placements]
+        for record,number,lines,col,y,preview,preview_height in placements:
+            x=old_width+14+col*width
+            record.update(status='legend', legend_number=number,
+                          legend_box=[x,y-size,x+width-12,y+len(lines)*line_height+preview_height],
+                          reason=('译文与对应原图局部同列，原图和数据未改动。' if preview else
+                                  '原位空间不足；译文列于图旁，原图标签和数据保持原样。'))
+        return [r for r,*_ in placements]
     except FontPolicyError:
         return []
 

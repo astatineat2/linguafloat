@@ -1279,6 +1279,11 @@ class ScientificLayout:
                                                 max(b.x2 for b in leftover), max(b.y2 for b in leftover))
                 if not matched or template is None:
                     continue
+                if getattr(getattr(self.translator, 'job', None), 'skip_references', False):
+                    # This independent detector can confirm an entry even when
+                    # the enclosing bibliography boundary is still uncertain.
+                    page.pdf_character.extend(matched)
+                    continue
                 parts = reference_title(entry["text"])
                 text = entry["text"]
                 if re.search(r"\b(?:[A-Z][a-z]?\d)|[₀-₉⁰-⁹]|[\x00-\x08\x0e-\x1f]", text):

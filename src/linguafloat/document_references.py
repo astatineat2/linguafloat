@@ -14,15 +14,34 @@ AUTHOR = re.compile(r"(?:[^\W\d_][\w'’\-]+(?:\s+[^\W\d_][\w'’\-]+)*,\s*(?:[A
 
 
 DOI = re.compile(r"\b(?:doi\s*:\s*|(?:dx\.)?doi\.org/)?10\.\d{4,9}/[^\s<>]+", re.I)
-_NAME_INITIALS = r"(?:(?:van|von|de|der|del|da)\s+){0,2}[^\W\d_]+(?:[-'’][^\W\d_]+)*\s+[A-Z]{1,4}(?:-[A-Z]{1,3})?"
-COMPACT_AUTHORS = re.compile(rf'^(?:{_NAME_INITIALS},\s*)*{_NAME_INITIALS}\.\s+')
-JOURNAL_LOCATOR = re.compile(r'\b[^\W\d_][\w .&()\-]{1,75}\.\s*(?:18|19|20)\d{2};\s*\d+(?:\(\d+\))?(?::\s*[A-Za-z]?\d+|\.(?=\s+https?://))')
+_NAME_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
+_SURNAME = rf"{_NAME_WORD}(?:\s+{_NAME_WORD}){{0,3}}?"
+_NAME_INITIALS = rf"{_SURNAME}\s+[A-Z]{{1,4}}(?:-[A-Z]{{1,3}})?"
+COMPACT_AUTHORS = re.compile(rf'^(?:{_NAME_INITIALS},\s*)*{_NAME_INITIALS}(?:,?\s+et\s+al)?\.\s+')
+JOURNAL_LOCATOR = re.compile(r'\b[^\W\d_][\w .&()\-]{0,75}\.\s*(?:18|19|20)\d{2};\s*'
+                             r'(?:[A-Z]\s+)?\d+(?:\(\d+\))?(?::\s*[A-Za-z]?\d+|\.(?=\s+https?://))')
 COMPACT_CITATION = re.compile(
     r"^[^\W\d_][\w'\-]+\s+[A-Z]{1,3}(?:\s*(?:,|&|\band\b)\s*"
     r"[^\W\d_][\w'\-]+\s+[A-Z]{1,3})*\s+(?:18|19|20)\d{2}\s+"
     r"(?:[A-Z][A-Za-z]*\.?\s+){2,10}\d{1,4}\s+(?:[A-Za-z]?\d{4,}|\d+[-\u2013]\d+)\.?\s*$")
 
 _YEAR = r"(?:18|19|20)\d{2}"
+_DOTTED_NAME = rf"{_SURNAME},\s*(?:[A-Z]\.\s*){{1,4}}"
+_AUTHOR_DATE = re.compile(rf"^{_DOTTED_NAME}(?:(?:,\s*(?:and\s+)?|and\s+|&\s*){_DOTTED_NAME})*"
+                          rf"(?:et\s+al\.\s*)?(?:\({_YEAR}[a-z]?\)|{_YEAR}[a-z]?\.)\s+\S")
+_VOLUME_LOCATOR = re.compile(r"\.\s*[^\W\d_][\w .&'-]{1,75},?\s+\d{1,4}(?:\(\d{1,3}\))?,\s*"
+                             r"[A-Za-z]?\d+\s*[-\u2013\u2212]\s*[A-Za-z]?\d+\b")
+_PREFIX_YEAR_LOCATOR = re.compile(rf"^{_YEAR}[a-z]?\.\s+.+\b[A-Z][\w. &'-]{{1,75}}(?:\s*\([A-Za-z .&-]{{1,25}}\))?\s+\d{{1,4}}"
+                                  r"(?:\(\d+\))?:\s*(?:[A-Za-z]?\d+\s*[-\u2013\u2212]\s*[A-Za-z]?\d+|[A-Za-z]?\d{4,}|"
+                                  r"[A-Za-z]?\d{1,3}(?=\.\s+(?:https?://(?:dx\.)?doi\.org/|doi:\s*)10\.\d{4,9}/))\.")
+_PATENT_AFTER_DATE = re.compile(
+    rf"^(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+{_YEAR}"
+    r"\.\s+.{5,300}\.\s+(?:[A-Z]{2}\s+)?patent\s+(?:no\.\s*)?\d{5,}[A-Z]?\d?\.?\s*$", re.I)
+_PUBLISHER_PAGES = re.compile(rf"\b(?:University Press|Academic Press|Wiley|Springer|Elsevier);\s*{_YEAR}\."
+                              r"\s*pp?\.\s*\d+\s*[-\u2013\u2212]\s*\d+\.", re.I)
+_DATED_VOLUME = re.compile(rf"\.\s*(?:[A-Z][\w-]*\.?\s+){{1,6}}{_YEAR};\s*\d{{1,4}}\s*\.?\s*$")
+_ONLINE_FIRST = re.compile(rf"\.\s*(?:{_NAME_WORD}\.?\s+){{1,10}}{_YEAR}\s*\.\s*(?:Epub|Published) ahead of print\.?\s*$", re.I)
+_JOURNAL_YEAR = re.compile(rf"\.\s*(?:[A-Z][a-z]*\.?\s+){{1,6}}{_YEAR}\s*[.;]?\s*$")
 _PAGES = r"(?:,\s*pp?\.\s*\d+(?:\s*[-\u2013\u2212]\s*\d+)?)?"
 _ONLINE_SUFFIX = r"(?:\s*(?:\[Online\]\.?(?:\s*Available:)?\s*)?(?:https?://|(?:doi\s*:\s*)?10\.\d{4,9}/)\S+)?"
 _TYPED_SOURCE = re.compile(
@@ -36,6 +55,8 @@ _CITED_TITLE = re.compile(r'[,;.]\s*["\u201c][^"\u201d]+["\u201d]\s*[,.;]?\s*$')
 _INSTITUTIONAL_AUTHOR = re.compile(
     r"^[^,]{3,120}\b(?:University|Laboratory|Institute|Foundation|Department|Center|Centre|"
     r"Accelerator|Agency|Council|Association|Ltd\.|Inc\.),\s*(?=[\"\u201c])", re.I)
+_GROUP_AUTHOR = re.compile(r"^(?:[A-Z][A-Za-z'-]*\s+){1,10}(?:[A-Z][a-z]+)?"
+                           r"(?:Consortium|Collaboration|Study Group|Working Group)\.\s+\S")
 _DATED_ONLINE_SOURCE = re.compile(rf"\b{_YEAR}\s*\.?\s*(?:\[Online\]\.?(?:\s*Available:)?\s*)?https?://", re.I)
 _REPEATED_AUTHOR = re.compile(r"^(?:(?:[\u2013\u2014]\s*){1,3}|-{2,3})\s*[,;.]\s*")
 
@@ -81,6 +102,8 @@ def _digital_lines(page):
                        size=max((s["size"] for s in spans), default=0),
                        horizontal=line.get("dir", (1, 0)) == (1, 0),
                        bold=bool(spans) and all(s.get("flags", 0) & 16 for s in spans))
+            if len(spans) > 1 and spans[0]['font'] != spans[1]['font']:
+                row['leading_label'] = spans[0]['text'].strip().rstrip(':')
             if (row['horizontal'] and len(spans)>1 and spans[0]['text'].strip() in {'■','▪','●','◆'}
                     and is_heading(row['text']) and spans[0]['size']>max(s['size'] for s in spans[1:])*1.5):
                 # A decorative bullet's font box can start on the previous
@@ -196,12 +219,19 @@ def _bibliographic_publication(text):
     dated_source = year and re.search(
         r"\b(?:Journal|Proceedings|Press|Nature|Science)(?:\s+\d{1,4}(?:\s*\(\d{1,3}\))?)?\s*"
         r"\((?:18|19|20)\d{2}[a-z]?\)\s*[.,;]?\s*$", text)
+    # The issue can precede a parenthesized year, independently of whether
+    # the publisher prints a page range, article ID, or no locator at all.
+    issue_year = re.search(
+        rf"[,.;]\s+[A-Z][\w&'\u2019-]*\.?(?:\s+(?:[A-Z][\w&'\u2019-]*\.?|of|the|and|for)){{0,9}}"
+        rf"\s+\d{{1,4}}\s*\(\d{{1,4}}(?:\s*[-\u2013\u2212]\s*\d{{1,4}})?\)"
+        rf"\s*\({_YEAR}[a-z]?\)(?:\s*,?\s*[A-Za-z]?\d+(?:\s*[-\u2013\u2212]\s*[A-Za-z]?\d+)?)?"
+        rf"\s*[.,;]?{_ONLINE_SUFFIX}\s*$", text)
     dated_publisher = re.search(
-        r"\b(?:University Press|Academic Press|Springer|Elsevier|Wiley),\s+(?:18|19|20)\d{2}\b", text)
+        rf"\b(?:University Press|Academic Press|Springer|Elsevier|(?:John )?Wiley(?:\s*&\s*Sons)?),\s+{_YEAR}\b", text)
     issue_without_pages = year and re.search(
         r"\b[A-Z][A-Za-z. &'\-]+,?\s+\d{1,4}\(\d{1,4}\)\.\s*$", text)
     return bool(DOI.search(text) or (year and publication) or dated_publication or issue_without_pages
-                or ieee_publication or volume_year_pages or dated_source or dated_publisher)
+                or ieee_publication or volume_year_pages or issue_year or dated_source or dated_publisher)
 
 
 def _typed_publication(text):
@@ -212,13 +242,23 @@ def _typed_publication(text):
 
 def _bibliographic_entry(text):
     """Independent author, date and publication evidence, including Unicode names."""
-    personal_author = AUTHOR.match(text) or COMPACT_AUTHORS.match(text)
+    text = re.sub(r"(?<=[^\W\d_])-\s+(?=[a-z])", "-", text)
+    compact = COMPACT_AUTHORS.match(text)
+    personal_author = AUTHOR.match(text) or compact
     institution = _INSTITUTIONAL_AUTHOR.match(text)
+    author_date = _AUTHOR_DATE.match(text)
     return bool((personal_author or institution) and _typed_publication(text)
                 or institution and _DATED_ONLINE_SOURCE.search(text)
+                or _GROUP_AUTHOR.match(text) and DOI.search(text)
                 or AUTHOR.match(text) and _bibliographic_publication(text) or COMPACT_CITATION.fullmatch(text)
-                or COMPACT_AUTHORS.match(text) and (JOURNAL_LOCATOR.search(text) or re.search(
-                    r'\b(?:University Press|Academic Press|Wiley|Springer|Elsevier);\s*(?:18|19|20)\d{2}\.\s*$', text)))
+                or author_date and _VOLUME_LOCATOR.search(text, author_date.end()-2)
+                or (personal_author or re.match(rf'^{_SURNAME},\s*[A-Z]{{1,4}}\.[;,]', text))
+                and _PUBLISHER_PAGES.search(text)
+                or compact and (JOURNAL_LOCATOR.search(text) or _ONLINE_FIRST.search(text)
+                    or _DATED_VOLUME.search(text) or _PREFIX_YEAR_LOCATOR.match(text[compact.end():])
+                    or _PATENT_AFTER_DATE.match(text[compact.end():]) or re.search(
+                    r'\b(?:University Press|Academic Press|Wiley|Springer|Elsevier);\s*'
+                    r'(?:[^:;]{3,65}:\s*)?(?:18|19|20)\d{2}\.\s*$', text)))
 
 
 def _aligned_author_entries(lines):
@@ -375,7 +415,16 @@ def _numbered_body_after_citations(rows):
     previous = None
     for start, stop in zip(starts, starts[1:] + [len(rows)]):
         row = rows[start]
-        text = " ".join(_citation_lines(rows[start:stop]))
+        attached = [row]
+        box = row.get('box')
+        size = (row.get('size') or (box[3] - box[1])) if box else 0
+        for part in rows[start+1:stop]:
+            if (size and part.get('box') and attached[-1].get('box') and
+                    (not box[0] - 3 <= part['box'][0] <= box[0] + size * 5
+                     or not 0 <= part['box'][1] - attached[-1]['box'][1] <= size * 2.5)):
+                break
+            attached.append(part)
+        text = " ".join(_citation_lines(attached))
         clean = LABEL.sub('', text, count=1).strip()
         number = _reference_number(row)
         if _numbered_entry(clean, number, previous):
@@ -389,7 +438,7 @@ def _numbered_body_after_citations(rows):
             # Require the independently confirmed next item before bridging it.
             title = COMPACT_AUTHORS.sub('', clean, count=1)
             book_title = re.fullmatch(r"[A-Z][\w'’ -]{2,70}:\s+[A-Z][\w'’ -]{3,85}\.", title)
-            bridge = (book_title and COMPACT_AUTHORS.match(entry) and stop < len(rows)
+            bridge = ((book_title or _JOURNAL_YEAR.search(clean)) and COMPACT_AUTHORS.match(clean) and stop < len(rows)
                       and _reference_number(rows[stop]) == _reference_number(row) + 1
                       and _numbered_citation_evidence(_citation_lines(rows[stop:]), count=1))
             if entry and not (AUTHOR.match(entry) or bridge):
@@ -405,6 +454,17 @@ def _untitled_numbered_candidate(lines, page):
     bibliography appear in the last forty percent of the file.
     """
     split = _reference_column_split(lines, page, {"page": -1}, page.number)
+    if split is None:
+        # A full-width heading or figure above a real gutter is irrelevant to
+        # the column starting at an independently verified bibliography tail.
+        for row in lines:
+            if _reference_number(row) != 1 or row['box'][0] < page.rect.width / 2:
+                continue
+            tail = [r for r in lines if r['box'][1] >= row['box'][1] - 1
+                    and r['box'][3] < page.rect.height * .96]
+            split = _reference_column_split(tail, page)
+            if split is not None:
+                break
     columns = [[r for r in lines if split is None or r["box"][0] < split]]
     if split is not None:
         columns.append([r for r in lines if r["box"][0] >= split])
@@ -415,19 +475,25 @@ def _untitled_numbered_candidate(lines, page):
                 continue
             groups = []
             expected = 1
+            closed = False
             for offset, current in enumerate(columns[index:]):
                 top = first["box"][1] if offset == 0 else page.rect.height * .025
                 anchors = sorted([r for r in current if r["box"][1] >= top - 1
-                                  and NUMBER.match(r["text"])
+                                  and NUMBER.match(r["text"]) and _reference_number(r) is not None
                                   and not AFTER_REFERENCES.match(r["text"].strip())],
                                  key=lambda r: (r["box"][1], r["box"][0]))
+                end = min((r['box'][1] for r in current if r['box'][1] > top
+                           and _reference_section_end(r, lines, page, split, False)), default=None)
+                if end is not None:
+                    anchors = [r for r in anchors if r['box'][1] < end]
                 if (len(anchors) < 4 or [_reference_number(r) for r in anchors]
                         != list(range(expected, expected + len(anchors)))
                         or any(abs(r["box"][0] - anchors[0]["box"][0]) > 3 for r in anchors)):
                     break
                 confirmed = []
                 for pos, anchor in enumerate(anchors[:4]):
-                    bottom = anchors[pos + 1]["box"][1] if pos + 1 < len(anchors) else page.rect.height * .94
+                    bottom = (anchors[pos + 1]["box"][1] if pos + 1 < len(anchors) else
+                              end if end is not None else page.rect.height * .94)
                     continuation = sorted([r for r in current if r is not anchor
                                            and anchor["box"][1] - 1 <= r["box"][1] < bottom - 1
                                            and r["box"][0] >= anchor["box"][0] - 3],
@@ -440,7 +506,10 @@ def _untitled_numbered_candidate(lines, page):
                     break
                 groups.append(confirmed)
                 expected += len(anchors)
-            if len(groups) == len(columns) - index:
+                if end is not None:
+                    closed = True
+                    break
+            if groups and (closed or len(groups) == len(columns) - index):
                 return dict(groups=groups, split=split, first_column=index)
     return None
 
@@ -469,7 +538,8 @@ def _untitled_numbered_boundary(page, number, candidate, prediction):
             return None
         boxes.append([x0, first.y0, x1, page.rect.height])
     return dict(page=number, y=boxes[0][1], title="参考文献（无标题）", scanned=False,
-                column="full" if split is None else "both" if len(boxes) == 2 else "right",
+                column=("full" if split is None else "both" if len(boxes) == 2 else
+                        "right" if candidate['first_column'] else "left"),
                 boxes=boxes, evidence="untitled-numbered-citations", confirmed_entries=4 * len(boxes))
 
 
@@ -573,6 +643,31 @@ def _is_repeated_margin_line(source, number, row):
 
 
 def _publisher_boxes(page, margin, other_lines):
+    # Fragmented running folios contain repeated words and variable issue/page numbers.
+    anchor_ids = {id(r) for r in margin}
+    folio_part = re.compile(r'(?:[0-9|.,:\s\u2013-]|V\s*O\s*L)+', re.I)
+    candidates = sorted((r for r in [*margin, *other_lines] if r.get('horizontal')
+                         and r['box'][1] >= page.rect.height * .94
+                         and (id(r) in anchor_ids or folio_part.fullmatch(r['text']))),
+                        key=lambda r: r['box'][0])
+    joined = set()
+    for anchor in margin:
+        ax, ay, _, az = anchor['box']
+        if ay < page.rect.height * .94 or not anchor.get('horizontal'):
+            continue
+        same_line = [r for r in candidates if abs(r['box'][1]-ay) < .75 and abs(r['box'][3]-az) < .75]
+        at = same_line.index(anchor)
+        start, stop = at, at + 1
+        distance = (az-ay) * 1.6
+        while start and 0 <= same_line[start]['box'][0]-same_line[start-1]['box'][2] <= distance:
+            start -= 1
+        while stop < len(same_line) and 0 <= same_line[stop]['box'][0]-same_line[stop-1]['box'][2] <= distance:
+            stop += 1
+        group = same_line[start:stop]
+        if sum(id(r) in anchor_ids and re.search(r'[A-Za-z]', r['text']) is not None for r in group) >= 2:
+            joined.update(id(r) for r in group)
+    margin = [*margin, *(r for r in other_lines if id(r) in joined)]
+    other_lines = [r for r in other_lines if id(r) not in joined]
     # Layout paragraphs may join the two ends of a running head, or extend
     # into the blank gutter. Include that whitespace, but never unmatched ink.
     boxes = []
@@ -663,10 +758,18 @@ def filter_layout_paragraphs(page, boundary, retain=None):
     page.pdf_paragraph[:] = keep
 
 
+def _unrotated_reference_frame(page):
+    media = page.mediabox
+    return not page.rotation and (media.tl == (0, 0) or
+        (media.width, media.height) == (page.rect.width, page.rect.height))
+
+
 def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
     """Clip the translated prefix and original tail without destructive redaction."""
     import pymupdf as fitz
-    if source.rotation or source.cropbox.x0 or source.cropbox.y0:
+    cropped = bool(source.cropbox.x0 or source.cropbox.y0)
+    if (not _unrotated_reference_frame(source) or cropped and
+            (target.rotation or offset != (0, 0) or target.rect != source.rect)):
         raise DocumentError("参考文献回填遇到未验证的旋转/裁剪坐标，已停止保存。")
     # Column tails can cut through a centred running page number. Splitting a
     # glyph between two projections duplicates its searchable text and changes
@@ -845,13 +948,17 @@ def _pdf_start(source, control, emit):
 
     for number, page in enumerate(source):
         control.checkpoint()
-        if page.rotation or page.cropbox.x0 or page.cropbox.y0:
+        cropped = bool(page.cropbox.x0 or page.cropbox.y0)
+        if not _unrotated_reference_frame(page):
+            continue
+        if cropped:
             from linguafloat.document_source_fidelity import cropped_bibliography
             verified=cropped_bibliography(page)
             if verified:return verified
-            continue
         text = page.get_text("text")
         scanned = has_scanned_text_layer(page) or needs_page_ocr(page, text)
+        if cropped and scanned:
+            continue
         if scanned:
             lines = ocr.recognize(page, positioned=True)
         else:
@@ -905,6 +1012,8 @@ def _pdf_start(source, control, emit):
                 if not numbered and line['box'][2] < middle:
                     other = [r for r in lines if r['box'][0] >= middle]
                     numbered = _numbered_citation_evidence(following + _citation_lines(other))
+            if cropped and not numbered:
+                continue
             joined_top=None
             if (not scanned and not numbered and len(author_citations)<2 and line['box'][2]<middle
                     and top>page.rect.height*.75):
@@ -975,7 +1084,7 @@ def _pdf_start(source, control, emit):
                     boxes = [[0, 0, page.rect.width, page.rect.height]]
                 else:
                     boxes = [[(left_edge+right_edge)/2, top, page.rect.width, page.rect.height]]
-            elif any(row["box"][0] > page.rect.width * .54 and row["box"][1] < top - 2
+            elif any(row["box"][0] > middle and row["box"][1] < top - 2
                      and len(re.findall(r"[A-Za-z]{2,}|[\u4e00-\u9fff]", row["text"])) >= 3
                      and row["box"][2] - row["box"][0] > page.rect.width * .12 for row in column_lines):
                 # A genuine second column requires geometric and citation order
@@ -1005,13 +1114,16 @@ def _pdf_start(source, control, emit):
             if not numbered:
                 boundary["evidence"] = "headed-author-year-citations"
             return boundary
-        if not scanned:
+        if not scanned and not cropped:
             entries = _untitled_candidate(lines, number, len(source), page)
             if entries:
                 boundary = _untitled_boundary(page, number, entries, predict(page, number))
                 if boundary:
                     return boundary
-            candidate = _untitled_numbered_candidate(lines, page)
+            middle = page.rect.width / 2
+            candidate_rows = [r for r in lines if not (r['box'][0] < middle < r['box'][2]
+                              and _is_repeated_margin_line(source, number, r))]
+            candidate = _untitled_numbered_candidate(candidate_rows, page)
             if candidate:
                 boundary = _untitled_numbered_boundary(page, number, candidate, predict(page, number))
                 if boundary:
@@ -1051,7 +1163,7 @@ def reference_after_end(boundary, number, box):
 
 AFTER_REFERENCES = re.compile(
     r"^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.\s]+)?"
-    r"(?:appendi(?:x|ces)\b|supplement(?:ary|al)?\b|supporting information\b|"
+    r"(?:appendi(?:x|ces)\b|supplement(?:ary|al)?(?:\s+information|\s+materials?)?\b|supporting information\b|"
     r"acknowledg(?:e)?ments?\b|author contributions\b|data availability\b|"
     r"publisher['’]s\s+note\s*[:.]?$|methods\b|materials and methods\b|"
     r"conflicts? of interest\b|附录|补充材料|致谢|作者贡献|数据可用性)", re.I)
@@ -1119,6 +1231,12 @@ def _reference_section_end(row, lines, page, split, scanned):
     anchors = [r for r in previous if _reference_number(r) is not None]
     if anchors:
         anchor = max(anchors, key=lambda r: r["box"][1])
+        label = row.get('leading_label', '')
+        if (not scanned and abs(x0 - anchor['box'][0]) <= 3 and AFTER_REFERENCES.fullmatch(label)
+                and y0 > closest['box'][3] and _numbered_citation_evidence(
+                    _citation_lines(sorted((r for r in previous if r['box'][1] >= anchor['box'][1]),
+                                           key=lambda r: r['box'][1])), count=1)):
+            return True
         if (x0 - anchor["box"][0] > max(3, row.get("size", 0) * .7)
                 and y0 - closest["box"][3] <= max(8, (y1 - y0) * .9)):
             # An actual section may start at the hanging indent. In that case
@@ -1166,14 +1284,20 @@ def _join_numbered_publication_lines(lines, split):
                 wrapped_issue = bool(
                     re.search(r"\b(?:18|19|20)\d{2},\s*\d{1,4}\s*$", previous["text"])
                     and re.match(r"^\(\d{1,3}\),\s*(?:No\.\s*)?[A-Za-z]?\d", row["text"]))
+                wrapped_range = bool(
+                    re.search(r"\b\d+\s*[-\u2013\u2212]\s*$", previous['text'])
+                    and re.fullmatch(r"\d+\.(?:\s+\[(?:PubMed|PMC):\s*\d+\])?\s*", row['text'])
+                    and _bibliographic_entry(text))
                 if ((row["box"][0] - entry[0]["box"][0] > max(3, row["size"] * .7)
                      or wrapped_issue)
-                        and abs(row["box"][0] - previous["box"][0]) <= 3
+                        and (abs(row["box"][0] - previous["box"][0]) <= 3
+                             or wrapped_range and previous is entry[0]
+                             and row['box'][0]-previous['box'][0] < row['size'] * 3)
                         and 0 <= row["box"][1] - previous["box"][1]
                         and row["box"][1] - previous["box"][3] <= max(8, row["size"])
                         and not AUTHOR.match(LABEL.sub("", row["text"], count=1).strip())
-                        and not _bibliographic_entry(text)
-                        and _bibliographic_entry(text + " " + row["text"])):
+                        and (wrapped_range or not _bibliographic_entry(text)
+                             and _bibliographic_entry(text + " " + row["text"]))):
                     result[-1] = dict(previous, text=previous["text"] + " " + row["text"])
                     entry.append(row)
                     continue
@@ -1213,6 +1337,48 @@ def _reference_continues(lines, last_number, split=None, *, author_year=False, p
     return all(len(_author_year_citations(column)) >= 2 for column in columns)
 
 
+def _citation_wraps_to_next_page(source, number, rows):
+    start = rows[0]
+    if number + 1 >= len(source) or start['box'][1] < source[number].rect.height * .85:
+        return False
+    page = source[number + 1]
+    if not _unrotated_reference_frame(page):
+        return False
+    current = _reference_number(start)
+    lines = [r for r in _digital_lines(page) if r['horizontal'] and not _is_repeated_margin_line(source, number + 1, r)]
+    split = _reference_column_split(lines, page)
+    if split is not None:
+        lines = [r for r in lines if r['box'][0] < split]
+    return _citation_wraps(rows, lines, page.rect.height)
+
+
+def _citation_wraps(rows, lines, height):
+    start = rows[0]
+    current = _reference_number(start)
+    lines = list(lines)
+    lines.sort(key=lambda r: r['box'][1])
+    if (len(lines) > 2 and lines[0]['box'][3] < height * .08
+            and lines[1]['box'][1] - lines[0]['box'][3] > lines[0]['size'] * 2
+            and _reference_number(lines[0]) is None and not AFTER_REFERENCES.match(lines[0]['text'])):
+        lines.pop(0)  # A detached running title is not part of the citation.
+    anchor = next((i for i, r in enumerate(lines) if _reference_number(r) is not None), None)
+    if anchor is None or not 1 <= anchor <= 4 or _reference_number(lines[anchor]) != current + 1:
+        return False
+    first = lines[anchor]
+    prefix = lines[:anchor]
+    size = first['size']
+    if any(not first['box'][0] + 3 < r['box'][0] < first['box'][0] + size * 4
+           or abs(r['size'] - size) > size * .25 or AFTER_REFERENCES.match(r['text']) for r in prefix):
+        return False
+    if any(not 0 < b['box'][1] - a['box'][1] < size * 2.4 for a, b in zip(prefix, lines[1:])):
+        return False
+    tail = [r for r in rows if r['box'][1] > start['box'][1]
+            and start['box'][0] + 3 < r['box'][0] < start['box'][0] + start['size'] * 4
+            and abs(r['size'] - start['size']) < start['size'] * .25]
+    return (_numbered_citation_evidence(_citation_lines(lines[anchor:]), start=current + 1, count=2)
+            and _numbered_citation_evidence(_citation_lines([start, *tail, *prefix]), start=current, count=1))
+
+
 def pdf_boundary(source, control, emit):
     """Locate a bounded bibliography, rather than treating the document tail as one."""
     boundary = _pdf_start(source, control, emit)
@@ -1228,7 +1394,7 @@ def pdf_boundary(source, control, emit):
     for number in range(boundary["page"], len(source)):
         control.checkpoint()
         page = source[number]
-        if page.rotation or page.cropbox.x0 or page.cropbox.y0:
+        if not _unrotated_reference_frame(page):
             raise DocumentError(f"第 {number + 1} 页参考文献范围使用未验证的旋转或裁剪坐标。")
         scanned = has_scanned_text_layer(page) or needs_page_ocr(page, page.get_text("text"))
         lines = _digital_lines(page)
@@ -1254,6 +1420,17 @@ def pdf_boundary(source, control, emit):
         inside = [r for r in prefix if r['horizontal'] and not is_heading(r['text'])
                   and any(b[0] <= r['box'][0] < b[2] and b[1] <= r['box'][1] < b[3] for b in boxes)]
         numbered_body = _numbered_body_after_citations(inside if scanned else _citation_rows_without_folio(inside, page))
+        if numbered_body is not None and not scanned:
+            tail = inside[inside.index(numbered_body):]
+            if split is not None and numbered_body['box'][0] < split:
+                left = [r for r in tail if r['box'][0] < split]
+                right = [r for r in tail if r['box'][0] >= split]
+                if not any(_reference_number(r) is not None for r in left[1:]) and _citation_wraps(left, right, page.rect.height):
+                    numbered_body = _numbered_body_after_citations(right)
+                    tail = inside[inside.index(numbered_body):] if numbered_body is not None else []
+            if (tail and not any(_reference_number(r) is not None for r in tail[1:])
+                    and _citation_wraps_to_next_page(source, number, tail)):
+                numbered_body = None
         if numbered_body is not None:
             end = numbered_body
             prefix = lines[:lines.index(end)]
@@ -1268,17 +1445,26 @@ def pdf_boundary(source, control, emit):
                       else "right" if end and end["box"][0] >= split else "left")
         if end and number not in boundary.get("uncertain_pages", []):
             clipped = []
+            cut = end['box'][1]
+            if not scanned:
+                # Use the empty gap, not the first prose glyph's ink edge, to
+                # keep the following paragraph's taller font box outside.
+                above = [r['box'][3] for r in prefix if r.get('horizontal')
+                         and (end_column == 'full' or (r['box'][0] >= split) == (end_column == 'right'))
+                         and any(b[0] <= r['box'][0] < b[2] and b[1] <= r['box'][1] < b[3] for b in boxes)]
+                if above and max(above) < cut:
+                    cut -= min(3, (cut-max(above)) / 2)
             for x0, y0, x1, y1 in boxes:
                 if end_column == "right":
                     if x0 < split:
                         clipped.append([x0, y0, min(x1, split), y1])
-                    if x1 > split and end["box"][1] > y0:
-                        clipped.append([max(x0, split), y0, x1, end["box"][1]])
+                    if x1 > split and cut > y0:
+                        clipped.append([max(x0, split), y0, x1, cut])
                 elif end_column == "left":
-                    if x0 < split and end["box"][1] > y0:
-                        clipped.append([x0, y0, min(x1, split), end["box"][1]])
-                elif end["box"][1] > y0:
-                    clipped.append([x0, y0, x1, end["box"][1]])
+                    if x0 < split and cut > y0:
+                        clipped.append([x0, y0, min(x1, split), cut])
+                elif cut > y0:
+                    clipped.append([x0, y0, x1, cut])
             boxes = clipped
         if boxes:
             areas[str(number)] = boxes
@@ -1299,6 +1485,12 @@ def pdf_boundary(source, control, emit):
             last_number = numbers[-1]
     boundary.update(page_boxes=areas, whole_pages=whole, column_splits=splits, publisher_boxes=publisher,
                     policy="bibliography-only-v3")
+    from pymupdf import Rect
+    pdf_boxes = {index: [list(Rect(b) * ~source[int(index)].transformation_matrix)
+                         for b in reference_boxes(boundary, int(index))]
+                 for index in areas if source[int(index)].cropbox.tl != (0, 0)}
+    if pdf_boxes:
+        boundary['pdf_boxes'] = pdf_boxes
     return boundary
 
 

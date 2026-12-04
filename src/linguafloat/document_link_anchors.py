@@ -6,10 +6,10 @@ import pymupdf as pdf
 def restore(source, target, offset=(0,0)):
     if source.rotation or target.rotation or source.cropbox.x0 or source.cropbox.y0:return 0
     dx,dy=offset;panel=source.rect+(dx,dy,dx,dy);existing=target.get_links()
-    present={l.get('uri') for l in existing if l['from'].intersects(panel)};added=0
+    added=0
     for link in source.get_links():
         uri=link.get('uri','');box=pdf.Rect(link['from']) & source.rect
-        if not re.match(r'^(?:https?://\S+|mailto:[^\s@]+@\S+)$',uri,re.I) or uri in present or box.is_empty:continue
+        if not re.match(r'^(?:https?://\S+|mailto:[^\s@]+@\S+)$',uri,re.I) or box.is_empty:continue
         region=box+(dx,dy,dx,dy);src=' '.join(source.get_textbox(box).split())
         # Identical native artwork or text at the same position: do not attach
         # links to unrelated translated text merely because a box overlaps it.

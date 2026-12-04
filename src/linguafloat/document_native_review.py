@@ -5,8 +5,12 @@ from pathlib import Path
 import re
 import tempfile
 
-from linguafloat.document_core import Cancelled
+from linguafloat.document_core import Cancelled, DocumentError
 from linguafloat.document_review import copy_key
+
+
+class ReviewLayoutUnavailable(DocumentError):
+    pass
 
 
 def record_runs(translator,page,p):

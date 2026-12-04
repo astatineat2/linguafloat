@@ -54,6 +54,32 @@ _ANGLES={'23fe3853f2e51be09c93eb4b683262f6414e864ffdcf03e7efd258f8ce1c6150':('co
 _INCLUSIVE={'percent':'6e1177f73071b14b76a26b57ed275e5ca71589c6feaac72445fc206575cbe94b',
             'R':'f2a908ebf8aefe3d61bdaba88605d03d79536cc6fb49082ce75a5a74c6eb471c'}
 
+# WinAnsi names are misleading in this symbol-only Type 1 repertoire.
+_ARITHMETIC = {
+    'one': ('1d3c7c645dcf0a516a5d8348f8d68040b307c0691603416bf063bc4691e6826c', 0x31, 0x2B),
+    'two': ('3013296ac23f327dfcf7d6141fb9384b79feeeb55a5663995eb665ae6ba2033c', 0x32, 0x2212),
+    'three': ('da6a741932b36e8d0e84a85c93f5806fc221f60650f8c39eb357cb622de01716', 0x33, 0xD7),
+    'five': ('5e75abda713d7060a48ce00a8031b7ebb873c731549e80b0a1d70e881588f5bd', 0x35, 0x3D),
+}
+
+
+def _arithmetic_cmap(top):
+    from fontTools.pens.recordingPen import RecordingPen
+    if set(top.charset) != {'.notdef', 'space', *_ARITHMETIC}:
+        return None
+    pairs = [(0x20, 0x20)]
+    for name, (digest, code, value) in _ARITHMETIC.items():
+        pen = RecordingPen()
+        top.CharStrings[name].draw(pen)
+        if hashlib.sha256(repr(pen.value).encode()).hexdigest() != digest:
+            return None
+        pairs.append((code, value))
+    fields = ' '.join(f'<{code:02x}> <{value:04x}>' for code, value in pairs)
+    return ('/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo '
+            '<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /VerifiedArithmetic def '
+            '/CMapType 2 def 1 begincodespacerange <00> <ff> endcodespacerange '
+            f'{len(pairs)} beginbfchar {fields} endbfchar endcmap CMapName currentdict /CMap defineresource pop end end').encode()
+
 # Verified painted outlines, not a mapping for glyph names across fonts.
 _GREEK={
     'H9251':('56cefd3cb391e62a6ddde4f2b4e396428bffade1a2bc0a530065b342e74e5ae2','03b1'),
@@ -101,9 +127,15 @@ def operator_maps(doc):
                             f'{len(fields)} beginbfchar {pairs} endbfchar endcmap CMapName currentdict /CMap defineresource pop end end').encode()
                 continue
         if typ=='null' and (et,enc)==('name','/WinAnsiEncoding'):
+            first, last = (doc.xref_get_key(x, field)[1] for field in ('FirstChar', 'LastChar'))
+            if (first, last) == ('49', '53'):
+                c=CFFFontSet();c.decompile(io.BytesIO(doc.extract_font(x)[-1]),None)
+                if data := _arithmetic_cmap(c[c.fontNames[0]]):
+                    out[x] = data
+                continue
             # Never invent a partial mapping for a text face. Match the entire
             # two-glyph repertoire, its encoding, and both painted outlines.
-            if doc.xref_get_key(x,'FirstChar')[1]!='37' or doc.xref_get_key(x,'LastChar')[1]!='82':continue
+            if (first,last)!=('37','82'):continue
             c=CFFFontSet();c.decompile(io.BytesIO(doc.extract_font(x)[-1]),None);top=c[c.fontNames[0]]
             if set(top.charset)!={'.notdef',*_INCLUSIVE}:continue
             for name,digest in _INCLUSIVE.items():

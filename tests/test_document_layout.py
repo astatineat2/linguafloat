@@ -84,6 +84,25 @@ def test_short_heading_uses_available_column_width_before_new_lines():
     assert len({round(c.box.y, 2) for p in paragraph.pdf_paragraph_composition for c in [p.pdf_character] if c}) == 1
 
 
+@pytest.mark.parametrize('blocked', [False, True])
+def test_small_single_line_heading_can_use_safe_space_above_source_ink(blocked):
+    from babeldoc.format.pdf.document_il import Box, PdfParagraph
+    engine, page, paragraph, units = engine_fixture(text='\u7f29\u5199', size=7.5, box=Box(40, 100, 75, 105.4))
+    paragraph.layout_label = 'title'
+    page.pdf_paragraph.append(PdfParagraph(box=Box(40, 82, 240, 99.8), layout_label='plain text'))
+    if blocked:
+        page.pdf_paragraph.append(PdfParagraph(box=Box(40, 105.5, 240, 115), layout_label='plain text'))
+    policy = LayoutPolicy(JobControl())
+    policy.prepare_page(page)
+    scale, placed = policy.find(engine, paragraph, page, units, apply_layout=True)
+    if blocked:
+        assert placed is None and policy.retained_regions[0]
+    else:
+        assert scale == 1 and placed and not policy.retained_regions[0]
+        assert min(u.box.y for u in placed) >= 100
+        assert max(u.box.y2 for u in placed) <= 107.6
+
+
 def test_preliminary_scale_search_does_not_repeat_final_layout(monkeypatch):
     engine, page, paragraph, units = engine_fixture(text="译" * 40)
     policy = LayoutPolicy(JobControl())
@@ -98,6 +117,28 @@ def test_preliminary_scale_search_does_not_repeat_final_layout(monkeypatch):
     assert not calls
     scale, placed = policy.find(engine, paragraph, page, units, apply_layout=True)
     assert calls and scale == 1 and len(placed) == 40
+
+
+@pytest.mark.parametrize('has_room', [True, False])
+def test_mixed_width_identifier_wraps_as_one_unit(has_room):
+    from babeldoc.format.pdf.document_il import Box
+    engine, page, paragraph, _ = engine_fixture(text='abc PUL')
+    font = fitz.Font('tiro')
+    engine.font_mapper = SimpleNamespace(base_font=font, fontid2font={'base': font}, map=lambda *_: font)
+    units = engine.create_typesetting_units(paragraph, {'base': font})
+    lead = sum(u.width for u in units[:4])
+    token_width = sum(u.width for u in units[4:])
+    p, u, _ = units[4:]
+    assert u.width > p.width
+    room = token_width + p.width + (u.width - p.width) / 2 if has_room else token_width - .2
+    paragraph.box = Box(40, 100, 40 + lead + room, 135)
+    with LayoutPolicy(JobControl()) as policy:
+        scale, placed = policy.find(engine, paragraph, page, units, apply_layout=True)
+    assert scale == 1 and placed
+    letters = [glyph for glyph in placed if glyph.unicode in 'PUL']
+    assert ''.join(glyph.unicode for glyph in letters) == 'PUL'
+    assert len({glyph.box.y for glyph in letters}) == 1
+    assert (letters[0].box.y == placed[0].box.y) == has_room
 
 
 def test_font_floor_distinguishes_original_small_print():

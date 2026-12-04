@@ -99,6 +99,186 @@ def corroborated_ocr_label(page, region, analyzer):
             and ' '.join(rows[0]['text'].split())==' '.join(text.split()))
 
 
+def corroborated_graphic_excerpt(page, region, analyzer):
+    """Read exactly the prose box again; do not use a formula or a nearby word as proof."""
+    import pymupdf as f
+    text = region.get('text', '').strip()
+    line = region.get('source_line', '').strip()
+    if (region.get('kind') != 'figure' or region.get('source') not in {'ocr', 'mixed'} or region.get('rotation')
+            or not hasattr(analyzer, 'ocr') or not 2 <= len(text) <= 150
+            or not re.fullmatch(r"[A-Za-z][A-Za-z ,:/;'\-]*[A-Za-z,;:.]?", text)
+            or text != line and (len(text.split()) < 2 or text not in line)):
+        return False
+    box = f.Rect(region['box'])
+    clip = (box + (-.8, -.6, .8, .6)) & page.rect
+    if clip.is_empty:
+        return False
+
+    def plain(value):
+        return ' '.join(value.split()).rstrip(' ,;:.')
+
+    try:
+        for frame, scale, single_line in ((clip, 8, True), (clip, 8, False),
+                                         ((box+(-5,-2,5,2)) & page.rect, 6, False)):
+            if single_line and frame.width < frame.height * 1.15:
+                continue
+            rows = analyzer.ocr.recognize(page, positioned=True, clip=frame, scale=scale, single_line=single_line)
+            if not rows or len(rows) > 6 or any(not r['horizontal'] or r['confidence'] < .96 for r in rows):
+                continue
+            groups = []
+            positioned = [(f.Rect(r['box']), r['text']) for r in rows]
+            for rect, chunk in sorted(positioned, key=lambda item: (item[0].y0+item[0].y1)/2):
+                center = (rect.y0+rect.y1)/2
+                if not groups or center-groups[-1][0] > rect.height*.35:
+                    groups.append((center, []))
+                groups[-1][1].append((rect, chunk))
+            ordered = [sorted(group, key=lambda item: item[0].x0) for _, group in groups]
+            if any(b.x0-a.x1 > min(a.height,b.height)*.65 or a.x1-b.x0 > min(a.width,b.width)*.26
+                   for group in ordered for (a,_),(b,_) in zip(group,group[1:])):
+                continue
+            extents = [f.Rect(min(r.x0 for r,_ in group), 0, max(r.x1 for r,_ in group), 1) for group in ordered]
+            if any((a & b).width < min(a.width, b.width)*.55 if a.intersects(b) else True
+                   for a,b in zip(extents,extents[1:])):
+                continue  # Do not chain neighbouring columns into a single label.
+            if plain(' '.join(chunk for group in ordered for _,chunk in group)) == plain(text):
+                return True
+    except (RuntimeError, ValueError, OSError):
+        return False
+    return False
+
+
+def figure_prose_witnesses(page, lines, regions, analyzer, overrides):
+    """Read prose up to a symbol attested in a nearby equation; preserve its ink."""
+    import pymupdf as f
+    import unicodedata
+
+    symbol_pattern = re.compile(r'(?<![A-Za-z0-9])[A-Z][a-z]{1,3}(?![A-Za-z0-9])')
+    symbols = {word for line in lines
+               if line.get('confidence', 0) >= .96 and re.search(r'[=\u2260\u2192]', line['text'])
+               and not re.search(r'[A-Za-z]{5,}', line['text'])
+               for word in symbol_pattern.findall(line['text'])}
+    recovered = {}
+    if not symbols:
+        return recovered
+    for line in lines:
+        words = line.get('words') or []
+        if (line.get('source') not in {'ocr', 'mixed'} or line.get('rotation') or len(words) < 3
+                or words[-1]['text'].rstrip('.,;:') not in symbols):
+            continue
+        witness = f.Rect(line['box'])
+        pieces = [r for r in regions if r.get('source_line') == line['text'] and
+                  (witness + (-.3,-.3,.3,.3)).contains(f.Rect(r['box']))]
+        if not pieces or any(r['id'] in overrides or r.get('plot_legend') for r in pieces):
+            continue
+        for piece in pieces:
+            recovered[piece['id']] = dict(unconfirmed_symbol_image=True)
+        visual_rows = []
+        for word in words[:-1]:
+            rect = f.Rect(word['box'])
+            center = (rect.y0+rect.y1)/2
+            if not visual_rows or abs(center-visual_rows[-1][0]) > rect.height*.45:
+                visual_rows.append((center, rect, [word['text']]))
+            else:
+                visual_rows[-1][1].include_rect(rect)
+                visual_rows[-1][2].append(word['text'])
+        if not all(a.x0<b.x1 and b.x0<a.x1 for (_,a,_),(_,b,_) in zip(visual_rows,visual_rows[1:])):
+            continue
+        pieces_read = []
+        box = f.Rect()
+        for _, rect, tokens in visual_rows:
+            box |= rect
+            expected = ' '.join(tokens)
+            clip = (rect + (-2,-.5,2,.5)) & page.rect
+            scans = []
+            for scale in (8, 10):
+                try:
+                    rows = analyzer.ocr.recognize(page, positioned=True, clip=clip, scale=scale, single_line=True)
+                except (RuntimeError, ValueError, OSError):
+                    break
+                if len(rows) == 1 and rows[0]['confidence'] >= .97 and rows[0]['horizontal']:
+                    scans.append(' '.join(rows[0]['text'].split()))
+            if len(scans) != 2 or scans[0] != scans[1]:
+                break
+            observed = scans[0]
+            # Correct at most one damaged non-ASCII OCR letter per visual row.
+            changes = [(a,b) for a,b in zip(expected, observed) if a!=b]
+            if (len(observed) != len(expected) or changes and (len(changes)!=1 or changes[0][0].isascii()
+                    or not unicodedata.category(changes[0][0]).startswith('L') or not changes[0][1].isascii()
+                    or not changes[0][1].isalpha())):
+                break
+            pieces_read.append(observed)
+        prose = ' '.join(pieces_read)
+        if len(pieces_read) != len(visual_rows) or not re.fullmatch(r"[A-Za-z][A-Za-z ,:/;'\-]*", prose):
+            continue
+        primary = max(pieces, key=lambda r: (f.Rect(r['box']) & box).get_area())
+        recovered[primary['id']] = dict(text=prose, verified_excerpt=prose,
+            preview_box=list(witness), symbol_image=True, figure_prose_checked=True)
+        for piece in pieces:
+            if piece is not primary:
+                recovered[piece['id']] = dict(protected_symbol_image=True)
+    return recovered
+
+
+def boxed_plot_labels(page, area):
+    """Group lines by compact coloured keys inside a closed, neutral legend frame."""
+    import cv2
+    import numpy as np
+    import pymupdf as f
+
+    scale = 4
+    pix = page.get_pixmap(clip=f.Rect(area['box']), matrix=f.Matrix(scale,scale), colorspace=f.csRGB)
+    rgb = np.frombuffer(pix.samples,np.uint8).reshape(pix.height,pix.width,3)
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    gray = ((high<185) & (high-low<26)).astype('uint8')
+    # Fill subpixel holes in thin raster rules before looking for rectangles.
+    horizontal = cv2.morphologyEx(gray,cv2.MORPH_OPEN,np.ones((1,24),np.uint8))
+    vertical = cv2.morphologyEx(gray,cv2.MORPH_OPEN,np.ones((22,1),np.uint8))
+    contours,_ = cv2.findContours(horizontal | vertical,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)
+    frames = set()
+    found = []
+    for x,y,w,h in sorted((cv2.boundingRect(c) for c in contours),key=lambda item:item[2]*item[3],reverse=True):
+        if not 34*scale <= w <= 175*scale or not 13*scale <= h <= 70*scale:
+            continue
+        if any(max(abs(x-a),abs(y-b),abs(x+w-a-c),abs(y+h-b-d)) <= scale*2 for a,b,c,d in frames):
+            continue
+        frame = f.Rect((pix.x+x)/scale,(pix.y+y)/scale,(pix.x+x+w)/scale,(pix.y+y+h)/scale)
+        if not all(r.max(axis=axis).mean()>.72 for r,axis in (
+                (horizontal[y:y+5,x:x+w],0),(horizontal[y+h-5:y+h,x:x+w],0),
+                (vertical[y:y+h,x:x+5],1),(vertical[y:y+h,x+w-5:x+w],1))):
+            continue
+        frames.add((x,y,w,h))
+        left = min(w//4, 12*scale)
+        colored = ((high[y:y+h,x:x+left]-low[y:y+h,x:x+left]>64)).astype('uint8')
+        _,_,stats,centers = cv2.connectedComponentsWithStats(colored)
+        keys = sorted(((cx+x+pix.x)/scale,(cy+y+pix.y)/scale) for (_,_,kw,kh,pixels),(cx,cy)
+                      in zip(stats[1:],centers[1:]) if 2*scale<=kw<=8*scale and 2*scale<=kh<=8*scale
+                      and pixels>=kw*kh*.25)
+        if not 2<=len(keys)<=6 or keys[-1][0]-keys[0][0]>2.5:
+            continue
+        keys.sort(key=lambda k:k[1]); cuts=[frame.y0,*[(a[1]+b[1])/2 for a,b in zip(keys,keys[1:])],frame.y1]
+        rows = [r for r in area['lines'] if not r.get('rotation') and
+                frame.contains((f.Rect(r['box']).tl+f.Rect(r['box']).br)/2) and r['box'][0]>keys[-1][0]]
+        entries=[]
+        for lo,hi,(_,cy) in zip(cuts,cuts[1:],keys):
+            members=sorted((r for r in rows if lo<=(r['box'][1]+r['box'][3])/2<hi),key=lambda r:r['box'][1])
+            if not 1<=len(members)<=3 or any(r.get('confidence',0)<.96 for r in members):
+                break
+            text=' '.join(r['text'] for r in members)
+            if not re.fullmatch(r'[A-Za-z][A-Za-z ,\-/]{4,100}',text):
+                break
+            ink=f.Rect(members[0]['box'])
+            for r in members[1:]:ink |= f.Rect(r['box'])
+            if not ink.y0-1<=cy<=ink.y1+1:
+                break
+            clip = f.Rect(frame.x0,lo,frame.x1,hi)
+            identity=hashlib.sha256(json.dumps([area['id'],list(clip),text]).encode()).hexdigest()[:20]
+            entries.append(dict(id=identity,kind='figure',source='ocr',text=text,source_line=text,
+                box=list(ink),preview_box=list(clip),verified_excerpt=text,figure_prose_checked=True,
+                confidence=min(r['confidence'] for r in members)))
+        if len(entries)==len(keys):found.append((frame,entries))
+    return found
+
+
 def category_description(line,groups):
     """Do not label a figure legend with a translation of just its head or tail.
 
@@ -1465,15 +1645,25 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
                         region = dict(region, reason='图内短词与后续名称未能一致复读，保留完整原标签。')
                 candidate_area['regions'].append(region)
         regions=plan_area(source,candidate_area)
+        if figure_followup and area['kind']=='figure' and resolver is not None:
+            for frame, entries in boxed_plot_labels(source, area):
+                def inside(r):
+                    box = fitz.Rect(r['box'])
+                    return frame.contains((box.tl+box.br)/2)
+                if any(r['id'] in (overrides or {}) and inside(r) for r in area['regions']):
+                    continue
+                regions = [r for r in regions if not inside(r)] + entries
         from linguafloat.document_quantities import source_notation
         table_notation=(source_notation('',*(r['text'] for r in area['regions']))
                         if area['kind']=='table' else None)
         prepared=[]
         series_values = {}
         series_evidence = {}
+        prose_witnesses = (figure_prose_witnesses(source, area['lines'], regions, analyzer, overrides or {})
+                           if figure_followup and area['kind']=='figure' and resolver is not None else {})
         for index,entry in enumerate(regions):
             translator.control.checkpoint()
-            region=dict(entry)
+            region=dict(entry, **prose_witnesses.get(entry['id'], {}))
             correction=(overrides or {}).get(region["id"],{})
             if correction.get("box") and not region.get('whole_description'):
                 edited=fitz.Rect(correction["box"])
@@ -1485,6 +1675,12 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
                 region["text"]=correction["source"]
                 region["reason"]=""
             record=dict(page=source.number+1,**region,status="pending")
+            if region.get('protected_symbol_image'):
+                records.append(dict(record,status='protected',reason='符号在已定位的原图局部保留，不重新录入。'))
+                continue
+            if region.get('unconfirmed_symbol_image'):
+                records.append(dict(record,status='needs_review',reason='包含原图公式符号；相邻说明文字未通过独立读回确认。'))
+                continue
             if region.get('whole_description') and (correction.get('box') or correction.get('source')):
                 records.append(dict(record, status='needs_review',
                     reason='原生说明格由表格边界定位，仅可更正译文或保留原文，不能改写原文或识别框。'))
@@ -1499,14 +1695,18 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
                     reason='此前图表连接重试已耗尽；停止余下图表请求，本区域保留原文。请主动重试补译，已有成功缓存保留。'))
                 continue
             patch=None
+            if region.get('figure_prose_checked'):
+                region.update(legend_only=True, side_label=True)
+                record.update(legend_only=True, side_label=True, figure_area_id=area['id'])
+                reason=''
             if not reason and not region.get('legend_only'):patch,reason=glyph_patch(source,region)
             if region.get('erase_boxes'):
                 record['erase_boxes'] = region['erase_boxes']
             if (figure_followup and reason and not region.get('plot_legend') and resolver is not None
-                    and not reason.startswith('OCR 置信度不足')
-                    and (region.get('ocr_corroborated') or corroborated_ocr_label(source, region, analyzer))):
+                    and (region.get('ocr_corroborated') or corroborated_graphic_excerpt(source, region, analyzer))):
                 region.update(legend_only=True, side_label=True)
-                record.update(legend_only=True, side_label=True)
+                record.update(legend_only=True, side_label=True, verified_excerpt=region['text'],
+                              preview_box=list(region['box']), figure_area_id=area['id'])
                 reason=''
             if (not figure_followup and reason and resolver is not None and (reason.startswith('OCR 置信度不足') or
                     reason.startswith('文字与边界或图线相连')) and corroborated_legend(source,region,analyzer)):
@@ -1622,7 +1822,12 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
                     reason=f"{location}：本组未通过统一排版检查。"+'；'.join(failures)+" 已保留原文和有效译文缓存，可修正排版后仅重新排版。"
                     members = list(zip(r.get('_header_members', []), r.get('_header_translations', [])))
                     for member, translation in members or [(record, value)]:
-                        records.append(dict(member,status='needs_review',translation=translation,reason=reason,unsafe_placement=True))
+                        pending = dict(member,status='needs_review',translation=translation,reason=reason,unsafe_placement=True)
+                        if (figure_followup and not member.get('plot_legend') and
+                                corroborated_graphic_excerpt(source, member, analyzer)):
+                            pending.update(legend_eligible=True, side_label=True, verified_excerpt=member['text'],
+                                           preview_box=list(member['box']), figure_area_id=area['id'])
+                        records.append(pending)
                 continue
             for (r,patch,record,value),fitted in zip(group,fitted_group):
                 placements.append((r,patch,fitted))
@@ -1648,10 +1853,12 @@ def apply_graphics(source, target, translator, analyzer, digest, overrides=None)
                             r.update(status='not_applied', reason='同组图例未能完整回填；保留整组原图例。')
             side = [r for r in records[start_records:] if r.get('side_label') and r.get('translation')]
             if side:
-                place_plot_legend(source, target, area, side, resolver, independent=True)
+                # The page-level panel carries a crop of each exact source box.
+                floating = [r for r in side if not r.get('preview_box')]
+                place_plot_legend(source, target, area, floating, resolver, independent=True)
                 for r in side:
                     if r['status'] != 'legend':
-                        r['reason'] = '已识别并翻译；原位不能安全覆写，图旁也没有足够的空白。'
+                        r['reason'] = '已识别并翻译；原位不能安全覆写，等待原图对照。'
     # Remove source text before drawing any replacement: adjacent OCR boxes can overlap.
     for region,patch,fitted in placements:
         for box in region.get('erase_boxes', region.get('source_boxes', [region['box']])):

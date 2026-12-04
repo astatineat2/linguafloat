@@ -141,6 +141,34 @@ def test_failed_staged_review_keeps_original_and_does_not_claim_pass(tmp_path,mo
     assert dual.read_bytes()==b'unchanged' and result['partial'] and result['ai']['state']=='error'
 
 
+def test_review_hash_binds_final_compacted_delivery(tmp_path, monkeypatch):
+    import hashlib
+    import linguafloat.document_pdf as layout
+    import linguafloat.document_preflight as gate
+
+    dual = tmp_path / 'result.pdf'
+    dual.write_bytes(b'before review')
+
+    def repaired(job, stage, outputs, *args):
+        edit = stage / 'edited.pdf'
+        edit.write_bytes(b'repaired before compaction')
+        edit.replace(outputs[0])
+        return dict(repaired=[1], dual_sha256='hash before compaction')
+
+    def compact(path):
+        assert path.read_bytes() == b'repaired before compaction'
+        assert dual.read_bytes() == b'before review'
+        path.write_bytes(b'final delivery')
+
+    monkeypatch.setattr(gate, 'preflight', repaired)
+    monkeypatch.setattr(layout, 'compact_composed_pdf', compact)
+    tr = SimpleNamespace(control=SimpleNamespace(checkpoint=lambda: None))
+    job = DocumentJob('sample.pdf', '.', {}, pdf_mode='reading')
+    result = gate.check_staged(job, tmp_path, [dual], tr, None)
+    assert dual.read_bytes() == b'final delivery'
+    assert result['dual_sha256'] == hashlib.sha256(dual.read_bytes()).hexdigest()
+
+
 def test_proposed_fix_must_survive_validation_and_saved_pdf_readback(tmp_path):
     from linguafloat.document_pdf import append_bilingual
     from linguafloat.document_review import _sheets

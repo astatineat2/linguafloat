@@ -228,13 +228,18 @@ def render_text_pdf(text, path, page_number):
 
 def save_composed_pdf(document, target):
     """Collect grafted resources after all page copies, overlays and links exist."""
+    from linguafloat.document_source_fidelity import repair_delta_copy_maps
+    repair_delta_copy_maps(document)
+    document.save(str(target), garbage=4, deflate=True)
+    compact_composed_pdf(target)
+
+
+def compact_composed_pdf(target):
+    """Reduce lossless resources; retain the published bytes if verification fails."""
     import os
     import tempfile
     import pymupdf as fitz
 
-    from linguafloat.document_source_fidelity import repair_delta_copy_maps
-    repair_delta_copy_maps(document)
-    document.save(str(target), garbage=4, deflate=True)
     # Type0 overlays can reintroduce full CJK fonts after the engine subset.
     # Reopening also resolves duplicate references left by the first GC pass.
     with fitz.open(target) as baseline:
@@ -252,18 +257,26 @@ def save_composed_pdf(document, target):
             return
     fd, candidate = tempfile.mkstemp(dir=Path(target).parent, suffix='.pdf')
     os.close(fd)
+    merged = Path(candidate).with_suffix('.merged.pdf')
     try:
         with fitz.open(target) as compact:
             if big_font:
                 compact.subset_fonts()
             compact.save(candidate, garbage=4, deflate=True)
+        # A pass can first coalesce indirect dependencies, leaving equivalent
+        # image dictionaries to be shared only on the next pass.
+        if len(image_refs) > 1:
+            with fitz.open(candidate) as compact:
+                compact.save(merged, garbage=4, deflate=True)
+            if merged.stat().st_size < os.path.getsize(candidate):
+                os.replace(merged, candidate)
         if os.path.getsize(candidate) >= os.path.getsize(target):
             return
         with fitz.open(target) as before, fitz.open(candidate) as after:
             if len(before) != len(after) or before.get_toc() != after.get_toc():
                 return
             def links(page):
-                return [{k: v for k, v in link.items() if k != 'xref'} for link in page.get_links()]
+                return [{k: v for k, v in link.items() if k not in {'xref', 'id'}} for link in page.get_links()]
             for a, b in zip(before, after, strict=True):
                 if (links(a) != links(b) or a.get_text('words') != b.get_text('words') or
                         a.get_pixmap().samples != b.get_pixmap().samples):
@@ -274,6 +287,7 @@ def save_composed_pdf(document, target):
         logging.getLogger(__name__).warning('Optional PDF compaction skipped: %s', exc)
     finally:
         Path(candidate).unlink(missing_ok=True)
+        merged.unlink(missing_ok=True)
 
 
 def append_bilingual(dual, source, number, fragment, arrangement):
@@ -777,12 +791,16 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                     policy.retained_regions[number].append(region)
     enhancer.body_areas=policy.graphic_regions
     emit({"type": "measurement", "name": "原文布局保护索引", "seconds": active_clock(translator.control) - started})
-    from linguafloat.document_artifacts import LayoutSnapshot
+    from linguafloat.document_artifacts import LayoutSnapshot, ReviewLayoutCheckpoint
     from linguafloat.document_source_fidelity import operator_maps, apply_operator_maps
     with open_document(job.source) as native:
-        has_operator_repair=bool(operator_maps(native))
+        symbol_maps = operator_maps(native)
+    symbol_key = ('arithmetic-cmap-v1-' if any(b'/VerifiedArithmetic' in data for data in symbol_maps.values())
+                  else 'native-symbols-v3-' if symbol_maps else '')
+    isolated_refs_key = ('preserve-isolated-references-v1-' if job.skip_references and
+                         any(entries for _, entries in policy.scientific.references.values()) else '')
     snapshot = LayoutSnapshot(translator.store.path.parent, job, pages,
-                              policy_key=("native-symbols-v3-" if has_operator_repair else "")+"source-columns-v1-richtext-v6-quantity-v5-native-structure-v8-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v3-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
+                              policy_key=symbol_key+isolated_refs_key+"source-columns-v1-richtext-v6-quantity-v5-native-structure-v8-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v3-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
                               ("-bibliography-only-v5-"+hashlib.sha256(json.dumps(job.reference_boundary,sort_keys=True).encode()).hexdigest()
                                if job.skip_references else ""))
     settings = SettingsModel.model_validate({
@@ -887,7 +905,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     paragraph_pages = {}
 
     def remember_boxes(document):
-        if has_operator_repair:
+        if symbol_maps:
             apply_operator_maps(document,operator_maps(document))
         result = original_boxes(document)
         media_boxes.clear()
@@ -928,16 +946,23 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                                     rejected=identity in policy.failed_paragraphs)
                 review_segments[row['id']] = row
             policy.review_trace.clear()
-        if policy.failed_paragraphs:
-            # A retained source block must never become a complete translation snapshot.
-            return
+        partial = bool(policy.failed_paragraphs)
+        if partial:
+            from linguafloat.document_preflight import review_enabled
+            if not review_enabled(job):
+                return
         started = active_clock(translator.control)
         try:
             snapshot.graphic_context = translator.graphic_context.records
             snapshot.quantity_reviews = [w for w in policy.warnings if '待核验' in w]
             snapshot.source_context = [dict(text=b.text, role=b.role, section=b.section)
                                        for b in translator.source_context.blocks]
-            snapshot.save(docs, engine.translation_config, media_boxes)
+            if partial:
+                checkpoint = ReviewLayoutCheckpoint(snapshot, output, docs, policy)
+                if checkpoint.snapshot.save(docs, engine.translation_config, media_boxes):
+                    translator._partial_review_layout = checkpoint
+            else:
+                snapshot.save(docs, engine.translation_config, media_boxes)
         except (OSError, ValueError, TypeError):
             policy.warnings.append("译后排版缓存未能保存；译文请求缓存仍保留。")
         finally:
@@ -948,7 +973,15 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         if Path(translation_config.input_file).resolve() == Path(job.source).resolve():
             translator.control.checkpoint()
             started = active_clock(translator.control)
-            cached = snapshot.load(translation_config, emit)
+            native_repair = bool(getattr(translator, '_native_plan', None))
+            partial = getattr(translator, '_partial_review_layout', None) if native_repair else None
+            cached = (partial.load(snapshot, translation_config, emit) if partial is not None
+                      else snapshot.load(translation_config, emit))
+            if cached and partial is None:
+                from linguafloat.document_geometry import stale_split_caption
+                if any(stale_split_caption(page, policy.native_blocks.get(page.page_number, ()))
+                       for page in cached[0].page):
+                    cached = None
             emit({"type": "measurement", "name": "读取译后中间数据", "seconds": active_clock(translator.control) - started})
             # Caption regrouping needs original glyphs and belongs to source parsing.
             # Do not discard accepted translations when replaying an older snapshot.
@@ -956,20 +989,27 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                 from babeldoc.format.pdf.document_il.midend.typesetting import Typesetting
                 restored = True
                 docs, prepared, boxes = cached
-                policy.warnings.extend(snapshot.quantity_reviews)
-                translator.graphic_context.restore(snapshot.graphic_context)
+                loaded = partial.snapshot if partial is not None else snapshot
+                if partial is not None:
+                    partial.restore_policy(docs, policy)
+                else:
+                    policy.warnings.extend(loaded.quantity_reviews)
+                translator.graphic_context.restore(loaded.graphic_context)
                 from linguafloat.document_context import SourceBlock
-                translator.set_source_context(SourceBlock(**b) for b in snapshot.source_context)
+                translator.set_source_context(SourceBlock(**b) for b in loaded.source_context)
                 translation_config.progress_monitor = monitor
                 emit({"type": "progress", "stage": "排版中", "stage_key": "snapshot",
-                      "value": None, "message": "复用完整译后数据，跳过解析、版面识别和 API 翻译"})
-                emit({"type": "measurement", "name": "译后中间数据缓存命中", "seconds": 0})
+                      "value": None, "message": ("复用本次底稿纠正合格段落，保留未译状态" if partial is not None
+                                                   else "复用完整译后数据，跳过解析、版面识别和 API 翻译")})
+                emit({"type": "measurement", "name": ("本次局部纠正底稿命中" if partial is not None
+                                                         else "译后中间数据缓存命中"), "seconds": 0})
                 Typesetting(translation_config).typesetting_document(docs)
                 result = PDFCreater(prepared, docs, translation_config, boxes).write(translation_config)
                 result.original_pdf_path = translation_config.input_file
                 return result
-            if getattr(translator,'_native_plan',None):
-                raise DocumentError('局部纠正缺少匹配的排版底稿，未重新翻译。')
+            if native_repair:
+                from linguafloat.document_native_review import ReviewLayoutUnavailable
+                raise ReviewLayoutUnavailable('局部纠正缺少匹配的排版底稿，未重新翻译。')
         return original_single(monitor, translation_config)
 
     policy.before_layout = save_snapshot

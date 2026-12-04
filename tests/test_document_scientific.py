@@ -2,6 +2,7 @@ from types import SimpleNamespace as NS
 import threading
 
 import pymupdf as fitz
+import pytest
 
 from linguafloat.document_scientific import (ScientificLayout, check_formula_tokens,
     composition_chars, protect_math, reference_entries, reference_title)
@@ -174,7 +175,8 @@ def test_formula_merge_preserves_fraction_geometry_and_curve():
     assert formula.box.y == 32 and formula.box.y2 == 46
 
 
-def test_reference_prepare_keeps_numbers_and_metadata_separate(tmp_path):
+@pytest.mark.parametrize('preserve', [False, True])
+def test_reference_prepare_keeps_numbers_and_metadata_separate(tmp_path, preserve):
     from babeldoc.format.pdf.document_il import Box, PdfCharacter, PdfParagraph, PdfParagraphComposition, PdfStyle
     source = tmp_path / "refs.pdf"
     with fitz.open() as pdf:
@@ -199,14 +201,20 @@ def test_reference_prepare_keeps_numbers_and_metadata_separate(tmp_path):
     calls = []
     barrier = threading.Barrier(2)
     def translate(text, context, **kwargs):
+        assert not preserve, 'A confirmed reference must never be sent when skipping references'
         assert kwargs["part"] == "参考文献题名"
         calls.append(text)
         barrier.wait(timeout=3)
         return "磁性题名。"
-    policy = ScientificLayout(source, NS(translate_fragment=translate, gate=NS(maximum=2)), [])
+    policy = ScientificLayout(source, NS(translate_fragment=translate, gate=NS(maximum=2),
+                                         job=NS(skip_references=preserve)), [])
     docs = NS(page=[page])
     policy.prepare(docs)
     refs = [p for p in page.pdf_paragraph if p.layout_label == "reference"]
+    if preserve:
+        assert not refs and not calls
+        assert 'Fert, A. A magnetic title.' in ''.join(c.char_unicode for c in page.pdf_character)
+        return
     assert len(refs) == 2 and calls == ["A magnetic title.", "A magnetic title."]
     assert all(p.unicode == "Fert, A. 磁性题名。 Nature 442 (2006)." for p in refs)
     assert "".join(c.char_unicode for c in page.pdf_character) == "1.2."

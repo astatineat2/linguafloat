@@ -103,3 +103,20 @@ class SourceFidelity(unittest.TestCase):
                 p=changed[1];text=p.get_text()
                 for term in ('<0.01%','>0.1%','>0%','>1%','15%','61%'):self.assertIn(term,text)
                 self.assertEqual(orig,p.get_pixmap().samples)
+
+    def test_embedded_arithmetic_face_preserves_numbers_and_painted_symbols(self):
+        path=next(Path('D:/翻译测试资料/生物').glob('38_HMP_*.pdf'),None)
+        if not path:self.skipTest('local regression material unavailable')
+        with pdf.open(path) as original:
+            pixels=original[4].get_pixmap().digest
+            self.assertIn('5 0.0052', original[4].get_text())
+            apply_operator_maps(original, operator_maps(original))
+            with pdf.open(stream=original.tobytes(), filetype='pdf') as changed:
+                self.assertEqual(changed[4].get_pixmap().digest, pixels)
+                self.assertIn('= 0.0052', changed[4].get_text())
+                self.assertIn('= 0.0011', changed[4].get_text())
+                self.assertIn('<0.01%', changed[1].get_text())
+        with pdf.open() as doc:
+            rendered = doc.new_page()
+            rendered.insert_text((30, 40), '5 0.0052')
+            self.assertFalse(operator_maps(doc))

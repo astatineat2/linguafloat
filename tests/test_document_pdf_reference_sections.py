@@ -1,6 +1,7 @@
 import json
 
 import pymupdf as fitz
+import pytest
 
 from linguafloat.document_core import JobControl
 from linguafloat.document_pdf import translate_reading_pdf
@@ -34,6 +35,51 @@ def test_numbered_references_continue_at_top_of_other_column():
                        for b in reference_boxes(boundary, 0))
 
 
+def test_continuation_uses_the_actual_gutter_not_a_fixed_fraction():
+    with fitz.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((40, 130), 'References', fontname='hebo')
+        page.insert_text((40, 55), 'Earlier body must stay translatable.')
+        for start, x, y in [(1, 44, 150), (4, 306, 72)]:
+            for n in range(start, start + 3):
+                page.insert_text((x, y + 21 * (n - start)),
+                                 f'{n}. Cole,A. and Huang,F. (2018) A title. J. Testing, 42, 190-195.', fontsize=8)
+        doc.new_page(width=600, height=800).insert_text((40, 60), 'Appendix')
+        boundary = pdf_boundary(doc, JobControl(), lambda _: None)
+        page = doc[0]
+        areas = [fitz.Rect(b) for b in reference_boxes(boundary, 0)]
+        assert len(areas) == 2
+        assert any(b.contains(page.search_for('4. Cole')[0]) for b in areas)
+        assert not any(b.intersects(page.search_for('Earlier body')[0]) for b in areas)
+
+
+@pytest.mark.parametrize('shifted_media', [False, True])
+def test_cropped_tail_preserves_print_and_links_in_page_local_coordinates(shifted_media):
+    from linguafloat.document_references import retain_pdf_tail
+    with fitz.open() as source, fitz.open() as target:
+        raw = source.new_page(width=620, height=800)
+        if shifted_media:
+            raw.set_mediabox(fitz.Rect(9, 9, 609, 809))
+        else:
+            raw.set_cropbox(fitz.Rect(9, 0, 609, 800))
+        raw.insert_text((40, 115), 'References', fontname='hebo')
+        for n in (1, 2):
+            raw.insert_text((40, 120 + n * 21), f'{n}. Cole A, Lee B. Title. Cell. 2021;5:312.', fontsize=9)
+        raw.insert_link({'kind': fitz.LINK_URI, 'from': raw.search_for('Title')[0], 'uri': 'https://example.org/paper'})
+        raw = source.reload_page(raw)
+        boundary = pdf_boundary(source, JobControl(), lambda _: None)
+        box = fitz.Rect(reference_boxes(boundary, 0)[0])
+        assert boundary['pdf_boxes']['0'][0][0] == 9
+        rendered = target.new_page(width=600, height=800)
+        rendered.insert_text((40, 72), 'Neighboring translation')
+        rendered.insert_text((40, 140), 'Stale translated citation')
+        retain_pdf_tail(rendered, raw, dict(boxes=[box]))
+        assert 'Neighboring translation' in rendered.get_text()
+        assert rendered.get_textbox(box).split() == raw.get_textbox(box).split()
+        assert rendered.get_pixmap(clip=box).samples == raw.get_pixmap(clip=box).samples
+        assert target.reload_page(rendered).get_links()[0]['uri'] == 'https://example.org/paper'
+
+
 def test_wrapped_citation_keyword_does_not_end_bibliography(monkeypatch):
     fixed_start(monkeypatch)
     with fitz.open() as doc:
@@ -47,6 +93,62 @@ def test_wrapped_citation_keyword_does_not_end_bibliography(monkeypatch):
         assert boundary["end"]["y"] > 220
         assert any(fitz.Rect(b).contains(page.search_for("Supplementary methods")[0])
                    for b in reference_boxes(boundary, 0))
+
+
+def test_wrapped_page_number_is_not_a_new_entry_or_body_boundary(monkeypatch):
+    fixed_start(monkeypatch)
+    with fitz.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((40, 105), 'References')
+        for x, y, text in [(40, 135, '1. Hall J, Lee B. Title. Cell. 2021;5:312.'),
+                           (40, 153, '2. Dawn A. A long title.'),
+                           (53, 165, 'Methods in biology. Cell. 2021;5:312-'),
+                           (53, 177, '328. [PubMed: 11223344]'),
+                           (40, 195, '3. Hill J. Short title. Cell. 2021;5:321. Epub ahead of print.'),
+                           (40, 245, '4. Compare the unlabelled results in this section.')]:
+            page.insert_text((x,y), text, fontsize=9)
+        boundary = pdf_boundary(doc, JobControl(), lambda _: None)
+        box = fitz.Rect(reference_boxes(boundary, 0)[0])
+        assert box.contains(page.search_for('328. [PubMed: 11223344]')[0])
+        assert box.contains(page.search_for('Short title')[0])
+        assert not box.intersects(page.search_for('Compare the unlabelled results')[0])
+
+
+def test_inline_following_section_stops_at_a_styled_flush_label(monkeypatch):
+    fixed_start(monkeypatch)
+    with fitz.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((40, 105), 'References')
+        page.insert_text((40, 135), '1. Hall J, Lee B. Title. Cell. 2021;5:312.', fontsize=9)
+        page.insert_text((40, 155), '2. Hill J. A paper about methods.', fontsize=9)
+        page.insert_text((52, 167), 'Methods', fontname='hebo', fontsize=9)
+        page.insert_text((90, 167), 'in other disciplines. Cell. 2021;5:321.', fontsize=9)
+        page.insert_text((40, 181), 'Acknowledgements', fontname='hebo', fontsize=9)
+        page.insert_text((122, 181), ' We thank the reviewers.', fontsize=9)
+        boundary = pdf_boundary(doc, JobControl(), lambda _: None)
+        box = fitz.Rect(reference_boxes(boundary, 0)[0])
+        assert box.contains(page.search_for('Methods')[0])
+        assert not box.intersects(page.search_for('Acknowledgements')[0])
+
+
+def test_last_citation_is_completed_by_a_hanging_publication_on_next_page(monkeypatch):
+    fixed_start(monkeypatch)
+    with fitz.open() as doc:
+        a = doc.new_page(width=600, height=800)
+        a.insert_text((40, 105), 'References')
+        a.insert_text((40, 660), '1. Hall J, Lee B. Title. Cell. 2021;5:312.', fontsize=9)
+        a.insert_text((40, 730), '2. Hill J. 2021. A very long title', fontsize=9)
+        a.insert_text((53, 742), 'wrapping onto the next page', fontsize=9)
+        b = doc.new_page(width=600, height=800)
+        b.insert_text((53, 60), 'of the journal. Cell 5:312-320.', fontsize=9)
+        b.insert_text((40, 78), '3. Hall J, Lee B. Title. Cell. 2021;5:312.', fontsize=9)
+        b.insert_text((40, 98), '4. Hall J, Lee B. Title. Cell. 2021;5:313.', fontsize=9)
+        boundary = pdf_boundary(doc, JobControl(), lambda _: None)
+        assert fitz.Rect(reference_boxes(boundary, 0)[0]).contains(doc[0].search_for('wrapping onto')[0])
+        assert reference_page_only(boundary, 1)
+        b.insert_text((40, 48), 'Appendix A', fontname='hebo', fontsize=10)
+        separated = pdf_boundary(doc, JobControl(), lambda _: None)
+        assert not reference_page_only(separated, 1)
 
 
 def test_unconfirmed_following_pages_are_not_all_references(monkeypatch):
@@ -77,6 +179,64 @@ def test_numbered_appendix_heading_ends_bibliography(monkeypatch):
         assert boundary["end"]["page"] == 0
         assert not any(fitz.Rect(b).intersects(page.search_for("Appendix")[0])
                        for b in reference_boxes(boundary, 0))
+
+
+@pytest.mark.parametrize('layout', ['citations', 'body-list', 'no-end'])
+def test_untitled_left_bibliography_has_independent_end_and_right_column(monkeypatch, layout):
+    from types import SimpleNamespace
+    from babeldoc.docvision.doclayout import OnnxModel
+    from linguafloat.document_references import boundary_intersects
+    prediction = SimpleNamespace(names={0: 'plain text'}, boxes=[
+        SimpleNamespace(cls=0, conf=.98, xyxy=[78, 338, 564, 548])])
+    monkeypatch.setattr(OnnxModel, 'from_pretrained',
+                        lambda: SimpleNamespace(predict=lambda *a, **k: [prediction]))
+    with fitz.open() as doc:
+        for _ in range(2):
+            page = doc.new_page(width=600, height=800)
+            page.insert_text((206, 782), 'Example Publishers. All rights reserved.', fontsize=10)
+            page.insert_text((40, 90), 'Ordinary material above the citations.', fontsize=8)
+        page = doc[1]
+        for y in (100, 140, 180, 220, 260):
+            page.insert_text((315, y), 'Independent body in the right column.', fontsize=8)
+        for n in range(1, 5):
+            y = 180 + 25 * (n - 1)
+            text = ("The Coastal SurveyConsortium. A survey of sandstone." if n == 1 else
+                    "Beck, E. et al. Sedimentary layers. Geology 15, 1-10 (2018).")
+            if layout == 'body-list':
+                text = 'Repeat the measurements on another sample.'
+            page.insert_text((40, y), f'{n}. {text}', fontsize=8)
+            if n == 1:
+                page.insert_text((54, y + 9), '10.1234/example (this issue).', fontsize=8)
+        if layout != 'no-end':
+            page.insert_text((40, 287), 'Supplementary Information', fontname='hebo', fontsize=9)
+            page.insert_text((40, 302), 'This is an independent section of prose.', fontsize=8)
+        boundary = pdf_boundary(doc, JobControl(), lambda _: None)
+        if layout != 'citations':
+            assert boundary is None
+            return
+        assert boundary and boundary['evidence'] == 'untitled-numbered-citations'
+        assert boundary['column'] == boundary['end']['column'] == 'left'
+        assert boundary['page_boxes']['1'][0][3] < boundary['end']['y'] - 1.5
+        for text in ('SurveyConsortium', '10.1234/example', '4. Beck'):
+            assert boundary_intersects(boundary, 1, page.search_for(text)[0])
+        for text in ('Ordinary material', 'Independent body', 'Supplementary Information'):
+            assert not boundary_intersects(boundary, 1, page.search_for(text)[0])
+        assert not any(fitz.Rect(box).intersects(page.search_for('All rights reserved')[0])
+                       for box in boundary['page_boxes']['1'])
+
+
+def test_running_folio_group_does_not_swallow_nearby_prose():
+    from linguafloat.document_references import _publisher_boxes
+    with fitz.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        def fragment(text, x, width):
+            return dict(text=text, box=(x, 772, x + width, 778), horizontal=True, size=6)
+        repeated = [fragment('A P R I L', 325, 24), fragment('J O U R N A L', 418, 32)]
+        variable = [fragment('2 0 2 4 | V O L', 353, 37), fragment('1 8 |', 394, 19), fragment('| 1 3', 453, 13)]
+        body = fragment('Appendix note', 472, 48)
+        boxes = [fitz.Rect(b) for b in _publisher_boxes(page, repeated, [*variable, body])]
+        assert all(any(b.contains(fitz.Rect(r['box'])) for b in boxes) for r in variable)
+        assert not any(b.intersects(fitz.Rect(body['box'])) for b in boxes)
 
 
 def test_left_column_appendix_unprotects_entire_following_right_column(monkeypatch):

@@ -50,13 +50,15 @@ def check_staged(job, work, outputs, translator, emit):
                 shutil.copy2(original,candidate)
             result = preflight(job,stage,[stage/p.relative_to(work) for p in paths],translator,emit)
             if job.pdf_mode=='layout' and getattr(translator,'_native_inventory',None):
-                from linguafloat.document_native_review import polish
+                from linguafloat.document_native_review import ReviewLayoutUnavailable, polish
                 try: result=polish(job,stage,[stage/p.relative_to(work) for p in paths],translator,result,emit)
                 except Cancelled: raise
                 except Exception as exc:
                     result['native_repair_error']=type(exc).__name__
+                    reason = ('缺少与本次成品匹配的排版底稿，未重新翻译' if isinstance(exc, ReviewLayoutUnavailable)
+                              else type(exc).__name__)
                     for finding in result['ai']['issues']:
-                        finding['repair_reason']=finding.get('repair_reason','')+f'；局部底稿纠正未完成（{type(exc).__name__}），未采用'
+                        finding['repair_reason']=finding.get('repair_reason','')+f'；局部底稿纠正未完成（{reason}），未采用'
             if job.pdf_mode=='layout' and not job.relayout_only and result['ai']['issues']:
                 review_remaining_claims(job,stage/dual.relative_to(work),translator,result)
         except Cancelled:
@@ -68,6 +70,12 @@ def check_staged(job, work, outputs, translator, emit):
                         local=dict(issues=[],delivery_summary=summary),ai=dict(state='error',issues=[]),visual=dict(state='unavailable'))
         translator.control.checkpoint()
         if result['repaired']:
+            from linguafloat.document_pdf import compact_composed_pdf
+            for original, candidate in files:
+                if original in paths and not candidate.samefile(original):
+                    compact_composed_pdf(candidate)
+                    translator.control.checkpoint()
+            result['dual_sha256'] = _hash(stage / dual.relative_to(work))
             for original,candidate in files:
                 if original.suffix.lower()=='.pdf' or original.name in {'manifest.json','export-pages.json','layout-report.json'}:
                     if not candidate.samefile(original): candidate.replace(original)

@@ -85,6 +85,34 @@ def test_snapshot_restores_both_source_and_completed_graphic_context(tmp_path):
     assert fresh.graphic_context == cache.graphic_context
 
 
+def test_partial_review_checkpoint_is_private_and_preserves_failed_regions(tmp_path):
+    from babeldoc.format.pdf.document_il import PdfParagraph
+    from linguafloat.document_artifacts import ReviewLayoutCheckpoint
+    job, config, docs = fixture(tmp_path)
+    good, failed = PdfParagraph(unicode='accepted'), PdfParagraph(unicode='')
+    docs.page[0].pdf_paragraph = [good, failed]
+    cache = LayoutSnapshot(tmp_path, job, [0])
+    pending = {0: [dict(box=[1, 2, 3, 4], status='untranslated')]}
+    policy = SimpleNamespace(failed_paragraphs={id(failed)}, retained_regions=pending, warnings=['untranslated'])
+    checkpoint = ReviewLayoutCheckpoint(cache, tmp_path/'task', docs, policy)
+    assert checkpoint.snapshot.save(docs, config, {})
+    assert cache.load(config) is None
+    cache.folder.mkdir()
+    cache.path.write_bytes(checkpoint.snapshot.path.read_bytes())
+    assert cache.load(config) is None
+    assert checkpoint.load(LayoutSnapshot(tmp_path, job, [0], 'different'), config) is None
+    restored, _, _ = checkpoint.load(cache, config)
+    replay = SimpleNamespace(failed_paragraphs=set(), retained_regions={}, warnings=[])
+    checkpoint.restore_policy(restored, replay)
+    assert replay.failed_paragraphs == {id(restored.page[0].pdf_paragraph[1])}
+    assert restored.page[0].pdf_paragraph[0].unicode == 'accepted'
+    assert replay.retained_regions == pending and replay.warnings == ['untranslated']
+    replay.retained_regions[0][0]['status'] = 'changed'
+    replay.retained_regions.clear()
+    checkpoint.restore_policy(restored, replay)
+    assert replay.retained_regions == pending
+
+
 def test_snapshot_decoder_preserves_legacy_boolean_and_untyped_numbers():
     from babeldoc.format.pdf.document_il.il_version_1 import PdfFont, PdfCurve
     from linguafloat.document_artifacts import _decoder

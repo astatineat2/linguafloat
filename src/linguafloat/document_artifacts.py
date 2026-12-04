@@ -84,6 +84,7 @@ class LayoutSnapshot:
         self.graphic_context = []
         self.source_context = []
         self.quantity_reviews = []
+        self.partial_review = False
 
     def load(self, config, emit=None):
         if not self.path.is_file():
@@ -98,7 +99,7 @@ class LayoutSnapshot:
                 if sum(item.file_size for item in archive.infolist()) > 300 * 1024 ** 2:
                     return None
                 manifest = json.loads(archive.read("manifest.json"))
-                if manifest["key"] != self.key:
+                if manifest["key"] != self.key or manifest.get('partial_review', False) != self.partial_review:
                     return None
                 # Uncertified rendered IL cannot replay the source/candidate checks.
                 # Raw request and per-paragraph caches remain independently reusable.
@@ -150,7 +151,7 @@ class LayoutSnapshot:
         if sum(map(len, data.values())) > 300 * 1024 ** 2:
             return False
         manifest = dict(key=self.key, mediabox=mediabox, quantity_validation=2, quantity_reviews=self.quantity_reviews, graphic_context=self.graphic_context,
-                        source_context=self.source_context,
+                        source_context=self.source_context, partial_review=self.partial_review,
                         hashes={name: hashlib.sha256(value).hexdigest() for name, value in data.items()})
         temporary = self.folder / (self.key + "." + uuid4().hex + ".tmp")
         try:
@@ -169,3 +170,35 @@ class LayoutSnapshot:
             if total > 512 * 1024 ** 2 and path != self.path:
                 path.unlink(missing_ok=True)
         return True
+
+
+class ReviewLayoutCheckpoint:
+    """A partial render is revisable in this task, never a complete cache hit."""
+
+    def __init__(self, snapshot, work, docs, policy):
+        from copy import copy, deepcopy
+        self.snapshot = copy(snapshot)
+        self.snapshot.partial_review = True
+        self.snapshot.folder = Path(work) / '.review-layout'
+        self.snapshot.path = self.snapshot.folder / snapshot.path.name
+        self.failed = [(page_index, paragraph_index)
+                       for page_index, page in enumerate(docs.page)
+                       for paragraph_index, paragraph in enumerate(page.pdf_paragraph)
+                       if id(paragraph) in policy.failed_paragraphs]
+        self.regions = deepcopy({number: [r for r in regions if r.get('status') == 'untranslated']
+                                 for number, regions in policy.retained_regions.items()})
+        self.warnings = list(policy.warnings)
+
+    def load(self, snapshot, config, emit=None):
+        if snapshot.key == self.snapshot.key:
+            return self.snapshot.load(config, emit)
+        return None
+
+    def restore_policy(self, docs, policy):
+        from copy import deepcopy
+        for page_index, paragraph_index in self.failed:
+            policy.failed_paragraphs.add(id(docs.page[page_index].pdf_paragraph[paragraph_index]))
+        for number, regions in deepcopy(self.regions).items():
+            dest = policy.retained_regions.setdefault(number, [])
+            dest.extend(r for r in regions if r not in dest)
+        policy.warnings.extend(w for w in self.warnings if w not in policy.warnings)

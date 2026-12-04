@@ -226,9 +226,10 @@ def validate_graphics_source(store, parent_job_id, folder, *, source, provider, 
 def translate_graphics_only(job, translator, output, emit, *, store=None):
     import pymupdf as fitz
     from linguafloat.document_context import SourceBlock
+    from linguafloat.document_graphic_layout import add_side_legend
     from linguafloat.document_graphics import DocumentEnhancer, apply_graphics
     from linguafloat.document_failures import mark_pdf
-    from linguafloat.document_pdf import append_bilingual, open_document, restore_bilingual_source_links
+    from linguafloat.document_pdf import append_bilingual, open_document, restore_bilingual_source_links, save_composed_pdf
     from linguafloat.document_metrics import active_clock
     data = validate_graphics_source(store or getattr(translator, "store", None), job.parent_job_id,
         job.graphics_source, source=job.source, provider=job.provider, job=job, control=translator.control)
@@ -247,9 +248,16 @@ def translate_graphics_only(job, translator, output, emit, *, store=None):
                       work_total=len(data["pages"]), message=f"{label} · 原始第 {number+1} 页"))
             with fitz.open() as fragment:
                 fragment.insert_pdf(body, from_page=row["start"], to_page=row["start"]+row["count"]-1)
-                if row.get("selected", True):
+                bibliography_only = (job.skip_references and number in
+                                     job.reference_boundary.get('whole_pages', ()))
+                if row.get("selected", True) and not bibliography_only:
                     local = apply_graphics(source[number], fragment[0], translator, enhancer.analyzer,
                                            enhancer.digest, job.graphic_overrides.get(enhancer.digest, {}))
+                    add_side_legend(fragment[0], source[number], local, (job.chinese_font, job.latin_font),
+                                    require_witness=True)
+                    for record in local:
+                        if record.get('preview_box') and record.get('status') == 'needs_review' and record.get('translation'):
+                            record['reason'] = '已识别并翻译，原位不能安全覆写，未能排入原图对照区。'
                     records.extend(local)
                     pending = [r for r in local if r.get("status") == "needs_review"]
                     for index, record in enumerate(pending, 1):
@@ -266,11 +274,11 @@ def translate_graphics_only(job, translator, output, emit, *, store=None):
             dual, source, bilingual_map, job.bilingual_layout, translator.control) if job.bilingual else {}
         paths = []
         if not job.mono:
-            mono.save(Path(output) / 'export-panel.pdf', garbage=4, deflate=True)
+            save_composed_pdf(mono, Path(output) / 'export-panel.pdf')
         for enabled, label, doc in ((job.mono, "译文", mono), (job.bilingual, "双语", dual)):
             if enabled:
                 path = Path(output) / f"{Path(job.source).stem}.{label}.pdf"
-                doc.save(path, garbage=4, deflate=True)
+                save_composed_pdf(doc, path)
                 paths.append(str(path))
     pending = [dict(r, coordinates='top-left') for r in records
                if r.get('status') in {'needs_review', 'not_applied', 'figure_skipped'} and not r.get('explicit_preserve')]

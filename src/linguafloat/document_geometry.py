@@ -248,7 +248,32 @@ def exclude_graphic_glyphs(page, areas):
     page.pdf_paragraph[:] = rebuilt
 
 
-def split_caption_groups(page, words):
+def _within_caption(box, frame):
+    return (frame.x - 1.5 <= box.x <= box.x2 <= frame.x2 + 1.5
+            and frame.y - 2 <= box.y <= box.y2 <= frame.y2 + 2)
+
+
+def stale_split_caption(page, regions):
+    """Reject only a cached layout with the known overlapping fragment shape."""
+    for kind, frame, _ in regions:
+        if kind != 'caption':
+            continue
+        members = [p for p in page.pdf_paragraph if p.box and _within_caption(p.box, frame)]
+        for carrier in members:
+            size = getattr(carrier.pdf_style, 'font_size', 0) or 0
+            if (not size or carrier.layout_label not in {'figure_caption', 'table_caption'}
+                    or carrier.box.y2 - carrier.box.y < size * 1.7
+                    or not re.match(r'^\s*(?:图|表|Fig(?:ure)?\.?|Table)\s*\d', carrier.unicode or '', re.I)):
+                continue
+            if any(p.layout_label == 'fallback_line' and p.xobj_id == carrier.xobj_id
+                   and abs(p.box.x - carrier.box.x) <= size * .5
+                   and carrier.box.y - 1.5 <= p.box.y < p.box.y2 <= carrier.box.y2 - size * .65
+                   and p.box.x2 < carrier.box.x2 - size and (p.unicode or '').strip() for p in members):
+                return True
+    return False
+
+
+def split_caption_groups(page, words, regions=()):
     """Locate caption rows with a source word crossing a detector boundary."""
     labels = {'figure_caption', 'table_caption'}
     marker = re.compile(r"^(?:Fig(?:ure)?\.?|Table|\u56fe|\u8868)\s*\d+", re.I)
@@ -292,6 +317,27 @@ def split_caption_groups(page, words):
             if sum(bool(marker.match((p.unicode or '').lstrip())) for p in group) != 1:
                 continue
             left = min(p.box.x for p in group)
+            frames = [frame for kind, frame, _ in regions if kind == 'caption'
+                      and all(_within_caption(p.box, frame) for p in group)]
+
+            def backed(run):
+                box = run.box
+                row = sorted((w[0],word) for word,w in words if box.x-.5 <= (w[0]+w[2])/2 <= box.x2+.5
+                             and abs(w[1]+w[3]-box.y-box.y2) <= size*.8)
+                return ''.join(word for _,word in row) == ''.join((run.unicode or '').split())
+
+            if len(frames) == 1:
+                frame = frames[0]
+                for p in fallback:
+                    b = p.box
+                    if (p in group or p.xobj_id != first.xobj_id or abs(p.pdf_style.font_size-size) > .35
+                            or not (p.unicode or '').strip() or marker.match(p.unicode.lstrip())
+                            or not _within_caption(b, frame) or abs(b.x - left) > size*.5
+                            or b.y2 > first.box.y2 - size*.65 or not backed(p)):
+                        continue
+                    if any(abs(a.box.y+a.box.y2-b.y-b.y2) <= size*.56 and
+                           -.35 <= a.box.x-b.x2 <= size*.8 for a in anchors):
+                        group.append(p)
             for p in fallback:
                 if (p in group or p.xobj_id != first.xobj_id or abs(p.pdf_style.font_size-size) > .35
                         or (p.unicode or '').strip().lower() not in {'or','and'}):
@@ -300,11 +346,6 @@ def split_caption_groups(page, words):
                 if not any(abs(a.box.y+a.box.y2-b.y-b.y2) <= size*.56 and
                            -.35 <= b.x-a.box.x2 <= size*.8 for a in group):
                     continue
-                def backed(run):
-                    box = run.box
-                    row = sorted((w[0],word) for word,w in words if box.x-.5 <= (w[0]+w[2])/2 <= box.x2+.5
-                                 and abs(w[1]+w[3]-box.y-box.y2) <= size*.8)
-                    return ''.join(word for _,word in row) == ''.join((run.unicode or '').split())
                 if not backed(p):
                     continue
                 wraps = [r for r in fallback if r not in group and r.xobj_id==p.xobj_id
@@ -317,12 +358,12 @@ def split_caption_groups(page, words):
     return [(first, group) for first, group in groups if all(owners[id(p)] == 1 for p in group)]
 
 
-def repair_split_captions(page, words):
+def repair_split_captions(page, words, regions=()):
     from babeldoc.format.pdf.document_il.utils.layout_helper import get_char_unicode_string
     from linguafloat.document_scientific import composition_chars
 
     changes = []
-    for carrier, group in split_caption_groups(page, words):
+    for carrier, group in split_caption_groups(page, words, regions):
         if any(part.pdf_same_style_unicode_characters
                for p in group for part in p.pdf_paragraph_composition):
             continue  # Translated fragments cannot be recombined losslessly.

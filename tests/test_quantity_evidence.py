@@ -45,6 +45,24 @@ def test_complete_date_can_change_written_order(source, target):
     assert assess(source, target) == ('', '')
 
 
+@pytest.mark.parametrize('source,good,bad', [
+    ('Dec. 2013', '2013 年 12 月', '2013 年 11 月'),
+    ('May 10th 2018', '2018年5月10日', '2018年5月11日'),
+    ('January 2020; 294 samples', '2020年1月；294个样本', '2020年1月；295个样本'),
+    ('July 2020', '2020年7月', '2020年7月1日'),
+    ('As ofJuly 2020, the count grew to 20 954', '截至2020年7月，增至20 954', '截至2020年7月，增至20 955'),
+    ('The refJuly 2020 data has 7 samples', 'refJuly 2020的数据有7个样本', 'refJuly 2020的数据有8个样本'),
+    ('September 2020', '2020年9月', '2021年9月'),
+    ('April 2009', '2009年4月', '2009年5月'),
+    ('29th Feb. 2024', '2024年2月29日', '2023年2月29日'),
+    ('may 10 samples respond?', '是否有10个样本响应？', '是否有11个样本响应？'),
+    ('Aug. 2020 cells measured', '测量了2020个细胞', '测量了2021个细胞'),
+])
+def test_calendar_precision_and_surrounding_evidence(source, good, bad):
+    assert not _formula_fragment_problem(source, good, [])
+    assert _formula_fragment_problem(source, bad, [])
+
+
 @pytest.mark.parametrize('source,target', [
     ('January 6, 2023', '2023\u5e746\u67081\u65e5'),
     ('29 February 2024', '29 February 2023'),
@@ -77,6 +95,18 @@ def test_ambiguous_decimal_stays_unresolved_without_source_evidence():
         error, review = assess(source,target)
         assert review and not error
     assert assess('1,200 mg','12 mg')[0]
+
+
+def test_joined_model_and_repeated_prose_noun_is_unresolved_not_a_numeric_change():
+    from linguafloat.document_quantities import assess
+    source = 'XK50column containing material (column dimensions 7 mm)'
+    target = '含材料的XK50柱（柱规格7 mm）'
+    error, review = assess(source, target)
+    assert not error and review
+    assert assess(source, target.replace('XK50', 'XK51'))[0]
+    assert assess(source, target.replace('7 mm', '7 nm'))[0]
+    assert assess('Use model XK50pro with a 7 mm opening.', target)[0]
+    assert assess('XK50 column (7 mm)', 'XK50柱（7 mm）') == ('', '')
 
 
 def test_contradictory_and_explicit_evidence():
