@@ -85,12 +85,13 @@ ButtonFinish=完成(&F)
 ButtonCancel=取消
 ButtonBrowse=浏览(&B)...
 UninstallAppFullTitle=卸载 LinguaFloat
-ConfirmUninstall=是否卸载 LinguaFloat？%n%n仅移除安装程序登记的运行文件和快捷方式，保留用户配置、历史、缓存和系统保存的密钥。
+ConfirmUninstall=是否卸载 LinguaFloat？%n%n翻译历史、缓存、模板、原稿和导出文件均保留。
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "可选快捷方式"; Flags: unchecked
 
 [Files]
+Source: "remove-local-settings.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\*"; Excludes: "\LinguaFloat.exe,\VERSION.txt"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadDir}\LinguaFloat.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\VERSION.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -106,6 +107,37 @@ Filename: "{app}\LinguaFloat.exe"; Description: "启动 LinguaFloat"; WorkingDir
 [Code]
 var
   SetupGate: THandle;
+  ClearSettings: Boolean;
+
+function ConfirmSettingsChoice(): Boolean;
+var
+  Form: TSetupForm;
+  Option: TNewCheckBox;
+  Note: TNewStaticText;
+  Proceed, CancelButton: TNewButton;
+begin
+  Result := False;
+  Form := CreateCustomForm(420, 145, False, True);
+  try
+    Form.Caption := '卸载 LinguaFloat';
+    Form.ClientWidth := ScaleX(420);
+    Form.ClientHeight := ScaleY(145);
+    Option := TNewCheckBox.Create(Form); Option.Parent := Form;
+    Option.SetBounds(ScaleX(16), ScaleY(14), ScaleX(390), ScaleY(24));
+    Option.Caption := '同时删除本机 LinguaFloat 配置'; Option.Checked := False;
+    Note := TNewStaticText.Create(Form); Note.Parent := Form; Note.AutoSize := False; Note.WordWrap := True;
+    Note.SetBounds(ScaleX(16), ScaleY(45), ScaleX(390), ScaleY(55));
+    Note.Caption := '勾选后删除当前用户的设置、供应商配置及这些配置保存的 API Key。历史、模板、缓存、原稿和导出文件保留；环境变量不变。';
+    Proceed := TNewButton.Create(Form); Proceed.Parent := Form; Proceed.Caption := '继续卸载'; Proceed.ModalResult := mrOk;
+    Proceed.SetBounds(ScaleX(220), ScaleY(104), ScaleX(86), ScaleY(27));
+    CancelButton := TNewButton.Create(Form); CancelButton.Parent := Form; CancelButton.Caption := '取消'; CancelButton.Cancel := True; CancelButton.ModalResult := mrCancel;
+    CancelButton.SetBounds(ScaleX(314), ScaleY(104), ScaleX(86), ScaleY(27));
+    Result := Form.ShowModal = mrOk;
+    if Result then ClearSettings := Option.Checked;
+  finally
+    Form.Free;
+  end;
+end;
 
 function CreateFileW(Name: String; Access, Share: Cardinal; Security: LongWord;
   Disposition, Attributes: Cardinal; Template: THandle): THandle;
@@ -327,7 +359,32 @@ begin
   Running := RunningInTarget(ExpandConstant('{app}'));
   Result := Running = '';
   if not Result then
-    SuppressibleMsgBox('无法安全卸载：请先保存任务并通过托盘退出 LinguaFloat，待文档处理结束后重试。用户配置和历史不会删除。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('无法安全卸载：请先保存任务并通过托盘退出 LinguaFloat，待文档处理结束后重试。用户配置和历史不会删除。', mbError, MB_OK, IDOK)
+  else if not UninstallSilent then
+    Result := ConfirmSettingsChoice();
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Helper: String;
+  Code: Integer;
+begin
+  if not ClearSettings then Exit;
+  Helper := ExpandConstant('{tmp}\remove-local-settings.ps1');
+  if CurUninstallStep = usUninstall then begin
+    if not FileCopy(ExpandConstant('{app}\remove-local-settings.ps1'), Helper, True) then
+      RaiseException('无法准备配置清理程序，未删除配置。');
+    if CompareText(GetSHA256OfFile(Helper), '{#GetSHA256OfFile("remove-local-settings.ps1")}') <> 0 then
+      RaiseException('配置清理程序校验失败，未删除配置。');
+  end else if CurUninstallStep = usPostUninstall then begin
+    repeat
+      if CompareText(GetSHA256OfFile(Helper), '{#GetSHA256OfFile("remove-local-settings.ps1")}') <> 0 then begin
+        MsgBox('清理程序校验失败，配置未完全清理。', mbError, MB_OK);
+        Exit;
+      end;
+      if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Helper + '"', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then Exit;
+    until MsgBox('软件已卸载，但配置或专属密钥未完全清理。可以重试；取消将保留未清理的部分。', mbError, MB_RETRYCANCEL) <> IDRETRY;
+  end;
 end;
 
 procedure InitializeWizard;

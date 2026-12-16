@@ -213,3 +213,41 @@ def test_navigation_failure_marks_each_box_without_graphic_calls(monkeypatch):
         assert [r['id'] for r in marked] == ['P1-F1-B1','P1-F1-B2']
         assert enhancer.records[0]['boxes'] == boxes
         assert enhancer.records[0]['group'] == 'nav-1' and 'box' not in enhancer.records[0]
+
+
+@pytest.mark.parametrize('occupied', [False, True])
+def test_frontmatter_outline_does_not_block_adjacent_contact_label(monkeypatch, occupied):
+    import linguafloat.document_frontmatter as frontmatter
+    import linguafloat.document_navigation as navigation
+    from linguafloat.document_graphics import DocumentEnhancer
+    from linguafloat.document_publisher_footer import restore_contact_labels
+
+    with f.open() as src, f.open() as dst:
+        a = src.new_page(width=280, height=180)
+        b = dst.new_page(width=280, height=180)
+        address = 'sample@example.org'
+        a.insert_text((32, 78), '*Correspondence: ' + address, fontsize=9)
+        email = a.search_for(address)[0]
+        a.insert_link(dict(kind=f.LINK_URI, uri='mailto:' + address, **{'from': email}))
+        a = src.reload_page(a)
+        b.insert_text((email.x0, 78), address, fontsize=9)
+        if occupied:
+            # Non-text ink must not be ignored just because diagnostics also use red.
+            b.draw_rect(f.Rect(35, 74, 48, 77), color=(.85, .05, .05), fill=(.85, .05, .05))
+        bounds = [32, 40, 245, email.y0-.4]
+        monkeypatch.setattr(frontmatter, 'repair_frontmatter', lambda *args: [dict(
+            page=1, status='untranslated', kind='affiliations', box=bounds, coordinates='top-left')])
+        monkeypatch.setattr(navigation, 'repair_navigation', lambda *args: [])
+        enhancer = object.__new__(DocumentEnhancer)
+        enhancer.translator = translator({})
+        enhancer.records, enhancer.graphics = [], []
+        enhancer.emit = lambda _: None
+        enhancer.apply(a, b, graphics=False)
+        # The body assembly also runs this recovery, but by then the outline exists.
+        restore_contact_labels(a, dst[0], 'zh-Hans')
+        assert enhancer.records[0]['status'] == 'untranslated'
+        with f.open(stream=dst.tobytes()) as saved:
+            p = saved[0]
+            assert len(p.search_for('通讯作者')) == int(not occupied)
+            assert [l['uri'] for l in p.get_links()] == ['mailto:' + address]
+            assert p.search_for(address) == [email]

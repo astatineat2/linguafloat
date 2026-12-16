@@ -64,6 +64,18 @@ def test_restore_original_region_and_preserve_page_size(tmp_path):
         assert "OTHER TRANSLATION" in out[0].get_text()
 
 
+def test_late_invalid_restoration_validated_before_any_page_copy(tmp_path,monkeypatch):
+    import linguafloat.document_clip as clip
+    source=tmp_path/'source.pdf'
+    with fitz.open() as doc:
+        doc.new_page(width=300,height=400).insert_text((35,36),'Original')
+        doc.save(source)
+    monkeypatch.setattr(clip,'prepare_text_redaction',lambda *_:pytest.fail('Started expensive restoration before validating geometry'))
+    with pytest.raises(DocumentError,match='原始框'):
+        assemble_layout_pdf(job_for(source,pdf_mode='layout'),[0],source,tmp_path,{},JobControl(),
+            retained_regions={0:[dict(box=[30,360,90,374]),dict(box=[310,360,390,374])]})
+
+
 @pytest.mark.parametrize("hidden,kind", [(True, "scan_ocr"), (False, "scan_image")])
 def test_scan_patch_only_changes_verified_region_and_reuses_cache(tmp_path, hidden, kind):
     source, region = scan_fixture(tmp_path, hidden)

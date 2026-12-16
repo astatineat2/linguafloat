@@ -97,7 +97,7 @@ def write_source(output: Path):
             archive.write(ROOT / name, name)
         for name in build_scripts:
             archive.write(ROOT / "scripts" / name, "scripts/" + name)
-        for name in ("LinguaFloat.iss", "README.md"):
+        for name in ("LinguaFloat.iss", "README.md", "remove-local-settings.ps1"):
             archive.write(ROOT / "scripts/installer" / name, "scripts/installer/" + name)
         archive.write(ROOT / "docs/public/开发与构建.md", "README.md")
         materials = ROOT / 'source-materials'

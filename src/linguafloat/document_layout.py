@@ -11,7 +11,8 @@ import re
 import threading
 from collections import defaultdict
 
-from linguafloat.document_core import DocumentError
+from linguafloat.document_core import Cancelled, DocumentError
+from linguafloat.document_paragraph_id import ParagraphIdentityRegistry, ParagraphIdMap, ParagraphIdSet
 
 
 def _validated_repair_key(translator, digest, location, ti):
@@ -166,10 +167,11 @@ class LayoutPolicy:
         self.continuation_layout = defaultdict(list)
         self.warnings = []
         self.records = []
+        self.identities = ParagraphIdentityRegistry()
         self.geometry_repairs = []
-        self.row_order_offsets = {}
+        self.row_order_offsets = ParagraphIdMap(self.identities)
         self.retained_regions = defaultdict(list)
-        self.original_boxes = {}
+        self.original_boxes = ParagraphIdMap(self.identities)
         self.prepared = set()
         self.creator = None
         self.font_bindings = {}
@@ -178,6 +180,8 @@ class LayoutPolicy:
         self.source_words = {}
         self.caption_words = {}
         self.native_blocks = {}
+        self.contents_pages = set()
+        self.contents_numbers = set()
         self.source_lines = {}
         self.source_characters = {}
         self.source_subscripts = {}
@@ -192,11 +196,13 @@ class LayoutPolicy:
         self.before_layout = None
         self.scientific = None
         self.translation_failures = []
-        self.failed_paragraphs = set()
-        self.paragraph_pages = {}
+        self.stage_failures = []
+        self.invariant_violations = []
+        self.failed_paragraphs = ParagraphIdSet(self.identities)
+        self.paragraph_pages = ParagraphIdMap(self.identities)
         self.active = threading.local()
-        self.request_keys = defaultdict(set)
-        self.review_trace = {}
+        self.request_keys = ParagraphIdMap(self.identities, default_factory=set)
+        self.review_trace = ParagraphIdMap(self.identities)
         self.reference_boundary = {}
         if source and translator:
             from linguafloat.document_scientific import ScientificLayout
@@ -205,7 +211,15 @@ class LayoutPolicy:
             import pymupdf
             with pymupdf.open(source) as document:
                 field_names = None
+                last_contents = -2
                 for number, page in enumerate(document):
+                    if re.search(r'(?im)^\s*(?:table of contents|contents)\s*$', page.get_text()):
+                        last_contents = number
+                    if number-last_contents <= 1:
+                        self.contents_pages.add(number)
+                        if not self.contents_numbers:
+                            from linguafloat.document_contents import printed_page_numbers
+                            self.contents_numbers = printed_page_numbers(document)
                     if pages is not None and number not in pages:
                         continue
                     if not page.rotation and (page.cropbox.x0 or page.cropbox.y0):
@@ -376,9 +390,10 @@ class LayoutPolicy:
                 index=page.pdf_paragraph.index(paragraph)
                 page.pdf_paragraph[index:index+1]=replacement
                 offset=0
-                for row in replacement:
-                    self.row_order_offsets[id(row)]=offset
-                    self.paragraph_pages[id(row)]=page
+                for part_idx, row in enumerate(replacement):
+                    row_sid = self.identities.derive(paragraph, row, part_idx)
+                    self.row_order_offsets[row_sid]=offset
+                    self.paragraph_pages[row_sid]=page
                     offset+=len(row.unicode)+1
                 self.geometry_repairs.append(dict(page=page.page_number+1,kind='numbered_rows',count=len(replacement)))
         from babeldoc.format.pdf.document_il import Box
@@ -568,6 +583,8 @@ class LayoutPolicy:
         if not paragraph.box:
             raise DocumentError(f"[PDF 段落缺少坐标] 原始第 {page.page_number + 1} 页，无法安全排版。")
         units = self.normalize_dropcap(units, paragraph, page) if apply_layout else units
+        from linguafloat.document_formula_boundaries import unfold_inline_wrap
+        units = [unfold_inline_wrap(u, paragraph, getattr(paragraph.pdf_style, 'font_size', 0)) if u.formular else u for u in units]
         if keep_decimal_units_together(units):
             use_english_line_break = True
         addresses = keep_email_units_together(units) if '@' in (paragraph.unicode or '') else []
@@ -676,25 +693,39 @@ class LayoutPolicy:
         paragraph.pdf_paragraph_composition = []
         paragraph.scale = 1
 
+    def pid(self, paragraph) -> str:
+        return self.identities.get_or_create(paragraph)
+
     def retain_error(self, paragraph, error, stage):
+        if isinstance(error, (Cancelled, KeyboardInterrupt, SystemExit, GeneratorExit)):
+            raise error
         from linguafloat.document_failures import diagnostic
         record = diagnostic(error, stage)
-        if stage.startswith(("翻译", "段落")) and self.scientific:
-            translator = self.scientific.translator
-            for key in self.request_keys.get(id(paragraph), ()):
-                translator.store.discard(key)
-        if id(paragraph) in self.failed_paragraphs:
+        sid = self.pid(paragraph)
+        if sid in self.failed_paragraphs:
             return
-        page = self.paragraph_pages.get(id(paragraph))
+        page = self.paragraph_pages.get(sid)
         if page is None:
             raise error
-        original = self.original_boxes.get(id(paragraph), paragraph.box)
+        if stage.startswith(("翻译", "段落")) and self.scientific:
+            translator = self.scientific.translator
+            for key in self.request_keys.get(sid, ()):
+                translator.store.discard(key)
+        original = self.original_boxes.get(sid, paragraph.box)
         box = bounds(original) or bounds(page.cropbox)
         if not box:
             raise error
-        self.failed_paragraphs.add(id(paragraph))
-        record.update(box=box, status="untranslated", coordinates="bottom-left")
+        self.failed_paragraphs.add(sid)
+        record.update(box=box, status="untranslated", coordinates="bottom-left", paragraph_id=sid)
         self.retained_regions[page.page_number].append(record)
+        summary_line = str(record.get("reason") or type(error).__name__).splitlines()[0][:160]
+        self.stage_failures.append({
+            "stage": stage,
+            "page": page.page_number + 1,
+            "paragraph_id": sid,
+            "error_type": type(error).__name__,
+            "summary": summary_line,
+        })
         # The final PDF is restored from the source, not reconstructed glyphs.
         paragraph.unicode = ""
         paragraph.pdf_paragraph_composition = []
@@ -872,7 +903,7 @@ class LayoutPolicy:
                            post_translate=ILTranslator.post_translate_paragraph,
                            passthrough_copy=LazyPassthroughInstruction.__dict__.get("__deepcopy__"))
         policy = self
-        locations = {}
+        locations = ParagraphIdMap(policy.identities)
 
         def relocate(unit, x, y, scale):
             result = policy._saved["relocate"](unit, x, y, scale)
@@ -920,6 +951,7 @@ class LayoutPolicy:
                 # BabelDOC 0.6.2's bare-character branch reads a nonexistent
                 # PdfParagraph.debug_info. Its line branch keeps the same glyphs.
                 adapted = copy.copy(paragraph)
+                policy.identities.inherit(paragraph, adapted)
                 adapted.pdf_paragraph_composition = [
                     PdfParagraphComposition(pdf_line=PdfLine(
                         box=part.pdf_character.box, pdf_character=[part.pdf_character]))
@@ -945,10 +977,12 @@ class LayoutPolicy:
             return units
 
         def create_units(engine, paragraph, fonts):
-            if id(paragraph) in policy.failed_paragraphs:
+            if policy.pid(paragraph) in policy.failed_paragraphs:
                 return []
             try:
                 return create_units_impl(engine, paragraph, fonts)
+            except Cancelled:
+                raise
             except Exception as error:
                 policy.retain_error(paragraph, error, "字体/排版")
                 return []
@@ -960,6 +994,10 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
+                if page.page_number in policy.contents_pages:
+                    from linguafloat.document_contents import split_contents
+                    policy.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in
+                        split_contents(page, policy.source_words.get(page.page_number, ()), policy.contents_numbers))
                 from linguafloat.document_structure import split_structures
                 structure = policy.source_structures.get(page.page_number, dict(headings=[], authors=[], preserve=[]))
                 exclude_graphic_glyphs(page, structure.get('list_envelopes', []))
@@ -1005,10 +1043,17 @@ class LayoutPolicy:
                     policy.paragraph_pages[id(paragraph)] = page
                     policy.original_boxes[id(paragraph)] = copy.copy(paragraph.box)
                     locations[id(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+            from linguafloat.document_pipeline_invariants import check_page_invariants
+            for page in docs.page:
+                policy.invariant_violations.extend(
+                    check_page_invariants(page, stage="pre_translate_layout", failed_ids=policy.failed_paragraphs)
+                )
             references = policy.scientific.detach_references(docs) if policy.scientific else []
             preserved = policy.formula_subscripts(docs)
-            source_pairs = {id(p): (page.page_number, p.unicode or "", p.layout_label or "body")
-                            for page in docs.page for p in page.pdf_paragraph}
+            source_pairs = ParagraphIdMap(policy.identities)
+            for page in docs.page:
+                for p in page.pdf_paragraph:
+                    source_pairs[policy.pid(p)] = (page.page_number, p.unicode or "", p.layout_label or "body")
             try:
                 result = policy._saved[method](engine, docs)
             finally:
@@ -1139,6 +1184,8 @@ class LayoutPolicy:
                                 return None,None
                         tr.store.discard(key)
                 return text,ti
+            except Cancelled:
+                raise
             except Exception as error:
                 recover(paragraph, error, "段落解析")
                 return None, None
@@ -1146,71 +1193,56 @@ class LayoutPolicy:
         def post_translate(engine, paragraph, *args, **kwargs):
             try:
                 return post_translate_impl(engine, paragraph, *args, **kwargs)
+            except Cancelled:
+                raise
             except Exception as error:
                 recover(paragraph, error, "翻译/公式校验")
 
         def typeset_paragraph(engine, paragraph, page, *args, **kwargs):
-            if id(paragraph) in policy.failed_paragraphs:
+            if policy.pid(paragraph) in policy.failed_paragraphs:
                 return
             curves, forms = len(page.pdf_curve), len(page.pdf_form)
             try:
                 result=policy._saved["typeset_paragraph"](engine, paragraph, page, *args, **kwargs)
                 # Sibling rows share their parent's paint order. Without unique
                 # suborders the PDF writer interleaves their first glyphs, then their seconds.
-                offset=policy.row_order_offsets.get(id(paragraph),0)
+                offset=policy.row_order_offsets.get(policy.pid(paragraph),0)
                 if offset:
                     for part in paragraph.pdf_paragraph_composition:
                         if part.pdf_character and part.pdf_character.sub_render_order is not None:
                             part.pdf_character.sub_render_order+=offset
                 return result
+            except Cancelled:
+                raise
             except Exception as error:
                 del page.pdf_curve[curves:]
                 del page.pdf_form[forms:]
                 recover(paragraph, error, "排版")
 
-        LazyPassthroughInstruction.__deepcopy__ = _copy_passthrough_instruction
-        Typesetting.typesetting_document = document
-        Typesetting.render_paragraph = typeset_paragraph
-        TypesettingUnit.relocate = relocate
-        Typesetting._get_width_before_next_break_point = break_width
-        Typesetting._find_optimal_scale_and_layout = lambda engine, *args, **kwargs: policy.find(engine, *args, **kwargs)
-        PDFCreater.write = write
-        FontMapper.add_font = add_font
-        Typesetting.create_typesetting_units = create_units
-        ILTranslator.translate = lambda engine, docs: translated(engine, docs, "translate")
-        ILTranslatorLLMOnly.translate = lambda engine, docs: translated(engine, docs, "translate_llm")
-        ILTranslator.post_translate_paragraph = post_translate
-        ILTranslator.pre_translate_paragraph = pre_translate
+        from linguafloat.document_babeldoc_patch import BabelDocPatchTransaction
         from linguafloat.document_richtext import styled_translate_input
-        ILTranslator.get_translate_input = lambda engine, paragraph, *a, **kw: styled_translate_input(
-            engine, paragraph, policy._saved["translate_input"], *a, **kw)
-        ILTranslator.translate_paragraph = lambda engine, paragraph, *a, **kw: located(engine, paragraph, *a, **kw)
-        ILTranslatorLLMOnly.translate_paragraph = lambda engine, batch_paragraph, *a, **kw: located(engine, batch_paragraph, *a, batch=True, **kw)
+        tx = BabelDocPatchTransaction()
+        tx.add(LazyPassthroughInstruction, "__deepcopy__", _copy_passthrough_instruction, require_existing=False, description="Avoid recursion in deepcopy")
+        tx.add(Typesetting, "typesetting_document", document)
+        tx.add(Typesetting, "render_paragraph", typeset_paragraph)
+        tx.add(TypesettingUnit, "relocate", relocate)
+        tx.add(Typesetting, "_get_width_before_next_break_point", break_width)
+        tx.add(Typesetting, "_find_optimal_scale_and_layout", lambda engine, *args, **kwargs: policy.find(engine, *args, **kwargs))
+        tx.add(PDFCreater, "write", write)
+        tx.add(FontMapper, "add_font", add_font)
+        tx.add(Typesetting, "create_typesetting_units", create_units)
+        tx.add(ILTranslator, "translate", lambda engine, docs: translated(engine, docs, "translate"))
+        tx.add(ILTranslatorLLMOnly, "translate", lambda engine, docs: translated(engine, docs, "translate_llm"))
+        tx.add(ILTranslator, "post_translate_paragraph", post_translate)
+        tx.add(ILTranslator, "pre_translate_paragraph", pre_translate)
+        tx.add(ILTranslator, "get_translate_input", lambda engine, paragraph, *a, **kw: styled_translate_input(
+            engine, paragraph, policy._saved["translate_input"], *a, **kw))
+        tx.add(ILTranslator, "translate_paragraph", lambda engine, paragraph, *a, **kw: located(engine, paragraph, *a, **kw))
+        tx.add(ILTranslatorLLMOnly, "translate_paragraph", lambda engine, batch_paragraph, *a, **kw: located(engine, batch_paragraph, *a, batch=True, **kw))
+        self._patch_tx = tx.apply()
         return self
 
     def __exit__(self, *_):
-        from babeldoc.format.pdf.document_il.frontend.il_creater_active_support import LazyPassthroughInstruction
-        from babeldoc.format.pdf.document_il.midend.typesetting import Typesetting, TypesettingUnit
-        from babeldoc.format.pdf.document_il.backend.pdf_creater import PDFCreater
-        from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
-        from babeldoc.format.pdf.document_il.midend.il_translator import ILTranslator
-        from babeldoc.format.pdf.document_il.midend.il_translator_llm_only import ILTranslatorLLMOnly
-        Typesetting._find_optimal_scale_and_layout = self._saved["find"]
-        Typesetting._get_width_before_next_break_point = self._saved['break_width']
-        TypesettingUnit.relocate = self._saved["relocate"]
-        Typesetting.typesetting_document = self._saved["document"]
-        Typesetting.render_paragraph = self._saved["typeset_paragraph"]
-        PDFCreater.write = self._saved["write"]
-        FontMapper.add_font = self._saved["add_font"]
-        Typesetting.create_typesetting_units = self._saved["units"]
-        ILTranslator.translate = self._saved["translate"]
-        ILTranslatorLLMOnly.translate = self._saved["translate_llm"]
-        ILTranslator.post_translate_paragraph = self._saved["post_translate"]
-        ILTranslator.pre_translate_paragraph = self._saved["pre_translate"]
-        ILTranslator.get_translate_input = self._saved["translate_input"]
-        ILTranslator.translate_paragraph = self._saved["paragraph"]
-        ILTranslatorLLMOnly.translate_paragraph = self._saved["batch"]
-        if self._saved["passthrough_copy"] is None:
-            del LazyPassthroughInstruction.__deepcopy__
-        else:
-            LazyPassthroughInstruction.__deepcopy__ = self._saved["passthrough_copy"]
+        if getattr(self, "_patch_tx", None) is not None:
+            self._patch_tx.restore()
+            self._patch_tx = None

@@ -1,0 +1,103 @@
+"""Recover entries in a merged contents paragraph from native word positions."""
+from copy import copy
+from itertools import groupby
+import re
+
+MARK = re.compile(r'(?:[IVXLCDM]+\.|[A-Z]\.|\d{1,2}\.|\d{1,2}(?:\.\d{1,2})+\.?)')
+
+
+def _compact(text):
+    return ''.join(c for c in text.casefold() if c.isalnum())
+
+
+def entries(words, box, page_numbers):
+    rows = []
+    for text, rect in sorted(words, key=lambda w: (-(w[1][1]+w[1][3]), w[1][0])):
+        x,y,r,t = rect; mid = (y+t)/2
+        if x < box.x-1 or r > box.x2+1 or not box.y-1 <= mid <= box.y2+1:
+            continue
+        if not rows or abs(rows[-1][0]-mid)>2:
+            rows.append((mid, []))
+        rows[-1][1].append((x,text,rect))
+    result, current, numbers, edges, starters = [], [], [], [], 0
+    for mid, row in rows:
+        row.sort(); tokens = [w[1] for w in row]
+        if not current:
+            starters += bool(MARK.fullmatch(tokens[0]))
+        elif MARK.fullmatch(tokens[0]) or row[0][0] < current[0][1][0][0]-1:
+            return []
+        current.append((mid,row))
+        if len(tokens)>1 and re.fullmatch(r'[1-9]\d{0,4}',tokens[-1]):
+            number=int(tokens[-1])
+            if number not in page_numbers:
+                return []
+            numbers.append(number); edges.append(row[-1][2][2]); result.append(current); current=[]
+    if (current or len(result)<3 or starters < max(2,len(result)//2) or len(set(numbers))<2
+            or numbers!=sorted(numbers) or max(edges)-min(edges)>2):
+        return []
+    # Geometry alone cannot distinguish a numbered list of rising measurements.
+    # Corroborate titles on their actual destination pages before changing the IL.
+    matches = 0
+    for group, number in zip(result, numbers):
+        tokens = [token for _, row in group for _, token, _ in row][:-1]
+        if MARK.fullmatch(tokens[0]):
+            tokens = tokens[1:]
+        title = _compact(' '.join(tokens))
+        if len(title) >= 4 and title in page_numbers[number]:
+            matches += 1
+    return result if matches >= max(2, (len(result)+1)//2) else []
+
+
+def printed_page_numbers(document):
+    # Corroborate printed pagination at two distant page margins. A year in a
+    # running masthead does not advance with the reader page number.
+    offsets = []
+    for i in (0, len(document)-1):
+        page=document[i]; h=page.rect.height
+        offsets.append({int(w[4])-i for w in page.get_text('words') if
+                        re.fullmatch(r'[1-9]\d{0,4}',w[4]) and (w[3]<h*.08 or w[1]>h*.92)})
+    indices={int(label):i for i in range(len(document)) if (label:=document[i].get_label()).isdigit()}
+    for first in offsets[0] & offsets[1]:
+        for i in range(len(document)):
+            indices.setdefault(first+i, i)
+    return {n:_compact(document[i].get_text()) for n,i in indices.items()}
+
+
+def split_contents(page, words, page_numbers):
+    from babeldoc.format.pdf.document_il import Box
+    from linguafloat.document_geometry import union
+    from linguafloat.document_scientific import composition_chars
+    rebuilt, changes = [], []
+    for paragraph in page.pdf_paragraph:
+        groups = entries(words,paragraph.box,page_numbers) if paragraph.box and not paragraph.vertical else []
+        if not groups:
+            rebuilt.append(paragraph); continue
+        frames = [union([Box(*w[2]) for _,row in group for w in row]) for group in groups]
+        buckets = [[] for _ in groups]; valid = True
+        for part in paragraph.pdf_paragraph_composition:
+            chars = composition_chars(part)
+            if not chars or any(not c.box for c in chars): valid=False; break
+            tags=[]
+            for c in chars:
+                mid=(c.box.y+c.box.y2)/2
+                hit=[i for i,f in enumerate(frames) if f.y-1<=mid<=f.y2+1]
+                if len(hit)!=1: valid=False; break
+                tags.append(hit[0])
+            if not valid: break
+            if len(set(tags))==1:
+                buckets[tags[0]].append(part); continue
+            field='pdf_line' if part.pdf_line else 'pdf_same_style_characters'
+            if not getattr(part,field): valid=False; break
+            for i, items in groupby(zip(tags,chars),lambda item:item[0]):
+                fragment=copy(part); run=copy(getattr(part,field)); run.pdf_character=[c for _,c in items]
+                run.box=union([c.box for c in run.pdf_character]); setattr(fragment,field,run); buckets[i].append(fragment)
+        if not valid or not all(buckets):
+            rebuilt.append(paragraph); continue
+        for i,(parts,frame) in enumerate(zip(buckets,frames)):
+            clone=copy(paragraph);clone.pdf_paragraph_composition=parts;clone.box=frame;clone.first_line_indent=False
+            clone.unicode=' '.join(w[1] for _,row in groups[i] for w in row)
+            if clone.debug_id is not None: clone.debug_id=f'{clone.debug_id}-toc{i}'
+            rebuilt.append(clone)
+        changes.append(dict(kind='native_contents_entries',count=len(groups)))
+    page.pdf_paragraph[:]=rebuilt
+    return changes

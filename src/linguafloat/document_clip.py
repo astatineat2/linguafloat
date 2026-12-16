@@ -1,5 +1,6 @@
 """Clip source artwork without importing a second copy of the surrounding prose."""
 import re
+from math import isfinite
 import pymupdf as f
 
 
@@ -9,7 +10,7 @@ def clip_text(page, keep):
         raise ValueError('Invalid restored region')
     # Preserve complete glyphs crossing the visible edge; artwork is never redacted.
     safe = f.Rect(keep)
-    glyphs = [f.Rect(c['bbox']) for block in page.get_text('rawdict',flags=0)['blocks']
+    glyphs = [f.Rect(c['bbox']) for block in page.get_text('rawdict',flags=f.TEXT_MEDIABOX_CLIP)['blocks']
               for line in block.get('lines',()) for span in line['spans'] for c in span['chars']]
     for glyph in glyphs:
         if glyph.intersects(keep): safe |= glyph
@@ -24,7 +25,7 @@ def clip_text(page, keep):
 
 def _glyphs(page, rect):
     return [(c['c'], c['origin'], c['bbox'])
-            for b in page.get_text('rawdict', flags=0, clip=rect)['blocks']
+            for b in page.get_text('rawdict', flags=f.TEXT_MEDIABOX_CLIP, clip=rect)['blocks']
             for line in b.get('lines', ()) for span in line['spans']
             for c in span['chars'] if not c['c'].isspace()]
 
@@ -117,15 +118,99 @@ def _strip_orphan_spacing(data):
     return b''.join([*chunks, data[start:]])
 
 
+_SIMPLE_NAME = re.compile(rb'/[-+_.A-Za-z0-9]+\Z')
+
+
+def _outside_form_calls(page, keep):
+    """Cull only top-level Form invocations proven disjoint by their PDF BBox."""
+    forms = {name: f.Rect(box) for xref, name, parent, box in page.get_xobjects()
+             if not parent and xref and page.parent.xref_get_key(xref, 'BBox')[0] == 'array'
+             and page.parent.xref_get_key(xref, 'Ref')[0] == 'null'}
+    if not forms:
+        return False
+    data = page.read_contents()
+    m = f.mupdf
+    stream = m.fz_open_buffer(m.fz_new_buffer_from_copied_data(data))
+    token = m.PdfLexbuf(256)
+    matrix, stack, args, compounds, edits = f.Matrix(1, 1), [], [], [], []
+    opens = {m.PDF_TOK_OPEN_ARRAY: m.PDF_TOK_CLOSE_ARRAY, m.PDF_TOK_OPEN_DICT: m.PDF_TOK_CLOSE_DICT}
+    closes = set(opens.values())
+    to_page = page.transformation_matrix
+    protected = keep + (-1, -1, 1, 1)
+    previous = 0
+    while (kind := m.pdf_lex(stream, token)) != m.PDF_TOK_EOF:
+        end = stream.fz_tell()
+        if kind == m.PDF_TOK_ERROR:
+            return False
+        if kind in opens:
+            if not compounds:
+                args.append(None)
+            compounds.append(opens[kind])
+        elif kind in closes:
+            if not compounds or compounds.pop() != kind:
+                return False
+        elif compounds:
+            if kind == m.PDF_TOK_KEYWORD:
+                return False
+        elif kind == m.PDF_TOK_KEYWORD:
+            op = data[end-token.m_internal.len:end]
+            if op == b'BI':  # Inline image bytes are not PDF tokens.
+                return False
+            if op == b'q':
+                if args:
+                    return False
+                stack.append(matrix)
+            elif op == b'Q':
+                if args or not stack:
+                    return False
+                matrix = stack.pop()
+            elif op == b'cm':
+                if len(args) != 6 or not all(isinstance(v, (int, float)) and isfinite(v) for v in args):
+                    return False
+                matrix = f.Matrix(*args) * matrix
+            elif op == b'Do' and len(args) == 1 and isinstance(args[0], tuple):
+                begin, name = args[0]
+                if name in forms:
+                    bounds = forms[name] * (matrix * to_page)
+                    if (not bounds.is_empty and not bounds.is_infinite and all(map(isfinite, bounds))
+                            and not bounds.intersects(protected)):
+                        edits.append((begin, end))
+            args.clear()
+        elif kind == m.PDF_TOK_NAME and (name := _SIMPLE_NAME.search(data, previous, end)):
+            args.append((name.start(), name[0][1:].decode('ascii')))
+        elif kind in (m.PDF_TOK_REAL, m.PDF_TOK_INT):
+            args.append(token.m_internal.f if kind == m.PDF_TOK_REAL else token.m_internal.i)
+        else:
+            args.append(None)
+        previous = end
+    if not edits or compounds or stack or args:
+        return False
+    chunks, start = [], 0
+    for begin, end in edits:
+        chunks.extend((data[start:begin], b' '))
+        start = end
+    pdf = page.parent
+    xref = pdf.get_new_xref()
+    pdf.update_object(xref, '<<>>')
+    pdf.update_stream(xref, b''.join([*chunks, data[start:]]))
+    page.set_contents(xref)
+    return True
+
+
 def show_source_region(target, rect, source, index, *, clip=None, rotate=0, actual_text=None):
     keep = rect if clip is None else clip
-    for retry in (0, 1, 2):
+    pruned = False
+    for optimize, retry in ((True, 0), (False, 0), (False, 1), (False, 2)):
+        if not (optimize or retry or pruned):
+            continue
         with f.open() as local:
             local.insert_pdf(source, from_page=index, to_page=index, links=False, annots=False)
             page = local[0]
             if page.rotation:
                 page.remove_rotation()
             expected = _glyphs(page, keep)
+            if optimize:
+                pruned = _outside_form_calls(page, keep)
             if retry:
                 prepare_text_redaction(page)
             # Keep redaction away from a neighboring ligature's text state.
@@ -170,4 +255,4 @@ def show_source_region(target, rect, source, index, *, clip=None, rotate=0, actu
                                        morph=(origin, f.Matrix(rect.width*.98/width, 1)))
                 return
     from linguafloat.document_core import DocumentError
-    raise DocumentError(f'[原文区域恢复失败] 原始第 {index + 1} 页：裁切后的复制文字或字形坐标与原文不一致，未发布不完整结果。')
+    raise DocumentError(f'[原文区域恢复失败] 原始第 {index + 1} 页，裁切框 {tuple(keep)}：裁切后的复制文字或字形坐标与原文不一致，未发布不完整结果。')

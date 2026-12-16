@@ -29,6 +29,16 @@ def wait(fn, timeout=120):
     raise RuntimeError(f'timed out: {fn}')
 
 
+def observe_journal(path):
+    # An observer must allow the updater's atomic rename while reading its state.
+    from ctypes import wintypes as w
+    import msvcrt
+    k=ctypes.WinDLL('kernel32',use_last_error=True);k.CreateFileW.restype=w.HANDLE
+    handle=k.CreateFileW(str(path),0x80000000,7,None,3,0,None)
+    if handle==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+    with os.fdopen(msvcrt.open_osfhandle(handle,os.O_RDONLY|os.O_BINARY),'rb') as f:return json.load(f)
+
+
 def popup(text, button, proc):
     # Only interact with this test process tree's native message boxes. PyInstaller
     # onefile has a child process, so match the unique title and verify parent PID.
@@ -122,7 +132,7 @@ def run(version, shallow=True, ui=False, rollback=False):
                 proc.terminate();proc.wait(15)
             if rollback:
                 def started():
-                    s=json.loads((job/'state.json').read_text(encoding='utf-8'))
+                    s=observe_journal(job/'state.json')
                     return s if s.get('phase')=='starting' and s.get('child_pid') else None
                 state=wait(started);child=psutil.Process(state['child_pid']);assert Path(child.exe())==target/exe
                 child.terminate();child.wait(10);wait(lambda:(job/'error.json').exists());popup('LinguaFloat 更新未完成',1,helper)
@@ -131,7 +141,13 @@ def run(version, shallow=True, ui=False, rollback=False):
                 with sqlite3.connect(history) as db:assert db.execute('SELECT value FROM qa_history').fetchall()==[('kept',)]
                 db.close();restored=wait(lambda:next((p for p in psutil.process_iter(['exe']) if p.info['exe'] and Path(p.info['exe'])==target/exe and p.pid not in (proc.pid,child.pid)),None))
                 atomic_json(new/'rollback-011.json',dict(phase=state['phase'],package_sha256=r.sha256,old_exe_restored=True,history_preserved=True,config_preserved=True,relaunched_pid=restored.pid,relaunched_exe=restored.exe(),other_unchanged=True));return
-            wait(lambda:(job/'error.json').exists() or json.loads((job/'state.json').read_text(encoding='utf-8')).get('phase')=='committed',240)
+            seen=set()
+            def observe():
+                state=observe_journal(job/'state.json');stage=(state.get('phase'),state.get('child_pid'))
+                if stage not in seen:
+                    print('Journal:',stage,'target:',target,'time:',time.time(),flush=True);seen.add(stage)
+                return (job/'error.json').exists() or stage[0]=='committed'
+            wait(observe,240)
             if (job/'error.json').exists():raise RuntimeError((job/'error.json').read_text(encoding='utf-8'))
             state=json.loads((job/'state.json').read_text(encoding='utf-8'));h=json.loads((job/'healthy.json').read_text(encoding='utf-8'))
             child=psutil.Process(h['pid']);assert Path(child.exe())==target/exe and h['pid']==state['child_pid'] and h['nonce']==nonce and h['version']==r.version and state['phase']=='committed'

@@ -13,7 +13,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("pid", type=int)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--version", required=True)
-parser.add_argument("--page", choices=("功能设置", "配置设置", "文件翻译"), default="功能设置")
+pages = ("功能设置", "配置设置", "文件翻译", "转为 LaTeX")
+parser.add_argument("--page", choices=pages, default="功能设置")
 parser.add_argument("--advanced", action="store_true")
 args = parser.parse_args()
 user = ctypes.windll.user32
@@ -45,9 +46,9 @@ while time.monotonic() < deadline:
 assert window is not None, "Release window did not appear within 45 seconds."
 assert args.version in window.Name, window.Name
 names = [x.Name for x, _ in auto.WalkControl(window, maxDepth=12)]
-assert all(page in names for page in ("功能设置", "配置设置", "文件翻译"))
+assert all(page in names for page in pages)
 sys.stdout.reconfigure(encoding="utf-8")
-print("Verified version in title and all three page entries: " + window.Name)
+print("Verified version in title and navigation entries: " + window.Name)
 tab = next(x for x, _ in auto.WalkControl(window, maxDepth=12)
            if x.Name == args.page and x.ControlTypeName in ("ListItemControl", "TabItemControl"))
 selection = tab.GetSelectionItemPattern()
@@ -69,7 +70,7 @@ if tab.ControlTypeName == "ListItemControl":
         navigation = next(c for c, _ in auto.WalkControl(window, maxDepth=12)
                           if c.Name == "应用导航" and c.ControlTypeName == "ListControl")
         navigation.SetFocus()
-        navigation.SendKeys("{Home}" + "{Down}" * ("功能设置", "配置设置", "文件翻译").index(args.page))
+        navigation.SendKeys("{Home}" + "{Down}" * pages.index(args.page))
         time.sleep(.3)
         print("Mouse click did not switch the visible page; native keyboard navigation used.")
     assert page_visible(), "Navigation did not display the requested page"

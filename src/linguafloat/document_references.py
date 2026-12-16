@@ -925,6 +925,14 @@ def headed_numbered_columns(page, lines=None):
                 evidence='headed-terminal-numbered-columns', policy='bibliography-only-v3')
 
 
+def _reference_ocr(ocr, page, total, emit, *, continuation=False):
+    number = page.number + 1
+    action = "核对参考文献续页" if continuation else "查找参考文献标题"
+    emit(dict(type="progress", stage="解析中", page=number, value=None,
+              message=f"扫描页 OCR · {action} · 第 {number}/{total} 页"))
+    return ocr.recognize(page, positioned=True)
+
+
 def _pdf_start(source, control, emit):
     """Return the first credible heading's page and top coordinate."""
     from linguafloat.document_pdf import DocumentOcr, has_scanned_text_layer, needs_page_ocr
@@ -960,7 +968,7 @@ def _pdf_start(source, control, emit):
         if cropped and scanned:
             continue
         if scanned:
-            lines = ocr.recognize(page, positioned=True)
+            lines = _reference_ocr(ocr, page, len(source), emit)
         else:
             lines = _digital_lines(page)
         lines.sort(key=lambda line: (line["box"][1], line["box"][0]))
@@ -1402,7 +1410,7 @@ def pdf_boundary(source, control, emit):
             if ocr is None:
                 ocr = DocumentOcr()
                 ocr.emit = emit
-            lines = ocr.recognize(page, positioned=True)
+            lines = _reference_ocr(ocr, page, len(source), emit, continuation=True)
         margin = [] if scanned else [r for r in lines if _is_repeated_margin_line(source, number, r)]
         column_lines = [r for r in lines if r not in margin]
         split = _reference_column_split(column_lines, page, boundary, number)

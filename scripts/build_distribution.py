@@ -134,7 +134,7 @@ def make_distribution(source: Path, output: Path, build: int, level: int, *, int
     if not internal_zip:
         write_setup_verification(payload, installer, version)
     script_dir = Path(__file__).parent / "installer"
-    for name in ("LinguaFloat.iss", "README.md"):
+    for name in ("LinguaFloat.iss", "README.md", "remove-local-settings.ps1"):
         shutil.copy2(script_dir / name, installer / name)
     (installer / "Build.iss").write_text(
         f'#define AppVersion "{version}"\n#define DistributionBuild "{build}"\n'

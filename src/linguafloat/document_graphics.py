@@ -1916,11 +1916,16 @@ class DocumentEnhancer:
         for index, record in enumerate(records, 1):
             record["id"] = f"P{source.number+1}-F{index}"
         self.records.extend(records)
-        if any(r.get('status')=='untranslated' for r in records):
-            # Leave adjacent contact fields visible when the marker chooses a blank label area.
-            from linguafloat.document_publisher_footer import restore_printed_urls
+        pending = [r for r in records if r.get('status') == 'untranslated']
+        if pending:
+            # An outline may enter the adjacent contact row's whitespace. Restore
+            # the field first so marker placement sees the real PDF content.
+            from linguafloat.document_publisher_footer import restore_contact_labels, restore_printed_urls
+            job = self.translator.job
             restore_printed_urls(source,target)
-        mark([r for r in records if r.get("status") == "untranslated"])
+            restore_contact_labels(source,target,job.target,
+                                   (getattr(job,'chinese_font',''),getattr(job,'latin_font','')))
+        mark(pending)
         if graphics and self.analyzer and getattr(self.translator.job, 'workflow', None) != 'body':
             overrides=self.translator.job.graphic_overrides.get(self.digest,{})
             graphics = apply_graphics(source,target,self.translator,self.analyzer,self.digest,overrides)

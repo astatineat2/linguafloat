@@ -17,14 +17,6 @@ MANUSCRIPT = '.translation-v1.zip'
 UNMAPPED = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffd\ufffe\uffff]')
 
 
-def _image_asset(page,box,archive,assets,scale=2):
-    import pymupdf as f
-    data=page.get_pixmap(matrix=f.Matrix(scale,scale),clip=box*page.rotation_matrix,alpha=False).tobytes('png')
-    name='assets/'+hashlib.sha256(data).hexdigest()+'.png'
-    if name not in assets: archive.writestr(name,data); assets.add(name)
-    return name
-
-
 def digest(path):
     with open(path, 'rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -59,6 +51,23 @@ def _ordered(items, width, origin=0):
 def _page(page, paragraphs, regions, archive, assets, clip=None):
     import pymupdf as f
     from collections import defaultdict
+
+    # The finished page is immutable. Interpret its content at most once for
+    # all artwork and unmapped glyph crops, at their original output scales.
+    display = None
+
+    def image_asset(box, scale=2):
+        nonlocal display
+        if display is None:
+            display = page.get_displaylist(annots=True)
+        pix = display.get_pixmap(matrix=f.Matrix(scale, scale), clip=box * page.rotation_matrix)
+        data = pix.tobytes('png')
+        name = 'assets/' + hashlib.sha256(data).hexdigest() + '.png'
+        if name not in assets:
+            archive.writestr(name, data)
+            assets.add(name)
+        return name
+
     items, art, anchors, groups = [], [], [], defaultdict(list)
     visible = page.rect * page.derotation_matrix
     if clip is not None:
@@ -97,7 +106,7 @@ def _page(page, paragraphs, regions, archive, assets, clip=None):
             cells=_plain_grid(page,box)
             if cells:
                 items.append(dict(kind='table',box=list(box),rows=cells)); continue
-        name=_image_asset(page,box,archive,assets)
+        name=image_asset(box)
         items.append(dict(kind='image',box=list(box),asset=name,links=list(dict.fromkeys(uri for b,uri in links if box.contains((b.tl+b.br)*.5)))))
         if box in formulas:
             items[-1]['word_role'] = 'formula'
@@ -123,7 +132,7 @@ def _page(page, paragraphs, regions, archive, assets, clip=None):
                         cb=f.Rect(ch['bbox']) & visible; run=dict(text=ch['c'],flags=span['flags'],uri=uri,subscript=subscript)
                         if UNMAPPED.search(ch['c']):
                             if cb.is_empty: raise ValueError(f'第 {page.number+1} 页的未映射字形没有可核对的范围。')
-                            run.update(text='\ufffc',asset=_image_asset(page,cb,archive,assets,4),width=cb.width)
+                            run.update(text='\ufffc',asset=image_asset(cb,4),width=cb.width)
                         groups[key].append((cb,run,span['size'],baseline))
                 else: groups[key].append((box,dict(text=text,flags=span['flags'],uri=uri,subscript=subscript),span['size'],baseline))
     for key, spans in groups.items():

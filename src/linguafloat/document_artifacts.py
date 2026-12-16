@@ -130,6 +130,8 @@ class LayoutSnapshot:
             measured("排版缓存对象重建", started)
             if not docs.page:
                 return None
+            if manifest.get('form_clip_policy') != 1 and any(p.pdf_xobject for p in docs.page):
+                return None  # Old Form IL may already have combined clipped glyphs into prose.
             target = config.get_working_file_path("snapshot-input.pdf")
             target.write_bytes(data["input.pdf"])
             boxes = {int(k): v for k, v in manifest["mediabox"].items()}
@@ -150,7 +152,7 @@ class LayoutSnapshot:
                 "input.pdf": config.get_working_file_path("input.pdf").read_bytes()}
         if sum(map(len, data.values())) > 300 * 1024 ** 2:
             return False
-        manifest = dict(key=self.key, mediabox=mediabox, quantity_validation=2, quantity_reviews=self.quantity_reviews, graphic_context=self.graphic_context,
+        manifest = dict(key=self.key, mediabox=mediabox, form_clip_policy=1, quantity_validation=2, quantity_reviews=self.quantity_reviews, graphic_context=self.graphic_context,
                         source_context=self.source_context, partial_review=self.partial_review,
                         hashes={name: hashlib.sha256(value).hexdigest() for name, value in data.items()})
         temporary = self.folder / (self.key + "." + uuid4().hex + ".tmp")

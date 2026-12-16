@@ -9,6 +9,37 @@ from docx.oxml.ns import qn
 from linguafloat.document_export import create_manuscript, choices, export_file
 
 
+@pytest.mark.parametrize('rotation', [0, 90])
+def test_manuscript_crops_share_one_page_display_list(monkeypatch, rotation):
+    from io import BytesIO
+    from linguafloat.document_export import _page
+
+    with fitz.open() as doc, ZipFile(BytesIO(), 'w') as archive:
+        page = doc.new_page(width=300, height=200)
+        boxes = [fitz.Rect(20, 20, 100, 75), fitz.Rect(155, 52, 220, 112)]
+        for box in boxes:
+            page.draw_circle((box.tl + box.br) * .5, 17, fill=(.2, .4, .8))
+        page.add_rect_annot(boxes[0] + (4, 4, -4, -4))
+        page.insert_text((20, 145), 'Editable body text')
+        page.set_rotation(rotation)
+        expected = {tuple(box): page.get_pixmap(matrix=fitz.Matrix(2, 2),
+                    clip=box * page.rotation_matrix).tobytes('png') for box in boxes}
+        build = fitz.Page.get_displaylist
+        builds = []
+
+        def traced(page, *args, **kwargs):
+            builds.append(page.number)
+            return build(page, *args, **kwargs)
+
+        monkeypatch.setattr(fitz.Page, 'get_displaylist', traced)
+        regions = [dict(box=tuple(box * ~page.transformation_matrix)) for box in boxes]
+        items = _page(page, [], regions, archive, set())
+        actual = {tuple(item['box']): archive.read(item['asset'])
+                  for item in items if item['kind'] == 'image'}
+        assert actual == expected
+        assert builds == [0]
+
+
 @pytest.mark.parametrize('with_manuscript', [True, False])
 def test_word_routes_use_editable_academic_styles(tmp_path, with_manuscript):
     source = tmp_path / 'academic.pdf'

@@ -230,6 +230,8 @@ def save_composed_pdf(document, target):
     """Collect grafted resources after all page copies, overlays and links exist."""
     from linguafloat.document_source_fidelity import repair_delta_copy_maps
     repair_delta_copy_maps(document)
+    from linguafloat.document_outline_copy import repair_outline_copy
+    repair_outline_copy(document)
     document.save(str(target), garbage=4, deflate=True)
     compact_composed_pdf(target)
 
@@ -799,10 +801,19 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                   else 'native-symbols-v3-' if symbol_maps else '')
     isolated_refs_key = ('preserve-isolated-references-v1-' if job.skip_references and
                          any(entries for _, entries in policy.scientific.references.values()) else '')
-    snapshot = LayoutSnapshot(translator.store.path.parent, job, pages,
-                              policy_key=symbol_key+isolated_refs_key+"source-columns-v1-richtext-v6-quantity-v5-native-structure-v8-figure-protection-v3-context-v1-body-validation-v4-caption-edges-v3-"+("scientific-v7" if policy.scientific.affected else "")+graphic_key+
-                              ("-bibliography-only-v5-"+hashlib.sha256(json.dumps(job.reference_boundary,sort_keys=True).encode()).hexdigest()
-                               if job.skip_references else ""))
+    from linguafloat.document_policy_key import build_layout_policy_key
+    policy_key = build_layout_policy_key(
+        babeldoc_version=version("BabelDOC"),
+        settings={
+            "skip_references": bool(job.skip_references),
+            "contents_pages": bool(policy.contents_pages),
+            "scientific_affected": bool(policy.scientific.affected),
+        },
+        reference_boundary=job.reference_boundary if job.skip_references else None,
+        skip_references=bool(job.skip_references),
+        extra_tags=(symbol_key, isolated_refs_key, graphic_key),
+    )
+    snapshot = LayoutSnapshot(translator.store.path.parent, job, pages, policy_key=policy_key)
     settings = SettingsModel.model_validate({
         "translation": {"lang_in": "zh" if job.source_language == "zh-Hans" else job.source_language,
                         "lang_out": "zh" if job.target == "zh-Hans" else job.target,
@@ -823,7 +834,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
 
     def guarded_request(messages, **kwargs):
         for paragraph in getattr(policy.active, "paragraphs", []):
-            policy.request_keys[id(paragraph)].add(translator.cache_key(messages))
+            policy.request_keys[policy.pid(paragraph)].add(translator.cache_key(messages))
         try:
             return original_request(messages, **kwargs)
         except Exception as exc:
@@ -862,10 +873,14 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
             name = stage_name.lower()
             stage = ("翻译中" if "translat" in name else "字体处理中" if "font" in name else
                      "保存中" if "sav" in name else "排版中" if "typeset" in name or "drawing" in name else "解析中")
+            message = "PDF " + stage + " · " + stage_name + "（当前阶段）"
+            done, total = event.get("stage_current"), event.get("stage_total")
+            if stage_name == 'Parse Formulas and Styles' and isinstance(done, int) and total == len(pages) and 0 <= done < total:
+                message = f"公式与样式：已完成 {done}/{total} 页，正在处理原稿第 {pages[done]+1} 页"
             emit({"type": "progress", "stage": stage, "stage_key": f"{event.get('part_index', 0)}:{stage_name}",
                   "work_done": event.get("stage_current"), "work_total": event.get("stage_total"),
                   "value": min(99, int(value)) if value is not None else None,
-                  "progress_scope": "stage", "message": "PDF " + stage + " · " + stage_name + "（当前阶段）"})
+                  "progress_scope": "stage", "message": message})
 
     def run():
         # The pinned engine's async callback can lose its completion signal.
@@ -1066,7 +1081,10 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     try:
         from linguafloat.document_fonts import BabelDOCFontPolicy
         with BabelDOCFontPolicy(job.chinese_font, job.latin_font) as fonts:
-            with policy:
+            from linguafloat.document_formula_boundaries import formula_boundaries
+            from linguafloat.document_formula_index import indexed_formula_shapes
+            from linguafloat.document_form_clip import visible_form_characters
+            with policy, formula_boundaries(), indexed_formula_shapes(translator.control.checkpoint), visible_form_characters(policy.geometry_repairs):
                 paths = run()
         report = {"minimum_body_pt": 6, "paragraphs": policy.records, "warnings": policy.warnings,"export_formulas":export_formulas,
              "font_policy": fonts.report(), "render_policy_key": snapshot.render_key,
@@ -1264,10 +1282,8 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                     append_packed_continuations(fragment, rendered, number, indices, layout, control)
                 started = active_clock(control)
                 regions = (retained_regions or {}).get(number, [])
-                if regions:
-                    from linguafloat.document_clip import prepare_text_redaction
-                    prepare_text_redaction(fragment[0])
                 skipped_offpage=set()
+                draw_regions=[]
                 for region in regions:
                     control.checkpoint()
                     original = source[number]
@@ -1283,7 +1299,15 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                         continue  # Keep the diagnostic and its coordinates; no drawable source area.
                     rect &= original.rect
                     if rect.is_empty or fragment[0].rect != original.rect:
-                        raise DocumentError(f"[原文区域恢复失败] 原始第 {number + 1} 页，页面坐标或尺寸不一致。未发布不完整结果。")
+                        raise DocumentError(f"[原文区域恢复失败] 原始第 {number + 1} 页，页面坐标或尺寸不一致。"
+                                            f"区域类型 {region.get('kind') or region.get('stage')}，原始框 {region['box']}，"
+                                            f"原页 {tuple(original.rect)}，成品页 {tuple(fragment[0].rect)}。未发布不完整结果。")
+                    draw_regions.append((region,rect))
+                if draw_regions:
+                    from linguafloat.document_clip import prepare_text_redaction
+                    prepare_text_redaction(fragment[0])
+                for region,rect in draw_regions:
+                    control.checkpoint()
                     if region.get("kind")=="graphic_source":
                         fragment[0].add_redact_annot(rect,fill=False,cross_out=False)
                         fragment[0].apply_redactions(images=0,graphics=0,text=0)

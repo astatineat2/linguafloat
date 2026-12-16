@@ -233,10 +233,36 @@ def test_actual_ocr_finds_scanned_references_and_ignores_figure(tmp_path):
         out = scanned.new_page(width=595, height=842)
         out.insert_image(out.rect, stream=raster)
         scanned.save(path)
+    events = []
     with fitz.open(path) as source:
-        boundary = pdf_boundary(source, JobControl(), lambda _: None)
+        boundary = pdf_boundary(source, JobControl(), events.append)
     assert boundary and boundary["page"] == 0 and boundary["scanned"]
     assert 410 < boundary["y"] < 445
+    progress = [event for event in events if event.get('page') == 1 and event['type'] == 'progress']
+    assert len(progress) == 2  # Search for the start, then check the end boundary.
+    assert all(event['value'] is None and '1/1' in event['message'] for event in progress)
+
+
+def test_reference_scan_reports_ocr_pages_but_not_digital_pages(monkeypatch):
+    from linguafloat.document_pdf import DocumentOcr
+
+    events = []
+    seen = []
+
+    def recognize(self, page, positioned):
+        assert positioned and events[-1]['page'] == page.number + 1
+        assert events[-1]['value'] is None
+        seen.append(page.number + 1)
+        return []
+
+    monkeypatch.setattr(DocumentOcr, 'recognize', recognize)
+    with fitz.open() as doc:
+        doc.new_page().insert_text((40, 100), 'Native text remains on the normal digital path.')
+        doc.new_page()
+        doc.new_page()
+        assert pdf_boundary(doc, JobControl(), events.append) is None
+    assert seen == [2, 3]
+    assert [e['page'] for e in events if e['type'] == 'progress'] == seen
 
 
 def test_tail_replacement_does_not_remove_crossing_image():
