@@ -104,8 +104,8 @@ def test_pruned_site_package_patterns_preserve_required_runtime_libs():
     def is_pruned(name: str) -> bool:
         return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
-    for should_prune in ("gradio", "gradio-5.35.0.dist-info", "fastapi", "onnx", "onnx-1.23.2.dist-info", "ruff", "deepl", "ollama", "azure"):
+    for should_prune in ("gradio", "gradio-5.35.0.dist-info", "fastapi", "ruff", "deepl", "ollama", "azure"):
         assert is_pruned(should_prune), f"Expected pruned: {should_prune}"
-    for must_keep in ("onnxruntime", "onnxruntime-1.30.0.dist-info", "scipy", "pandas", "sklearn", "skimage", "cv2", "pymupdf", "rapidocr", "PIL", "shapely", "babeldoc", "pdf2zh_next"):
+    for must_keep in ("onnx", "onnx-1.23.2.dist-info", "onnxruntime", "onnxruntime-1.30.0.dist-info", "scipy", "pandas", "sklearn", "skimage", "cv2", "pymupdf", "rapidocr", "PIL", "shapely", "babeldoc", "pdf2zh_next"):
         assert not is_pruned(must_keep), f"Must NOT prune required runtime package: {must_keep}"
 

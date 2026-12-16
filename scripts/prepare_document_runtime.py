@@ -89,8 +89,6 @@ PRUNED_SITE_PACKAGE_PATTERNS = (
     "starlette-*.dist-info",
     "uvicorn",
     "uvicorn-*.dist-info",
-    "onnx",
-    "onnx-*.dist-info",
     "deepl",
     "deepl-*.dist-info",
     "ollama",

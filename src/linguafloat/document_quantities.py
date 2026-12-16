@@ -31,8 +31,16 @@ DATE = re.compile(
     r'(?:\s*(?P<day_zh>\d{1,2})\s*[\u65e5\u53f7])?', re.I)
 MONTH_DAY = re.compile(rf'\b({MONTH})\s+({DAY})\b(?![.,]\d|\s+\d)', re.I)
 TITLE_MONTH = '|'.join(name.title() for name in sorted(MONTH_NUMBER, key=len, reverse=True))
-JOINED_DATE = re.compile(rf'(?i:\b(?:as\s+of|up\s+to|prior\s+to|starting\s+on))'
-                         rf'(?=(?:{TITLE_MONTH})\.?\s+(?:{YEAR}|{DAY}{ORDINAL},?\s+{YEAR}))')
+JOINED_DATE = re.compile(rf'(?i:\b(?:as\s+of|up\s+to|prior\s+to|starting\s+on|week\s+ending))'
+                         rf'(?=(?:{TITLE_MONTH})\.?\s+(?:{YEAR}|{DAY}{ORDINAL},?\s+{YEAR})|(?i:{DAY}{ORDINAL}\s+{MONTH}\s+{YEAR}))')
+MONTH_RANGE_EN = re.compile(
+    rf'(?<![A-Za-z0-9_])(?P<m1>{MONTH})(?:\s*[-–—−~]\s*|\s+(?:to|through)\s+)(?P<m2>{MONTH})'
+    rf'(?:(?:\s*[,\uff0c]\s*|\s+)(?P<year>{YEAR}))?(?![A-Za-z0-9_])', re.I)
+MONTH_RANGE_ZH = re.compile(
+    r'(?:(?<!\d)(?P<year>\d{4})\s*\u5e74\s*)?(?P<m1>\d{1,2})\s*\u6708?\s*(?:[-–—−~至到]\s*)(?P<m2>\d{1,2})\s*\u6708')
+DIM_EN = re.compile(r'\b(?:([234])[dD]|(two|three|four)[-\s]+dimensional)\b', re.I)
+DIM_ZH = re.compile(r'(?<![零一二两三四五六七八九十百千])([二三四])维')
+_DIM_MAP = {'二': '2', '三': '3', '四': '4', 'two': '2', 'three': '3', 'four': '4'}
 DIGITS = '零一二三四五六七八九'
 SUPERSCRIPTS = str.maketrans('⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹','+-0123456789')
 
@@ -61,6 +69,30 @@ def _calendar_date(match, text):
 def plain(text, dates=None):
     text = SLOT.sub(' | ', STYLE_TAG.sub('', text))
     text = JOINED_DATE.sub(lambda match: match[0] + ' ', text)
+
+    def normalize_month_range_en(match):
+        m1 = MONTH_NUMBER[match['m1'].rstrip('.').lower()]
+        m2 = MONTH_NUMBER[match['m2'].rstrip('.').lower()]
+        year = int(match['year']) if match['year'] else None
+        if dates is not None:
+            dates[('range', year, m1, m2)] += 1
+            return ' | '
+        return f" {year or 0:04d}M{m1:02d}-M{m2:02d} "
+
+    def normalize_month_range_zh(match):
+        m1, m2 = int(match['m1']), int(match['m2'])
+        if not (1 <= m1 <= 12 and 1 <= m2 <= 12):
+            return match[0]
+        year = int(match['year']) if match['year'] else None
+        if dates is not None:
+            dates[('range', year, m1, m2)] += 1
+            return ' | '
+        return f" {year or 0:04d}M{m1:02d}-M{m2:02d} "
+
+    text = MONTH_RANGE_EN.sub(normalize_month_range_en, text)
+    text = MONTH_RANGE_ZH.sub(normalize_month_range_zh, text)
+    text = DIM_EN.sub(lambda m: f' __DIM{m[1] or _DIM_MAP[m[2].lower()]}__ ', text)
+    text = DIM_ZH.sub(lambda m: f' __DIM{_DIM_MAP[m[1]]}__ ', text)
     def normalize_date(match):
         value = _calendar_date(match, text)
         if value is None:

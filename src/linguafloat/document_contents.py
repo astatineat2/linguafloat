@@ -10,42 +10,73 @@ def _compact(text):
     return ''.join(c for c in text.casefold() if c.isalnum())
 
 
-def entries(words, box, page_numbers):
+def _vertical_overlap_ratio(y0, y1, r0, r1):
+    shorter = min(y1 - y0, r1 - r0)
+    if shorter <= 0:
+        return 0.0
+    return max(0.0, min(y1, r1) - max(y0, r0)) / shorter
+
+
+def _group_rows(words, box):
+    """Group words into visual rows using >=50% vertical overlap (normalized by shorter box)."""
     rows = []
-    for text, rect in sorted(words, key=lambda w: (-(w[1][1]+w[1][3]), w[1][0])):
-        x,y,r,t = rect; mid = (y+t)/2
-        if x < box.x-1 or r > box.x2+1 or not box.y-1 <= mid <= box.y2+1:
+    for text, rect in sorted(words, key=lambda w: (-(w[1][1] + w[1][3]), w[1][0])):
+        x, y, r, t = rect
+        mid = (y + t) / 2
+        if x < box.x - 1 or r > box.x2 + 1 or not box.y - 1 <= mid <= box.y2 + 1:
             continue
-        if not rows or abs(rows[-1][0]-mid)>2:
-            rows.append((mid, []))
-        rows[-1][1].append((x,text,rect))
+        placed = False
+        for row in rows:
+            ry0, ry1 = row[0]
+            if _vertical_overlap_ratio(y, t, ry0, ry1) >= 0.5 or abs((ry0 + ry1) / 2 - mid) <= 2.0:
+                row[0] = (min(ry0, y), max(ry1, t))
+                row[1].append((x, text, rect))
+                placed = True
+                break
+        if not placed:
+            rows.append([(y, t), [(x, text, rect)]])
+    rows.sort(key=lambda row: -(row[0][0] + row[0][1]))
+    return [((ry0 + ry1) / 2, sorted(items, key=lambda w: w[0])) for (ry0, ry1), items in rows]
+
+
+def entries(words, box, page_numbers):
+    rows = _group_rows(words, box)
+    if not rows:
+        return []
     result, current, numbers, edges, starters = [], [], [], [], 0
     for mid, row in rows:
-        row.sort(); tokens = [w[1] for w in row]
+        tokens = [w[1] for w in row]
+        # Never merge a new numbered heading into an unfinished entry.
+        if current and MARK.fullmatch(tokens[0]):
+            current = []
         if not current:
             starters += bool(MARK.fullmatch(tokens[0]))
-        elif MARK.fullmatch(tokens[0]) or row[0][0] < current[0][1][0][0]-1:
-            return []
-        current.append((mid,row))
-        if len(tokens)>1 and re.fullmatch(r'[1-9]\d{0,4}',tokens[-1]):
-            number=int(tokens[-1])
-            if number not in page_numbers:
-                return []
-            numbers.append(number); edges.append(row[-1][2][2]); result.append(current); current=[]
-    if (current or len(result)<3 or starters < max(2,len(result)//2) or len(set(numbers))<2
-            or numbers!=sorted(numbers) or max(edges)-min(edges)>2):
+        current.append((mid, row))
+        if len(tokens) > 1 and re.fullmatch(r'[1-9]\d{0,4}', tokens[-1]):
+            number = int(tokens[-1])
+            if number in page_numbers:
+                numbers.append(number)
+                edges.append(row[-1][2][2])
+                result.append(current)
+                current = []
+    if len(result) < 3 or starters < max(2, len(result) // 2) or len(set(numbers)) < 2:
+        return []
+    # Filter to the longest monotonic right-aligned prefix/subset if trailing noise exists.
+    if numbers != sorted(numbers):
+        return []
+    if max(edges) - min(edges) > 4.0:
         return []
     # Geometry alone cannot distinguish a numbered list of rising measurements.
     # Corroborate titles on their actual destination pages before changing the IL.
     matches = 0
     for group, number in zip(result, numbers):
         tokens = [token for _, row in group for _, token, _ in row][:-1]
-        if MARK.fullmatch(tokens[0]):
+        if tokens and MARK.fullmatch(tokens[0]):
             tokens = tokens[1:]
         title = _compact(' '.join(tokens))
         if len(title) >= 4 and title in page_numbers[number]:
             matches += 1
-    return result if matches >= max(2, (len(result)+1)//2) else []
+    return result if matches >= max(2, (len(result) + 1) // 2) else []
 
 
 def printed_page_numbers(document):
@@ -81,8 +112,18 @@ def split_contents(page, words, page_numbers):
             for c in chars:
                 mid=(c.box.y+c.box.y2)/2
                 hit=[i for i,f in enumerate(frames) if f.y-1<=mid<=f.y2+1]
-                if len(hit)!=1: valid=False; break
-                tags.append(hit[0])
+                if len(hit) == 1:
+                    tags.append(hit[0])
+                else:
+                    # Assign boundary glyphs to the nearest entry within half a line height.
+                    nearest = min(range(len(frames)), key=lambda i: min(abs(mid - frames[i].y), abs(mid - frames[i].y2)))
+                    gap = max(0.0, frames[nearest].y - mid, mid - frames[nearest].y2)
+                    line_h = max(6.0, c.box.y2 - c.box.y)
+                    if gap <= line_h * 0.6:
+                        tags.append(nearest)
+                    else:
+                        valid = False
+                        break
             if not valid: break
             if len(set(tags))==1:
                 buckets[tags[0]].append(part); continue

@@ -365,7 +365,7 @@ class LayoutPolicy:
                         runs[idx].unicode=runs[idx].unicode.rstrip()+'：'
             if fit_running_page_number(paragraph,self.source_words.get(page.page_number,()),page.pdf_paragraph):
                 self.geometry_repairs.append(dict(page=page.page_number+1,kind='running_page_number_width'))
-            if id(paragraph) not in self.failed_paragraphs and paragraph.layout_label in {'plain text','figure_caption','table_caption'} and not paragraph.vertical:
+            if self.pid(paragraph) not in self.failed_paragraphs and paragraph.layout_label in {'plain text','figure_caption','table_caption'} and not paragraph.vertical:
                 from linguafloat.document_proof_fragments import repair_fragments,restore_plot_bases
                 words=self.source_words.get(page.page_number,())
                 self.geometry_repairs.extend(dict(page=page.page_number+1,**r) for r in restore_plot_bases(paragraph,self.source_plot_bases.get(page.page_number,())))
@@ -382,7 +382,7 @@ class LayoutPolicy:
             reflow_numbered(page,self.native_blocks.get(page.page_number,()),self.failed_paragraphs,self.row_order_offsets,self.source_words.get(page.page_number,())))
         self.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
             reflow_captions(page,self.native_blocks.get(page.page_number,()),self.failed_paragraphs,self.source_words.get(page.page_number,())))
-        page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if id(p) not in self.failed_paragraphs]
+        page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if self.pid(p) not in self.failed_paragraphs]
         self.exclude_frontmatter(page)
         for paragraph in list(page.pdf_paragraph):
             replacement=split_numbered_rows(paragraph,self.source_words.get(page.page_number,()))
@@ -443,7 +443,7 @@ class LayoutPolicy:
                 self.warnings.append(f"原始第 {page.page_number + 1} 页：合并重叠标题框，保留全部译文。")
         for paragraph in page.pdf_paragraph:
             if paragraph.box:
-                self.original_boxes[id(paragraph)] = copy.copy(paragraph.box)
+                self.original_boxes[self.pid(paragraph)] = copy.copy(paragraph.box)
                 if self.scientific:
                     record_runs(self.scientific.translator,page.page_number,paragraph)
 
@@ -588,7 +588,7 @@ class LayoutPolicy:
         if keep_decimal_units_together(units):
             use_english_line_break = True
         addresses = keep_email_units_together(units) if '@' in (paragraph.unicode or '') else []
-        original = self.original_boxes.get(id(paragraph), paragraph.box)
+        original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
         obstacles = self.obstacles(page, paragraph)
         boxes = list(expanded_boxes(original, obstacles, bounds(page.cropbox)))
         size = getattr(paragraph.pdf_style, "font_size", 10) or 10
@@ -676,7 +676,7 @@ class LayoutPolicy:
         return True
 
     def defer(self, engine, paragraph, page, units):
-        original = self.original_boxes.get(id(paragraph), paragraph.box)
+        original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
         from linguafloat.document_geometry import owns, box_of, union
         glyphs = [box_of(c) for c in self.source_characters.get(page.page_number, [])
                   if c.xobj_id == paragraph.xobj_id and (c.char_unicode or "").strip() and owns(original, c)]
@@ -808,7 +808,7 @@ class LayoutPolicy:
             if len(self.continuations[page.page_number]) > 500:
                 raise DocumentError("单页译文超过 500 张续页，已停止排版；译文缓存保留。")
         marker = f"[P{page.page_number + 1}-{first_index}]"
-        original = self.original_boxes.get(id(paragraph), paragraph.box)
+        original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
         if inline:
             self.margin_references[page.page_number].append(
                 dict(marker=marker, box=bounds(original), content_index=first_index - 1))
@@ -922,7 +922,7 @@ class LayoutPolicy:
                 policy.before_layout(engine, docs)
             for page in docs.page:
                 for paragraph in page.pdf_paragraph:
-                    policy.paragraph_pages[id(paragraph)] = page
+                    policy.paragraph_pages[policy.pid(paragraph)] = page
                 policy.prepare_page(page)
             return policy._saved["document"](engine, docs)
 
@@ -1007,7 +1007,7 @@ class LayoutPolicy:
                 policy.exclude_frontmatter(page)
                 from linguafloat.document_references import filter_layout_paragraphs
                 for paragraph in page.pdf_paragraph:
-                    policy.paragraph_pages[id(paragraph)] = page
+                    policy.paragraph_pages[policy.pid(paragraph)] = page
                 filter_layout_paragraphs(page, policy.reference_boundary, policy.retain_error)
                 from linguafloat.document_geometry import attach_detached_citations, repair_split_captions
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in attach_detached_citations(page))
@@ -1016,7 +1016,7 @@ class LayoutPolicy:
                                           policy.source_words.get(page.page_number, [])),
                                           policy.native_blocks.get(page.page_number, [])))
                 for index, paragraph in enumerate(page.pdf_paragraph):
-                    locations[id(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
             translator = policy.scientific.translator if policy.scientific else None
             if translator and hasattr(translator, "set_source_context"):
                 from linguafloat.document_context import SourceBlock
@@ -1040,9 +1040,9 @@ class LayoutPolicy:
                     policy.geometry_repairs.append(dict(page=page.page_number+1, kind='author_identity_anchors', count=count))
             for page in docs.page:
                 for index, paragraph in enumerate(page.pdf_paragraph):
-                    policy.paragraph_pages[id(paragraph)] = page
-                    policy.original_boxes[id(paragraph)] = copy.copy(paragraph.box)
-                    locations[id(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+                    policy.paragraph_pages[policy.pid(paragraph)] = page
+                    policy.original_boxes[policy.pid(paragraph)] = copy.copy(paragraph.box)
+                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
             from linguafloat.document_pipeline_invariants import check_page_invariants
             for page in docs.page:
                 policy.invariant_violations.extend(
@@ -1070,8 +1070,8 @@ class LayoutPolicy:
             if translator and hasattr(translator, "graphic_context"):
                 for page in docs.page:
                     for paragraph in page.pdf_paragraph:
-                        if id(paragraph) not in policy.failed_paragraphs and id(paragraph) in source_pairs:
-                            number, source, role = source_pairs[id(paragraph)]
+                        if policy.pid(paragraph) not in policy.failed_paragraphs and policy.pid(paragraph) in source_pairs:
+                            number, source, role = source_pairs[policy.pid(paragraph)]
                             translator.graphic_context.remember(number, source, paragraph.unicode or "", role)
             if translator and getattr(getattr(translator, 'job', None), 'workflow', '') == 'body':
                 for identity, (number, source, role) in source_pairs.items():
@@ -1087,12 +1087,12 @@ class LayoutPolicy:
             previous_active = getattr(policy.active, "paragraphs", [])
             previous_batch = getattr(policy.active, "batch", False)
             policy.active.paragraphs, policy.active.batch = paragraphs, batch
-            if not batch and id(paragraph) in policy.failed_paragraphs:
+            if not batch and policy.pid(paragraph) in policy.failed_paragraphs:
                 policy.active.paragraphs = previous_active
                 policy.active.batch = previous_batch
                 return
             if translator:
-                translator.location = "、".join(dict.fromkeys(locations.get(id(p), "段落 " + str(p.debug_id)) for p in paragraphs))
+                translator.location = "、".join(dict.fromkeys(locations.get(policy.pid(p), "段落 " + str(p.debug_id)) for p in paragraphs))
             try:
                 return policy._saved["batch" if batch else "paragraph"](engine, paragraph, *args, **kwargs)
             finally:
@@ -1103,7 +1103,7 @@ class LayoutPolicy:
 
         def repair_key(paragraph, ti, translator):
             return _validated_repair_key(translator, getattr(policy,'repair_source_digest',None),
-                                         locations.get(id(paragraph)), ti)
+                                         locations.get(policy.pid(paragraph)), ti)
 
         def valid(translate_input, text):
             from linguafloat.document_quantities import assess
@@ -1129,11 +1129,11 @@ class LayoutPolicy:
                 if policy.scientific:
                     # A reply with damaged anchors must never remain a success
                     # cache entry, even if the separate repair request succeeds.
-                    for rejected_key in policy.request_keys.get(id(paragraph), ()):
+                    for rejected_key in policy.request_keys.get(policy.pid(paragraph), ()):
                         policy.scientific.translator.store.discard(rejected_key)
                 if policy.scientific:
                     previous = translator.location
-                    translator.location = locations.get(id(paragraph), "段落 " + str(paragraph.debug_id))
+                    translator.location = locations.get(policy.pid(paragraph), "段落 " + str(paragraph.debug_id))
                     try:
                         translated_text = translate_formula_segments(translate_input, translator)
                         translated_text = bind_phase_adjective(translate_input,translated_text)
@@ -1149,7 +1149,7 @@ class LayoutPolicy:
             result = policy._saved["post_translate"](engine, paragraph, tracker, translate_input, translated_text)
             from linguafloat.document_quantities import assess
             if result and (review := assess(translate_input.unicode,translated_text)[1]):
-                policy.warnings.append(f'{locations.get(id(paragraph), "段落")}：{review}')
+                policy.warnings.append(f'{locations.get(policy.pid(paragraph), "段落")}：{review}')
             from linguafloat.document_richtext import remap_unchanged_prose
             remap_unchanged_prose(paragraph, translate_input, translated_text)
             # A sibling may invalidate the shared raw batch response later.

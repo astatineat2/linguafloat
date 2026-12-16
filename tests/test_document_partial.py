@@ -111,7 +111,7 @@ def test_reading_pdf_keeps_vertical_preprint_stamp_out_of_body(tmp_path):
 def test_layout_local_failure_removes_only_failed_paragraph():
     _, page, paragraph, _ = engine_fixture()
     policy = LayoutPolicy(JobControl())
-    policy.paragraph_pages[id(paragraph)] = page
+    policy.paragraph_pages[policy.pid(paragraph)] = page
     policy.retain_error(paragraph, DocumentError("[公式占位符校验失败]"), "翻译")
     policy.retain_error(paragraph, DocumentError("again"), "翻译")
     policy.prepare_page(page)
@@ -234,7 +234,7 @@ def test_layout_failure_retains_region_without_aborting_other_paragraphs(monkeyp
     from babeldoc.format.pdf.document_il.midend.typesetting import Typesetting
     engine, page, paragraph, _ = engine_fixture()
     policy = LayoutPolicy(JobControl())
-    policy.paragraph_pages[id(paragraph)] = page
+    policy.paragraph_pages[policy.pid(paragraph)] = page
     def fail(*args):
         raise ValueError("bad font geometry")
     monkeypatch.setattr(Typesetting, "render_paragraph", fail)

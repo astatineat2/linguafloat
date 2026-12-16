@@ -4,8 +4,21 @@ from __future__ import annotations
 from linguafloat.document_core import Cancelled, DocumentError, DocumentRequestError
 
 
+def is_content_policy_rejection(error) -> bool:
+    if not isinstance(error, DocumentRequestError):
+        return False
+    if getattr(error, "content_policy", False):
+        return True
+    text = str(error)
+    return "content_policy_violation" in text.lower() or "内容审计" in text
+
+
 def require_local(error):
-    # Transport/configuration failures are not evidence of a bad document block.
+    # Transport/configuration failures are not evidence of a bad document block,
+    # except per-paragraph upstream content-policy false positives which should
+    # retain only the affected block instead of discarding the entire document.
+    if is_content_policy_rejection(error):
+        return
     if isinstance(error, (Cancelled, DocumentRequestError, OSError, MemoryError,
                           ImportError, RecursionError)):
         raise error
@@ -28,6 +41,8 @@ def diagnostic(error, stage):
         "翻译响应校验失败": "模型响应被截断、未完成或不符合协议",
         "格式标记": "格式标记、正文或科研数值校验失败",
         "仅重新排版": "仅重新排版缺少合格译文缓存，未发送请求",
+        "content_policy_violation": "上游接口内容审计拦截该段，已保留原文",
+        "内容审计": "上游接口内容审计拦截该段，已保留原文",
     }
     # Only select fixed descriptions; arbitrary exception text may contain secrets.
     reason = next((v for k, v in codes.items() if k in str(error)),
@@ -38,7 +53,9 @@ def diagnostic(error, stage):
                  "补译响应不是有效 JSON", "片段数量不匹配", "片段编号缺失、重复或不匹配",
                  "单片段补译未返回纯文本", "片段数值标记缺失、重复或顺序变化",
                  "重组后的公式标记丢失、增加或顺序变化", "重组后引文上标错位",
-                 "重组后引文上标前的数值边界改变", "重组后跨公式的小数边界改变")
+                 "重组后引文上标前的数值边界改变", "重组后跨公式的小数边界改变",
+                 "日期的年、月、日或出现次数发生变化", "科学标识与数值对应关系发生变化",
+                 "倍数的方向发生变化", "倍数的方向或分母发生变化")
     reason += next(("：" + value for value in specifics if value in str(error)), "")
     if isinstance(error, DocumentError) and getattr(error, 'fragment_evidence', ''):
         reason += '；' + error.fragment_evidence

@@ -1,4 +1,4 @@
-"""Exclude clipped Form glyphs from BabelDOC's source IL, before segmentation."""
+"""Exclude clipped Form glyphs and strictly off-page glyphs before segmentation."""
 from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
@@ -10,7 +10,12 @@ def _valid(box):
 
 
 def _bounds(box):
-    return (box.x, box.y, box.x2, box.y2) if box else None
+    if box is None:
+        return None
+    if isinstance(box, (tuple, list)) and len(box) == 4:
+        return tuple(box)
+    inner = getattr(box, 'box', box)
+    return (inner.x, inner.y, inner.x2, inner.y2) if inner is not None else None
 
 
 @lru_cache(maxsize=128)
@@ -30,6 +35,15 @@ def _clip_envelope(path, matrix):
     return min(xs),min(ys),max(xs),max(ys)
 
 
+def _apart(boxes, outer, margin=1.0):
+    return _valid(outer) and (
+        min(b[0] for b in boxes) > outer[2] + margin
+        or max(b[2] for b in boxes) < outer[0] - margin
+        or min(b[1] for b in boxes) > outer[3] + margin
+        or max(b[3] for b in boxes) < outer[1] - margin
+    )
+
+
 def exclusion(glyph, form, clips):
     outer = _bounds(form)
     boxes = [_bounds(glyph.box), _bounds(getattr(glyph.visual_bbox, 'box', None))]
@@ -37,13 +51,23 @@ def exclusion(glyph, form, clips):
         return None
     # Keep touching and near-edge ink. The path envelope is a superset of the
     # actual clip, also for holes, Beziers and rotated Forms.
-    def apart(r):
-        return _valid(r) and (min(b[0] for b in boxes)>r[2]+1 or max(b[2] for b in boxes)<r[0]-1
-                       or min(b[1] for b in boxes)>r[3]+1 or max(b[3] for b in boxes)<r[1]-1)
-    if apart(outer):
+    if _apart(boxes, outer):
         return 'form-bbox'
-    if any(apart(_clip_envelope(path, ctm)) for path,ctm,_ in clips):
+    if any(_apart(boxes, _clip_envelope(path, ctm)) for path,ctm,_ in clips):
         return 'path-bounds'
+    return None
+
+
+def offpage_exclusion(glyph, cropbox, *, margin=1.0):
+    """Exclude page-level glyphs only when BOTH glyph box and visual bbox lie strictly outside cropbox."""
+    outer = _bounds(cropbox)
+    if not _valid(outer) or abs(outer[0]) > 1e-3 or abs(outer[1]) > 1e-3:
+        return None
+    boxes = [_bounds(glyph.box), _bounds(getattr(glyph.visual_bbox, 'box', None))]
+    if not all(map(_valid, boxes)):
+        return None
+    if _apart(boxes, outer, margin=margin):
+        return 'offpage-cropbox'
     return None
 
 
@@ -52,13 +76,21 @@ def visible_form_characters(report):
     from babeldoc.format.pdf.document_il.frontend.il_creater_active import ActiveILCreater
     original = ActiveILCreater.project_native_char
     counts = Counter()
+    offpage_counts = Counter()
 
     def project(sink, char):
         form = sink.xobj_map.get(char.xobj_id)
         chars = sink.current_page.pdf_character
         before = len(chars)
         original(sink, char)
-        if (form is None or len(chars) != before+1 or getattr(char,'render_mode',0)!=0):
+        if len(chars) != before + 1 or getattr(char, 'render_mode', 0) != 0:
+            return
+        if form is None:
+            if getattr(sink.current_page, 'rotation', 0) == 0:
+                reason = offpage_exclusion(chars[-1], getattr(sink.current_page, 'cropbox', None))
+                if reason:
+                    chars.pop()
+                    offpage_counts[sink.current_page.page_number, reason] += 1
             return
         reason = exclusion(chars[-1], form.box, getattr(char, 'clip_paths', ()))
         if reason:
@@ -73,3 +105,5 @@ def visible_form_characters(report):
         _clip_envelope.cache_clear()
         report.extend(dict(kind='clipped_form_glyphs',page=n+1,instance=i,xref=x,
                            evidence=r,count=k) for (n,i,x,r),k in counts.items())
+        report.extend(dict(kind='offpage_glyphs',page=n+1,evidence=r,count=k)
+                      for (n,r),k in offpage_counts.items())

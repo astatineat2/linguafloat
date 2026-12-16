@@ -30,9 +30,10 @@ class Cancelled(DocumentError):
 
 
 class DocumentRequestError(DocumentError):
-    def __init__(self, message, *, timeout=False, details=None):
+    def __init__(self, message, *, timeout=False, content_policy=False, details=None):
         super().__init__(message)
         self.timeout = timeout
+        self.content_policy = content_policy
         self.details = details or {}
 
 
@@ -639,6 +640,7 @@ class DocumentTranslator:
             return value
         except BaseException as exc:
             if (isinstance(exc, DocumentRequestError) and not (adaptive and exc.timeout)
+                    and not exc.content_policy
                     and not (recover_transport and recoverable_transport(exc))):
                 with self.lock:
                     self.fatal_error = exc
@@ -720,9 +722,19 @@ class DocumentTranslator:
             except Exception as exc:
                 code = getattr(exc, "status_code", None)
                 timed_out = isinstance(exc, openai.APITimeoutError) or code in {408, 504}
-                retryable = isinstance(exc, openai.APIConnectionError) or code in {408, 429, 500, 502, 503, 504}
+                exc_chain = (exc, getattr(exc, "__cause__", None), getattr(exc, "__context__", None))
+                exc_names = {type(e).__name__ for e in exc_chain if e is not None}
+                exc_text = " ".join(str(e) for e in exc_chain if e is not None).lower()
+                is_config_net_err = any(k in exc_text for k in ("certificate", "ssl", "tls", "getaddrinfo", "proxy", "name or service not known"))
+                transient_disconnect = (
+                    not is_config_net_err
+                    and bool(exc_names & {"RemoteProtocolError", "ReadError", "ProtocolError", "ConnectionResetError"})
+                )
+                retryable = isinstance(exc, openai.APIConnectionError) or transient_disconnect or code in {408, 429, 500, 502, 503, 504}
                 reason, details = error_details(exc, self.provider, key=self._key,
                     source_texts=tuple(m.get("content", "") for m in messages), request_id=identity)
+                if transient_disconnect:
+                    details["uncertain_billing"] = True
                 if metrics:
                     details["network_timings"] = metrics
                 if failure_stage:
@@ -731,19 +743,32 @@ class DocumentTranslator:
                 if isinstance(exc, ApiResponseError):
                     raise DocumentError(f"[翻译响应校验失败] {reason}") from None
                 delay = retry_delay(exc, attempt)
-                if code in {401, 402, 403} or any(word in str(details.get("supplier_error_code", "")).lower()
+                is_content_policy = (
+                    code in {400, 403}
+                    and (
+                        "content_policy_violation" in str(details.get("supplier_error_type", "")).lower()
+                        or "content_policy_violation" in str(details.get("supplier_error_code", "")).lower()
+                        or "content_policy_violation" in reason.lower()
+                        or "内容审计" in reason
+                    )
+                )
+                if (code in {401, 402, 403} and not is_content_policy) or any(word in str(details.get("supplier_error_code", "")).lower()
                         for word in ("quota", "balance", "credit", "billing")):
                     error = DocumentRequestError(f"{label} · 请求 {identity}：{reason}", details=details)
                     with self.lock:
                         self.fatal_error = error
                     self.gate.stop(error)
                     raise error from None
+                if is_content_policy:
+                    raise DocumentRequestError(f"{label} · 请求 {identity}：{reason}", content_policy=True, details=details) from None
                 if code == 429:
                     self.emit({"type": "measurement", "name": "HTTP 429 限流", "seconds": 0})
                 if timed_out:
                     self.emit({"type": "measurement", "name": "请求超时", "seconds": 0})
-                if code == 429 or timed_out:
-                    self.gate.backoff(delay, rate_limited=code == 429)
+                if transient_disconnect:
+                    self.emit({"type": "measurement", "name": "连接瞬态断开", "seconds": 0})
+                if code == 429 or timed_out or transient_disconnect:
+                    self.gate.backoff(max(delay, 5.0) if transient_disconnect else delay, rate_limited=code == 429)
                 if timed_out and adaptive:
                     raise DocumentRequestError(f"{label} · 请求 {identity}：{reason}", timeout=True, details=details) from None
                 # Some Responses gateways reject individual requests without naming

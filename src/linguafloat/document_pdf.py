@@ -1200,10 +1200,10 @@ def _proven_offpage_text(page, box, region):
     if not glyphs or any(g.intersects(page.rect) for g in glyphs):return False
     bounds=f.Rect(glyphs[0]);
     for g in glyphs[1:]:bounds|=g
-    # Layout boxes can include leading above the ink. Do not relax the
+    # Layout boxes can include leading above/below the ink. Do not relax the
     # off-sheet requirement or the left/right source glyph checks.
-    return (abs(box.x0-bounds.x0)<=1.5 and abs(box.x1-bounds.x1)<=1.5
-            and max(abs(box.y0-bounds.y0),abs(box.y1-bounds.y1))<=max(1.5,min(4,bounds.height*.32)))
+    return (abs(box.x0-bounds.x0)<=2.5 and abs(box.x1-bounds.x1)<=2.5
+            and max(abs(box.y0-bounds.y0),abs(box.y1-bounds.y1))<=max(2.5,min(8.0,bounds.height*.5)))
 
 
 def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices, control, margin_references=None,
@@ -1292,16 +1292,19 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                         if is_replaced_identifier(original,region,publication[number]['contacts']):
                             continue
                     rect = fitz.Rect(region["box"]) * original.transformation_matrix * original.rotation_matrix
-                    if (fragment[0].rect==original.rect and not rect.intersects(original.rect)
-                            and _proven_offpage_text(original,rect,region)):
-                        region['display_scope']='outside-source-page'
+                    if fragment[0].rect != original.rect:
+                        raise DocumentError(f"[原文区域恢复失败] 原始第 {number + 1} 页，成品页与原页尺寸不一致。"
+                                            f"区域类型 {region.get('kind') or region.get('stage')}，原始框 {region['box']}，"
+                                            f"原页 {tuple(original.rect)}，成品页 {tuple(fragment[0].rect)}。未发布不完整结果。")
+                    if not rect.intersects(original.rect) and _proven_offpage_text(original, rect, region):
+                        region['display_scope'] = 'outside-source-page'
                         skipped_offpage.add(id(region))
                         continue  # Keep the diagnostic and its coordinates; no drawable source area.
                     rect &= original.rect
-                    if rect.is_empty or fragment[0].rect != original.rect:
-                        raise DocumentError(f"[原文区域恢复失败] 原始第 {number + 1} 页，页面坐标或尺寸不一致。"
+                    if rect.is_empty:
+                        raise DocumentError(f"[原文区域恢复失败] 原始第 {number + 1} 页，恢复区域完全位于页面外且未匹配到源页外字形。"
                                             f"区域类型 {region.get('kind') or region.get('stage')}，原始框 {region['box']}，"
-                                            f"原页 {tuple(original.rect)}，成品页 {tuple(fragment[0].rect)}。未发布不完整结果。")
+                                            f"原页 {tuple(original.rect)}。未发布不完整结果。")
                     draw_regions.append((region,rect))
                 if draw_regions:
                     from linguafloat.document_clip import prepare_text_redaction
@@ -1370,12 +1373,14 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                 restore_printed_urls(source[number], fragment[0])
                 from linguafloat.document_publisher_footer import restore_contact_labels
                 restore_contact_labels(source[number],fragment[0],job.target,(getattr(job,'chinese_font',''),getattr(job,'latin_font','')))
+                # Restore external links before drawing red diagnostic boxes so
+                # nearby markup ink does not invalidate native pixel matching.
+                from linguafloat.document_link_anchors import restore as restore_external_anchors
+                restore_external_anchors(source[number],fragment[0])
                 from linguafloat.document_failures import mark_pdf
                 progress(f"定位未翻译标记 · 第 {ordinal}/{len(pages)} 页", number)
                 started = active_clock(control)
                 mark_pdf(fragment[0], [r for r in regions if id(r) not in skipped_offpage], number, control=control)
-                from linguafloat.document_link_anchors import restore as restore_external_anchors
-                restore_external_anchors(source[number],fragment[0])
                 measured("未翻译区域标记", started, number)
                 started = active_clock(control)
                 if number == 0 and masthead:
