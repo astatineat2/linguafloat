@@ -93,3 +93,50 @@ def test_f6_repair_request_converts_recoverable_timeout_to_local_error():
         document_scientific._repair_request(_TimeoutTranslator(), [], budget=[1], part="公式间文字补译")
     assert not isinstance(exc_info.value, document_core.DocumentRequestError)
     assert "公式旁文字补译失败" in str(exc_info.value)
+
+
+def test_f7_oxford_nsr_vancouver_arxiv_and_asymmetric_column_split():
+    # Oxford NSR / Vancouver style with optional dot, space before colon, multi-letter article ID, and arXiv
+    samples = [
+        "Litvin DB and Opechowski W. Spin groups. Physica 1974; 76 : 538–54.",
+        "Šmejkal L, Sinova J, Jungwirth T. Beyond conventional ferromagnetism. Phys Rev X 2022; 12 : 031042.",
+        "Šmejkal L, Gonzalez-Hernandez R, Jungwirth T et al. Crystal time-reversal. Sci Adv 2020; 6 : eaaz8809.",
+        "Jaeschke-Ubiergo R, Bharadwaj V, Šmejkal L et al. Supercell altermagnets. arXiv: 2308.16662.",
+        "Devlin J, Chang M, Lee K et al. BERT: pre-training. In: Proceedings of the 2019 Conference of NAACL.",
+    ]
+    for s in samples:
+        assert document_references._bibliographic_entry(s) is True, s
+
+    # Asymmetric 2-column page (left col 140..336, right col 347..543, page width 595 -> gutter at 342)
+    page = SimpleNamespace(number=14, rect=SimpleNamespace(width=595.0, height=782.0))
+    lines = [
+        {"text": "Left column prose line number one here", "box": (140.6, 100.0, 336.7, 110.0), "size": 9.0, "horizontal": True},
+        {"text": "Left column prose line number two here", "box": (140.6, 115.0, 336.7, 125.0), "size": 9.0, "horizontal": True},
+        {"text": "Right column prose line number one here", "box": (347.3, 100.0, 543.4, 110.0), "size": 9.0, "horizontal": True},
+        {"text": "Right column prose line number two here", "box": (347.3, 115.0, 543.4, 125.0), "size": 9.0, "horizontal": True},
+        {"text": "Page 15 of 18", "box": (278.4, 752.7, 317.0, 760.7), "size": 8.0, "horizontal": True},
+    ]
+    split = document_references._reference_column_split(lines, page)
+    assert split is not None and 336.7 < split < 347.3
+
+
+def test_f8_filter_layout_paragraphs_allows_4pt_ascender_overhang():
+    # Paragraph box protruding 2.1pt above reference box top (ascender padding) should be cleanly excluded, not error
+    para = SimpleNamespace(
+        unicode="Some reference column text",
+        box=SimpleNamespace(x=315.1, y=50.7, x2=563.4, y2=742.95),
+        pdf_paragraph_composition=[],
+    )
+    page = SimpleNamespace(
+        page_number=43,
+        cropbox=SimpleNamespace(box=SimpleNamespace(x=0.0, y=0.0, x2=612.0, y2=792.0)),
+        pdf_paragraph=[para],
+    )
+    boundary = {
+        "page": 43,
+        "page_boxes": {"43": [[306.0, 51.15, 612.0, 792.0]]},
+    }
+    retained = []
+    document_references.filter_layout_paragraphs(page, boundary, retain=lambda *a: retained.append(a))
+    assert not page.pdf_paragraph
+    assert not retained, "2.1pt ascender overhang must not trigger a red untranslated boundary error"

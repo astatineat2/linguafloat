@@ -17,9 +17,9 @@ DOI = re.compile(r"\b(?:doi\s*:\s*|(?:dx\.)?doi\.org/)?10\.\d{4,9}/[^\s<>]+", re
 _NAME_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
 _SURNAME = rf"{_NAME_WORD}(?:\s+{_NAME_WORD}){{0,3}}?"
 _NAME_INITIALS = rf"{_SURNAME}\s+[A-Z]{{1,4}}(?:-[A-Z]{{1,3}})?"
-COMPACT_AUTHORS = re.compile(rf'^(?:{_NAME_INITIALS},\s*)*{_NAME_INITIALS}(?:,?\s+et\s+al)?\.\s+')
-JOURNAL_LOCATOR = re.compile(r'\b[^\W\d_][\w .&()\-]{0,75}\.\s*(?:18|19|20)\d{2};\s*'
-                             r'(?:[A-Z]\s+)?\d+(?:\(\d+\))?(?::\s*[A-Za-z]?\d+|\.(?=\s+https?://))')
+COMPACT_AUTHORS = re.compile(rf'^(?:{_NAME_INITIALS}(?:,\s*|\s+and\s+))*{_NAME_INITIALS}(?:,?\s+et\s+al)?\.\s+')
+JOURNAL_LOCATOR = re.compile(r'\b[^\W\d_][\w .&()\-]{0,75}\.?\s+(?:18|19|20)\d{2};\s*'
+                             r'(?:[A-Z]\s+)?\d+(?:\(\d+\))?(?:\s*:\s*[A-Za-z]{0,5}\d+|\.(?=\s+https?://))')
 COMPACT_CITATION = re.compile(
     r"^[^\W\d_][\w'\-]+\s+[A-Z]{1,3}(?:\s*(?:,|&|\band\b)\s*"
     r"[^\W\d_][\w'\-]+\s+[A-Z]{1,3})*\s+(?:18|19|20)\d{2}\s+"
@@ -235,7 +235,8 @@ def _bibliographic_publication(text):
         r",\s*(?:18|19|20)\d{2}[a-z]?,\s+"
         r"[A-Z][A-Za-z.&'\u2019-]*(?:\s+(?:[A-Z][A-Za-z.&'\u2019-]*|of|the|and|for|in)){0,7}\s+"
         r"\d{1,4}(?:\([A-Za-z0-9\-\u2013]{1,12}\))?,\s*(?:[A-Za-z]*\d+[A-Za-z]?\d*)(?:\s*[-\u2013\u2212]\s*[A-Za-z]*\d+)?\b", text)
-    return bool(DOI.search(text) or (year and publication) or dated_publication or issue_without_pages
+    arxiv_id = re.search(r"\barXiv:\s*(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?\b", text, re.I)
+    return bool(DOI.search(text) or arxiv_id or (year and publication) or dated_publication or issue_without_pages
                 or ieee_publication or volume_year_pages or issue_year or dated_source or dated_publisher
                 or aps_dated_publication)
 
@@ -262,7 +263,10 @@ def _bibliographic_entry(text):
                 and _PUBLISHER_PAGES.search(text)
                 or compact and (JOURNAL_LOCATOR.search(text) or _ONLINE_FIRST.search(text)
                     or _DATED_VOLUME.search(text) or _PREFIX_YEAR_LOCATOR.match(text[compact.end():])
-                    or _PATENT_AFTER_DATE.match(text[compact.end():]) or re.search(
+                    or _PATENT_AFTER_DATE.match(text[compact.end():])
+                    or re.search(r"\barXiv:\s*(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?\b", text, re.I)
+                    or re.search(r"\b(?:Proceedings|Conference|Symposium|Workshop)\b.+\b(?:18|19|20)\d{2}\b|\b(?:18|19|20)\d{2}\b.+\b(?:Proceedings|Conference|Symposium|Workshop)\b", text)
+                    or re.search(
                     r'\b(?:University Press|Academic Press|Wiley|Springer|Elsevier);\s*'
                     r'(?:[^:;]{3,65}:\s*)?(?:18|19|20)\d{2}\.\s*$', text)))
 
@@ -803,7 +807,7 @@ def filter_layout_paragraphs(page, boundary, retain=None):
                             a[1] <= (c.box.y+c.box.y2)/2 <= a[3]) for a in overlaps) for c in glyphs)):
                     keep.append(paragraph)
                     continue
-            if not any(box.x >= a[0]-2 and box.x2 <= a[2]+2 and box.y >= a[1]-2 and box.y2 <= a[3]+2 for a in overlaps):
+            if not any(box.x >= a[0]-2 and box.x2 <= a[2]+2 and box.y >= a[1]-4 and box.y2 <= a[3]+4 for a in overlaps):
                 error = DocumentError(f"第 {page.page_number + 1} 页参考文献边界穿过正文段落；该段保留原文，需核对。")
                 if retain is None:
                     raise error
@@ -1058,7 +1062,7 @@ def _pdf_start(source, control, emit):
                         for other in block["lines"])
                 if repeated_header:
                     continue
-            middle = page.rect.width / 2
+            middle = (_reference_column_split(lines, page) if not scanned else None) or (page.rect.width / 2)
             following_rows = [r for r in lines if r["box"][1] > top + 2
                               and (line["box"][0] < middle < line["box"][2]
                                    or (r["box"][0] >= middle) == (line["box"][0] >= middle))]
@@ -1125,9 +1129,9 @@ def _pdf_start(source, control, emit):
             left, right = line["box"][0], line["box"][2]
             anchors = [row for row in column_lines if row["box"][1] > top + 2
                        and (NUMBER.match(row["text"]) or row in author_citations)]
-            right_anchors = [row for row in anchors if row["box"][0] >= page.rect.width * .5]
+            right_anchors = [row for row in anchors if row["box"][0] >= middle]
             left_body = [row for row in column_lines if row["box"][1] > top + 2 and
-                         row["box"][2] < page.rect.width * .5 and len(row["text"].strip()) > 15]
+                         row["box"][2] < middle and len(row["text"].strip()) > 15]
             uncertain = False
             if not numbered and right < middle and any(r["box"][0] >= middle for r in column_lines):
                 split = _reference_column_split(column_lines, page)
@@ -1138,7 +1142,7 @@ def _pdf_start(source, control, emit):
                 boxes = [[0, top, split, page.rect.height]]
                 if right_top is not None:
                     boxes.append([split, right_top, page.rect.width, page.rect.height])
-            elif left >= page.rect.width * .5 and len(right_anchors) >= 2 and left_body:
+            elif left >= middle and len(right_anchors) >= 2 and left_body:
                 column = "right"
                 left_edge = max(row["box"][2] for row in left_body)
                 right_edge = min(row["box"][0] for row in right_anchors)
@@ -1183,7 +1187,7 @@ def _pdf_start(source, control, emit):
                 boundary = _untitled_boundary(page, number, entries, predict(page, number))
                 if boundary:
                     return boundary
-            middle = page.rect.width / 2
+            middle = (_reference_column_split(lines, page) if not scanned else None) or (page.rect.width / 2)
             candidate_rows = [r for r in lines if not (r['box'][0] < middle < r['box'][2]
                               and _is_repeated_margin_line(source, number, r))]
             candidate = _untitled_numbered_candidate(candidate_rows, page)
@@ -1238,25 +1242,37 @@ def _reference_column_split(lines, page, boundary=None, number=None):
             return boundary["boxes"][0][0] or None
         if boundary.get("column") in {"both", "left"}:
             return boundary["boxes"][0][2]
-    # A centered page number spans the gutter but is not a body text column.
-    # Ignore only bare digits in the outer margins, not numbered citations.
-    lines = [r for r in lines if not (r.get("horizontal", False) and r["text"].strip().isdigit()
-             and (r["box"][3] <= page.rect.height * .06 or r["box"][1] >= page.rect.height * .94))]
-    middle = page.rect.width / 2
-    left = [r for r in lines if r["box"][2] < middle and len(r["text"].strip()) > 15]
-    right = [r for r in lines if r["box"][0] > middle and len(r["text"].strip()) > 15]
-    if len(left) < 2 or len(right) < 2:
-        return None
-    if (max(min(r["box"][1] for r in left), min(r["box"][1] for r in right)) >= min(
-            max(r["box"][3] for r in left), max(r["box"][3] for r in right))
-            and not all(sum(_reference_number(r) is not None for r in column) >= 2
-                        for column in (left, right))):
-        return None
-    split = (max(r["box"][2] for r in left) + min(r["box"][0] for r in right)) / 2
-    top = min(r["box"][1] for r in left + right)
-    if any(r["box"][0] < split < r["box"][2] and r["box"][1] >= top for r in lines):
-        return None
-    return split
+    # A centered page number or "Page X of Y" footer spans the gutter but is not a body column.
+    lines = [r for r in lines if not (
+        r.get("horizontal", False)
+        and re.fullmatch(r"(?:page\s*)?\d+(?:\s*(?:of|/)\s*\d+)?", r["text"].strip(), re.I)
+        and (r["box"][3] <= page.rect.height * .06 or r["box"][1] >= page.rect.height * .94)
+    )]
+    body_lines = [r for r in lines if r.get("horizontal", False) and len(r["text"].strip()) > 15
+                  and page.rect.height * .06 < r["box"][1] and r["box"][3] < page.rect.height * .94]
+    candidates = [page.rect.width / 2]
+    if body_lines:
+        content_mid = (min(r["box"][0] for r in body_lines) + max(r["box"][2] for r in body_lines)) / 2
+        if abs(content_mid - candidates[0]) > 10:
+            candidates.append(content_mid)
+    for middle in candidates:
+        left = [r for r in lines if r["box"][2] < middle and len(r["text"].strip()) > 15]
+        right = [r for r in lines if r["box"][0] > middle and len(r["text"].strip()) > 15]
+        if len(left) < 2 or len(right) < 2:
+            continue
+        if (max(min(r["box"][1] for r in left), min(r["box"][1] for r in right)) >= min(
+                max(r["box"][3] for r in left), max(r["box"][3] for r in right))
+                and not all(sum(_reference_number(r) is not None for r in column) >= 2
+                            for column in (left, right))):
+            continue
+        split = (max(r["box"][2] for r in left) + min(r["box"][0] for r in right)) / 2
+        top = min(r["box"][1] for r in left + right)
+        if any(r["box"][0] < split < r["box"][2] and r["box"][1] >= top
+               and page.rect.height * .06 < r["box"][1] and r["box"][3] < page.rect.height * .94
+               for r in lines):
+            continue
+        return split
+    return None
 
 
 def _reference_section_end(row, lines, page, split, scanned):

@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.30.3 · 2026-12-17
+
+- **非对称双栏与牛津/温哥华/arXiv 参考文献增强（F7）**：
+  - `document_references.py`：`_reference_column_split` 支持以正文边界中点检测非对称双栏中缝（并过滤 `Page X of Y` 页脚），`_pdf_start` 同步采用动态中缝；扩展 `COMPACT_AUTHORS`（支持 `and` 连接双作者）、`JOURNAL_LOCATOR`（支持省略期刊句点、冒号前空格及如 `eaaz8809` 的多字母文章号）与 `arXiv:` 预印本/会议论文集引用识别。
+  - 在线实测：`nwaf066.pdf`（18 页牛津 *National Science Review* 论文）完整跑通并生成 12.44 MB 双语 PDF（0 处翻译/校验错误），第 15 页右栏至第 17 页参考文献均正确跳过。
+- **参考文献边界红框误报修复（F8）**：
+  - `document_references.py`：`filter_layout_paragraphs` 顶部/底部字形上伸部容差由 `2pt` 放宽至 `4pt`，消除 `RevModPhys.87.1213.pdf` 第 44 页右栏因 0.1pt 字形上伸部越界触发整栏未翻译红框的问题。
+- **全语料在线验收**：`D:\翻译测试资料\bug` 中全部 5 篇可检索高难物理论文（`PhysRevLett.96.246601`、`1702.00295v2`、`1411.3249v1(1)`、`RevModPhys.87.1213`、`nwaf066`）均已在线 API 跑通并归档双语 PDF；109 项核心回归测试全部通过。
+
 ## v0.30.2 · 2026-12-17
 
 - **PDF 保存稳定性修复（F1 / F5）**：
