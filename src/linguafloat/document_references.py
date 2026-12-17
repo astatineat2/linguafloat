@@ -230,8 +230,14 @@ def _bibliographic_publication(text):
         rf"\b(?:University Press|Academic Press|Springer|Elsevier|(?:John )?Wiley(?:\s*&\s*Sons)?),\s+{_YEAR}\b", text)
     issue_without_pages = year and re.search(
         r"\b[A-Z][A-Za-z. &'\-]+,?\s+\d{1,4}\(\d{1,4}\)\.\s*$", text)
+    # APS / Reviews of Modern Physics author-year style: ", 2011, Phys. Rev. Lett. 107, 096601."
+    aps_dated_publication = re.search(
+        r",\s*(?:18|19|20)\d{2}[a-z]?,\s+"
+        r"[A-Z][A-Za-z.&'\u2019-]*(?:\s+(?:[A-Z][A-Za-z.&'\u2019-]*|of|the|and|for|in)){0,7}\s+"
+        r"\d{1,4}(?:\([A-Za-z0-9\-\u2013]{1,12}\))?,\s*(?:[A-Za-z]*\d+[A-Za-z]?\d*)(?:\s*[-\u2013\u2212]\s*[A-Za-z]*\d+)?\b", text)
     return bool(DOI.search(text) or (year and publication) or dated_publication or issue_without_pages
-                or ieee_publication or volume_year_pages or issue_year or dated_source or dated_publisher)
+                or ieee_publication or volume_year_pages or issue_year or dated_source or dated_publisher
+                or aps_dated_publication)
 
 
 def _typed_publication(text):
@@ -419,10 +425,11 @@ def _numbered_body_after_citations(rows):
         box = row.get('box')
         size = (row.get('size') or (box[3] - box[1])) if box else 0
         for part in rows[start+1:stop]:
-            if (size and part.get('box') and attached[-1].get('box') and
-                    (not box[0] - 3 <= part['box'][0] <= box[0] + size * 5
-                     or not 0 <= part['box'][1] - attached[-1]['box'][1] <= size * 2.5)):
-                break
+            if size and part.get('box') and attached[-1].get('box'):
+                same_line = abs(part['box'][1] - attached[-1]['box'][1]) <= 2 and part['box'][0] >= attached[-1]['box'][0] - 1
+                if not same_line and (not box[0] - 3 <= part['box'][0] <= box[0] + size * 5
+                                      or not 0 <= part['box'][1] - attached[-1]['box'][1] <= size * 2.5):
+                    break
             attached.append(part)
         text = " ".join(_citation_lines(attached))
         clean = LABEL.sub('', text, count=1).strip()
@@ -438,9 +445,19 @@ def _numbered_body_after_citations(rows):
             # Require the independently confirmed next item before bridging it.
             title = COMPACT_AUTHORS.sub('', clean, count=1)
             book_title = re.fullmatch(r"[A-Z][\w'’ -]{2,70}:\s+[A-Z][\w'’ -]{3,85}\.", title)
-            bridge = ((book_title or _JOURNAL_YEAR.search(clean)) and COMPACT_AUTHORS.match(clean) and stop < len(rows)
-                      and _reference_number(rows[stop]) == _reference_number(row) + 1
-                      and _numbered_citation_evidence(_citation_lines(rows[stop:]), count=1))
+            next_is_citation = (
+                stop < len(rows)
+                and _reference_number(rows[stop]) == number + 1
+                and _numbered_citation_evidence(_citation_lines(rows[stop:]), count=1)
+            )
+            inline_note = (
+                next_is_citation
+                and number > 1
+                and row.get("box") and rows[stop].get("box")
+                and abs(row["box"][0] - rows[stop]["box"][0]) <= 3
+                and abs((row.get("size") or 0) - (rows[stop].get("size") or 0)) <= 1.0
+            )
+            bridge = ((book_title or _JOURNAL_YEAR.search(clean)) and COMPACT_AUTHORS.match(clean) and next_is_citation) or inline_note
             if entry and not (AUTHOR.match(entry) or bridge):
                 return row
     return None
@@ -486,9 +503,30 @@ def _untitled_numbered_candidate(lines, page):
                            and _reference_section_end(r, lines, page, split, False)), default=None)
                 if end is not None:
                     anchors = [r for r in anchors if r['box'][1] < end]
+                def _anchors_aligned(items):
+                    base_x, base_d = items[0]["box"][0], len(str(_reference_number(items[0])))
+                    by_digits = {base_d: base_x}
+                    for item in items[1:]:
+                        d = len(str(_reference_number(item)))
+                        x = item["box"][0]
+                        if d in by_digits:
+                            if abs(x - by_digits[d]) > 3:
+                                return False
+                        else:
+                            # Allow right-aligned LaTeX/REVTeX labels ([1]-[9] vs [10]-[99])
+                            # to shift monotonically left by at most ~0.85 * font_size per digit.
+                            step = d - base_d
+                            max_shift = abs(step) * max(item.get("size") or 9.0, 8.0) * 0.85 + 3.0
+                            if step > 0 and not (base_x - max_shift <= x <= base_x + 3.0):
+                                return False
+                            if step < 0 and not (base_x - 3.0 <= x <= base_x + max_shift):
+                                return False
+                            by_digits[d] = x
+                    return True
+
                 if (len(anchors) < 4 or [_reference_number(r) for r in anchors]
                         != list(range(expected, expected + len(anchors)))
-                        or any(abs(r["box"][0] - anchors[0]["box"][0]) > 3 for r in anchors)):
+                        or not _anchors_aligned(anchors)):
                     break
                 confirmed = []
                 for pos, anchor in enumerate(anchors[:4]):
@@ -524,19 +562,36 @@ def _untitled_numbered_boundary(page, number, candidate, prediction):
         first = fitz.Rect(entries[0]["box"])
         x0, x1 = (0, page.rect.width) if split is None else (0, split) if index == 0 else (split, page.rect.width)
         centers = [(fitz.Rect(r["box"]).tl + fitz.Rect(r["box"]).br) / 2 for r in entries]
-        if any(name in {"figure", "table", "abandon", "isolate_formula"} and confidence >= .6
+        # DocLayout-YOLO frequently tags small-font bibliography columns as 'abandon'.
+        # Keep rejecting figures, tables, isolated formulas, and short running headers/footers.
+        if any((name in {"figure", "table", "isolate_formula"} or (name == "abandon" and box.height < 100))
+               and confidence >= .6
                and any(box.contains(center) for center in centers) for name, confidence, box in regions):
             return None
-        plain = [box for name, confidence, box in regions if name == "plain text" and confidence >= .8
+        plain = [box for name, confidence, box in regions
+                 if ((name == "plain text" and confidence >= .8)
+                     or (name == "abandon" and confidence >= .6 and box.height >= 100))
                  and box.x0 >= x0 - 3 and box.x1 <= x1 + 3
                  and (split is not None or box.width >= page.rect.width * .5)]
-        if (not all(any((box + (-3, -3, 3, 3)).contains(center) for box in plain) for center in centers)
-                or not any(abs(box.y0 - first.y0) <= 6 and (box + (-3, -3, 3, 3)).contains(centers[0]) for box in plain)
-                or any(name in {"plain text", "title", "figure", "table"} and confidence >= .6
-                       and box.x0 < x1 and box.x1 > x0 and box.y0 < first.y0 - 6 < box.y1
-                       for name, confidence, box in regions)):
+        is_first_col = index == candidate["first_column"]
+        if not all(any((box + (-3, -3, 3, 3)).contains(center) for box in plain) for center in centers):
             return None
-        boxes.append([x0, first.y0, x1, page.rect.height])
+        if is_first_col:
+            if (not any(abs(box.y0 - first.y0) <= 6 and (box + (-3, -3, 3, 3)).contains(centers[0]) for box in plain)
+                    or any(name in {"plain text", "title", "figure", "table"} and confidence >= .6
+                           and box.x0 < x1 and box.x1 > x0 and box.y0 < first.y0 - 6 < box.y1
+                           for name, confidence, box in regions)):
+                return None
+            col_top = first.y0
+        else:
+            # A continuation column may start with wrapped tail lines of the previous column's last citation.
+            if any(name in {"title", "figure", "table"} and confidence >= .6
+                   and box.x0 < x1 and box.x1 > x0 and box.y0 < first.y0
+                   for name, confidence, box in regions):
+                return None
+            enclosing = [box.y0 for box in plain if (box + (-3, -3, 3, 3)).contains(centers[0])]
+            col_top = min(enclosing) if enclosing else first.y0
+        boxes.append([x0, col_top, x1, page.rect.height])
     return dict(page=number, y=boxes[0][1], title="参考文献（无标题）", scanned=False,
                 column=("full" if split is None else "both" if len(boxes) == 2 else
                         "right" if candidate['first_column'] else "left"),
@@ -1324,6 +1379,21 @@ def _reference_continues(lines, last_number, split=None, *, author_year=False, p
         texts = _citation_lines(lines)
         if _numbered_citation_evidence(texts, count=min(2, len(numbers))):
             return True
+        if last_number is not None and numbers[0] == last_number + 1:
+            starts = [i for i, row in enumerate(lines) if _reference_number(row) is not None]
+            grouped = []
+            for s, e in zip(starts, starts[1:] + [len(lines)]):
+                head = lines[s]
+                col_right = split if (split is not None and head["box"][0] < split) else float("inf")
+                col_left = split if (split is not None and head["box"][0] >= split) else -float("inf")
+                parts = [head] + [
+                    r for r in lines[s + 1:e]
+                    if col_left - 3 <= r["box"][0] < col_right and r["box"][1] >= head["box"][1] - 2
+                ]
+                grouped.append(" ".join(_citation_lines(parts)))
+            if any(_numbered_citation_evidence(grouped[offset:], count=min(2, len(grouped) - offset))
+                   for offset in (0, 1) if len(grouped) - offset >= min(2, len(grouped))):
+                return True
         if not (last_number is not None and numbers[0] == last_number + 1
                 and all(b == a + 1 for a, b in zip(numbers, numbers[1:]))):
             return False

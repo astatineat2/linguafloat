@@ -909,6 +909,16 @@ def _formula_reply(response, fragments):
     return values
 
 
+def _repair_request(translator, messages, *, budget, part):
+    from linguafloat.document_core import DocumentError, DocumentRequestError, recoverable_transport
+    try:
+        return translator.request(messages, budget=budget, part=part, recover_transport=True)
+    except DocumentRequestError as exc:
+        if recoverable_transport(exc):
+            raise DocumentError(f"[公式旁文字补译失败] {part} 请求超时或连接断开，已保留该段原文") from None
+        raise
+
+
 def _translate_label_sentences(ti, translator, budget):
     """Translate prose around short inline labels without cutting through its clauses."""
     if getattr(getattr(translator,'job',None),'target',None) not in ('zh-Hans','zh-Hant') or '<' in ti.unicode:
@@ -939,7 +949,7 @@ def _translate_label_sentences(ti, translator, budget):
     # the guarded request path for a cache hit or an online translation.
     if translator.job.relayout_only and translator.store.get(translator.cache_key(msgs)) is None:
         return None
-    reply=translator.request(msgs,budget=budget,part='完整句内科学标识补译')
+    reply=_repair_request(translator,msgs,budget=budget,part='完整句内科学标识补译')
     try:
         values=_formula_reply(reply,packet);out=[]
         for i,s in enumerate(sentences):
@@ -1059,7 +1069,7 @@ def translate_formula_segments(translate_input, translator):
         try:previous={int(k):v for k,v in json.loads(saved).items() if isinstance(v,str)}
         except (ValueError,AttributeError,TypeError):store.discard(partial_key)
     while not previous:
-        response = translator.request(messages, budget=budget, part="公式间文字补译")
+        response = _repair_request(translator, messages, budget=budget, part="公式间文字补译")
         checkpoint()
         try:
             values = _formula_reply(response, fragments)
@@ -1114,7 +1124,7 @@ def translate_formula_segments(translate_input, translator):
             'Do not copy placeholders. Context is read-only. The check field is a correction instruction, not text to translate.')
         group[1]['content']=json.dumps(dict(fragments=packet,context=translate_input.unicode[:6000]),ensure_ascii=False)
         reserve('不合格片段定向纠错')
-        response=translator.request(group,budget=budget,part='公式间文字补译 · 不合格片段组')
+        response=_repair_request(translator,group,budget=budget,part='公式间文字补译 · 不合格片段组')
         checkpoint()
         try:
             replacements=_formula_reply(response,rejected)
@@ -1178,7 +1188,7 @@ def translate_formula_segments(translate_input, translator):
                 if diff:
                     single[1]['content'] = json.dumps(dict(fragment=source, context=translate_input.unicode[:6000], numeric_check=diff),ensure_ascii=False)
                 context_repair_tried = True
-            text = translator.request(request, budget=budget, part=f"公式间文字补译 · 片段 {identity}")
+            text = _repair_request(translator, request, budget=budget, part=f"公式间文字补译 · 片段 {identity}")
             returned_text = text
             checkpoint()
             if locked is not None:

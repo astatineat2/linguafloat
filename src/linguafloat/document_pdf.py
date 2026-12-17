@@ -741,7 +741,13 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
             return translator.request(self.prompt(text))
 
         def do_llm_translate(self, text, rate_limit_params=None):
-            return translator.request([{"role": "user", "content": text}]) if text else text
+            if not text:
+                return text
+            is_batch = bool(
+                getattr(policy.active, "batch", False)
+                and len(getattr(policy.active, "paragraphs", ())) > 1
+            )
+            return translator.request([{"role": "user", "content": text}], adaptive=is_batch)
 
     with open_document(job.source) as document:
         all_pages = selected_pages(job.pages, len(document), job.trial)
@@ -838,7 +844,9 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         try:
             return original_request(messages, **kwargs)
         except Exception as exc:
-            from linguafloat.document_core import recoverable_transport
+            from linguafloat.document_core import DocumentRequestError, recoverable_transport
+            if kwargs.get("adaptive") and isinstance(exc, DocumentRequestError) and exc.timeout:
+                raise
             if kwargs.get('recover_transport') and recoverable_transport(exc):
                 # This exception belongs to the explicitly recoverable graph
                 # pass after prose, not the body engine's fatal failure list.

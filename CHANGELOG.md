@@ -1,5 +1,18 @@
 # 更新日志
 
+## v0.30.2 · 2026-12-17
+
+- **PDF 保存稳定性修复（F1 / F5）**：
+  - `document_form_clip.py`：对嵌入 Form XObject 内部、且双框均严格位于页面裁剪框外的字形同样执行页外过滤（解决 `1411.3249v1(1).pdf` 第 6 页嵌入插图页外版权文字引发的保存失败）。
+  - `document_clip.py`：`show_source_region` 在外框红涂误删嵌入插图 Form XObject 字形时，新增经逐字形与复制文本双验证的直接裁切回退（解决 `1411.3249v1(1).pdf` 第 23 页保存崩溃，48 页双语 PDF 完整生成）。
+- **物理/学术论文参考文献边界增强（F2 / F3）**：
+  - `document_references.py`：支持 REVTeX 无标题右对齐编号参考文献（`[1]–[9]` → `[10]` 左移容差、续栏跨页引文、续页变音符作者及编号列表内嵌注释如 `See Supplemental Material...`）与 APS / *Reviews of Modern Physics* 作者-年份格式（`, YYYY, Journal Vol, Page.`）。
+  - 在线实测效果：`1702.00295v2.pdf` 丢链数从 **90 降至 1**；`RevModPhys.87.1213.pdf`（47 页）第 44–47 页参考文献完整保护，丢链数从 **350 降至 3**，未翻译区域从 **33 降至 8**。
+- **超时韧性增强（F4 / F6）**：
+  - `document_pdf.py`：多段合批翻译（`do_llm_translate`）启用 `adaptive=True`，首遇读取超时即刻触发 BabelDOC 单段拆分回退，避免对超大合批反复原地重试。
+  - `document_scientific.py`：4 处可选的「公式旁文字补译」请求改用 `recover_transport=True`，单段补译超时或断连时仅保留该段原文、不再中止整篇长文档任务。
+- **已验证范围**：在线 API 实测跑通 `PhysRevLett.96.246601.pdf`（0 未翻译 / 0 告警）、`1702.00295v2.pdf`、`1411.3249v1(1).pdf`（48 页）、`RevModPhys.87.1213.pdf`（47 页）；107 项核心回归与新增 `test_v0302_fixes.py` 全部通过；离线三篇冻结样本回放零新增缺陷（`case 01`/`19`/`22` 均 `after {}`）。
+
 ## v0.30.1 · 2026-12-17
 
 - **热修（阻断性修复）**：

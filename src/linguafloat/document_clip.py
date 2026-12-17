@@ -254,5 +254,18 @@ def show_source_region(target, rect, source, index, *, clip=None, rotate=0, actu
                     target.insert_text(origin, actual_text, fontname=name, fontsize=size, render_mode=3,
                                        morph=(origin, f.Matrix(rect.width*.98/width, 1)))
                 return
+    # Fallback when outer redaction destroys an embedded Form XObject inside keep:
+    # verify on a scratch page that direct show_pdf_page(..., clip=keep) preserves
+    # exact glyphs, leaks zero glyphs outside keep, and preserves exact copyable text.
+    src_page = source[index]
+    if actual_text is None and not src_page.rotation:
+        with f.open() as check:
+            cp = check.new_page(width=src_page.rect.width, height=src_page.rect.height)
+            cp.show_pdf_page(keep, source, index, clip=keep)
+            g_all = _glyphs(cp, cp.rect)
+            if (_same_glyphs(expected, g_all)
+                    and cp.get_text().split() == src_page.get_text(clip=keep).split()):
+                target.show_pdf_page(rect, source, index, clip=keep, rotate=rotate)
+                return
     from linguafloat.document_core import DocumentError
     raise DocumentError(f'[原文区域恢复失败] 原始第 {index + 1} 页，裁切框 {tuple(keep)}：裁切后的复制文字或字形坐标与原文不一致，未发布不完整结果。')

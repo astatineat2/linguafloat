@@ -96,6 +96,12 @@ def visible_form_characters(report):
         if reason:
             chars.pop()
             counts[sink.current_page.page_number, form.xobj_id, form.xref_id, reason] += 1
+            return
+        if getattr(sink.current_page, 'rotation', 0) == 0:
+            reason = offpage_exclusion(chars[-1], getattr(sink.current_page, 'cropbox', None))
+            if reason:
+                chars.pop()
+                offpage_counts[sink.current_page.page_number, reason] += 1
 
     ActiveILCreater.project_native_char = project
     try:
