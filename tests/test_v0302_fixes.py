@@ -140,3 +140,49 @@ def test_f8_filter_layout_paragraphs_allows_4pt_ascender_overhang():
     document_references.filter_layout_paragraphs(page, boundary, retain=lambda *a: retained.append(a))
     assert not page.pdf_paragraph
     assert not retained, "2.1pt ascender overhang must not trigger a red untranslated boundary error"
+
+
+def test_v0304_non_prose_formula_label_filter_and_negative_controls():
+    from linguafloat.document_layout import _is_non_prose_formula_label
+
+    # Positive cases: pure chemical formulas & pure math symbols
+    for positive in (
+        "Mg 2 Fe Ir 5 B 2",
+        "Ba 2 Co Si 2 O 7",
+        "Ca 2 Co Te O 6",
+        "−\nσx\nxx\n2\n",
+        "0\nσx\nxx\n",
+    ):
+        assert _is_non_prose_formula_label(positive) is True, positive
+
+    # Negative controls: must NEVER be skipped
+    for negative in (
+        "pH 7.4",
+        "(a)",
+        "Fig. 2",
+        "In 2019",
+        "No 5",
+        "In 2",
+        "MgB2 films are superconducting",
+        "σ of 2",
+    ):
+        assert _is_non_prose_formula_label(negative) is False, negative
+
+
+def test_v0304_month_range_zh_ignores_medical_durations_and_no_phantom_zero():
+    from linguafloat import document_quantities
+
+    # Medical durations must NOT be parsed as calendar month ranges
+    m1, _ = document_quantities.assess("aged 6–12 months", "6–12月龄")
+    assert m1 == "", m1
+    m2, _ = document_quantities.assess("followed up for 3–6 months", "随访3–6月")
+    assert m2 == "", m2
+    # Numbers extraction without dates Counter must not introduce phantom 0 from 0000M..
+    nums = document_quantities.numbers("October–December")
+    assert not nums, nums
+
+
+def test_v0304_no_raw_id_paragraph_write_in_document_pdf():
+    src = inspect.getsource(document_pdf._translate_layout_pdf)
+    assert "policy.paragraph_pages[id(paragraph)]" not in src
+    assert "policy.paragraph_pages[policy.pid(paragraph)]" in src

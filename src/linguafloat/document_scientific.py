@@ -985,7 +985,7 @@ def translate_formula_segments(translate_input, translator):
     boundaries = _formula_boundaries(translate_input, placeholders)
     for i in range(1,len(pieces),2):
         tail = _DECIMAL_PREFIX.search(pieces[i - 1])
-        if boundaries.get(pieces[i]) == 'decimal' and tail:
+        if boundaries.get(pieces[i]) in {'decimal', 'unknown'} and tail:
             fixed_tails[i-1]=tail[0]
             pieces[i-1]=pieces[i-1][:tail.start()]
     fragments = [dict(id=i, input=text) for i, text in enumerate(pieces)

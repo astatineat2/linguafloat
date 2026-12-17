@@ -158,6 +158,78 @@ def split_numbered_rows(paragraph, words):
     return out
 
 
+_ELEMENTS = frozenset({
+    "H","He","Li","Be","B","C","N","O","F","Ne","Na","Mg","Al","Si","P","S","Cl","Ar",
+    "K","Ca","Sc","Ti","V","Cr","Mn","Fe","Co","Ni","Cu","Zn","Ga","Ge","As","Se","Br","Kr",
+    "Rb","Sr","Y","Zr","Nb","Mo","Tc","Ru","Rh","Pd","Ag","Cd","In","Sn","Sb","Te","I","Xe",
+    "Cs","Ba","La","Ce","Pr","Nd","Pm","Sm","Eu","Gd","Tb","Dy","Ho","Er","Tm","Yb","Lu",
+    "Hf","Ta","W","Re","Os","Ir","Pt","Au","Hg","Tl","Pb","Bi","Po","At","Rn",
+    "Fr","Ra","Ac","Th","Pa","U","Np","Pu","Am","Cm","Bk","Cf","Es","Fm","Md","No","Lr",
+})
+_TWO_LETTER_PROSE = frozenset({
+    "of","in","to","on","is","at","by","or","an","as","be","we","it","if","no","so","do","up",
+    "he","me","my","us","go","vs","et","al","eq","no","ph",
+})
+_STYLE_RE = re.compile(r"</?style(?:\s+[^>]*)?>", re.I)
+_SLOT_RE = re.compile(r"\{[vV]\d+\}")
+_ELEM_SEQ_RE = re.compile(r"(?:[A-Z][a-z]?)+")
+
+
+def _parse_elements(token: str) -> list[str] | None:
+    out = []
+    i, n = 0, len(token)
+    while i < n:
+        if i + 2 <= n and token[i:i+2] in _ELEMENTS:
+            out.append(token[i:i+2])
+            i += 2
+        elif token[i:i+1] in _ELEMENTS:
+            out.append(token[i:i+1])
+            i += 1
+        else:
+            return None
+    return out
+
+
+def _is_non_prose_formula_label(text: str) -> bool:
+    """Skip tiny pure chemical-formula or pure math-symbol labels (never skip prose)."""
+    if not text:
+        return False
+    clean = _SLOT_RE.sub(" ", _STYLE_RE.sub("", text)).strip()
+    if not clean or len(re.sub(r"\s+", "", clean)) > 40:
+        return False
+    if re.search(r"[\u3400-\u9fff]", clean):
+        return False
+    # Any 3+ consecutive Latin letters indicates prose/abbreviation, not a tiny symbol label.
+    if re.search(r"[A-Za-z]{3,}", clean):
+        return False
+    tokens = re.findall(r"[A-Za-z]+|\d+(?:\.\d+)?|[^\sA-Za-z0-9]", clean)
+    if not tokens:
+        return False
+    # Branch 1: pure chemical formula (e.g. "Mg 2 Fe Ir 5 B 2", "Ba2CoSi2O7")
+    if all(re.fullmatch(r"[A-Za-z]+|\d+(?:\.\d+)?|[()\[\]·•\-+−]", t) for t in tokens):
+        elem_count = 0
+        has_elem_digit = False
+        all_chem = True
+        for idx, tok in enumerate(tokens):
+            if tok[0].isalpha():
+                parsed = _parse_elements(tok)
+                if not parsed:
+                    all_chem = False
+                    break
+                elem_count += len(parsed)
+                if idx + 1 < len(tokens) and tokens[idx + 1][0].isdigit():
+                    has_elem_digit = True
+        if all_chem and elem_count >= 2 and has_elem_digit:
+            return True
+    # Branch 2: pure math/Greek symbol label (e.g. "− σx xx 2", "0 σx xx")
+    has_math_sym = bool(re.search(r"[α-ωΑ-Ω−±×÷=≠≤≥∑∫∂∇√∞µμσρτφψωλθΔΣΩ]", clean))
+    if has_math_sym:
+        latin = [t for t in tokens if t[0].isalpha() and ord(t[0]) < 128]
+        if all(len(t) <= 2 and t.lower() not in _TWO_LETTER_PROSE for t in latin):
+            return True
+    return False
+
+
 class LayoutPolicy:
     def __init__(self, control, source=None, pages=None, translator=None):
         self.control = control
@@ -1170,6 +1242,8 @@ class LayoutPolicy:
         def pre_translate(engine, paragraph, tracker, *args, **kwargs):
             try:
                 text,ti=policy._saved["pre_translate"](engine, paragraph, tracker, *args, **kwargs)
+                if text and _is_non_prose_formula_label(text):
+                    return None, None
                 tr=policy.scientific.translator if policy.scientific else None
                 if text and tr:
                     key=repair_key(paragraph,ti,tr)

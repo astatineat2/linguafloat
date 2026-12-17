@@ -1043,7 +1043,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                                             if a.class_name=='isolate_formula' and a.box and (a.conf or 0)>=.6]
         for paragraph in page.pdf_paragraph:
             paragraph_pages[id(paragraph)] = page.page_number + 1
-            policy.paragraph_pages[id(paragraph)] = page
+            policy.paragraph_pages[policy.pid(paragraph)] = page
         return original_page_render(creater, page, translation_config)
 
     def render(creater, paragraph):

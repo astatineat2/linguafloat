@@ -37,10 +37,14 @@ MONTH_RANGE_EN = re.compile(
     rf'(?<![A-Za-z0-9_])(?P<m1>{MONTH})(?:\s*[-–—−~]\s*|\s+(?:to|through)\s+)(?P<m2>{MONTH})'
     rf'(?:(?:\s*[,\uff0c]\s*|\s+)(?P<year>{YEAR}))?(?![A-Za-z0-9_])', re.I)
 MONTH_RANGE_ZH = re.compile(
-    r'(?:(?<!\d)(?P<year>\d{4})\s*\u5e74\s*)?(?P<m1>\d{1,2})\s*\u6708?\s*(?:[-–—−~至到]\s*)(?P<m2>\d{1,2})\s*\u6708')
-DIM_EN = re.compile(r'\b(?:([234])[dD]|(two|three|four)[-\s]+dimensional)\b', re.I)
+    r'(?:(?<!\d)(?P<year>\d{4})\s*\u5e74\s*)?'
+    r'(?<!随访)(?<!观察)(?<!治疗)(?<!持续)(?<!间隔)(?<!历时)(?<!为期)(?<!经过)(?<!约)(?<!近)(?<!共)(?<!达)(?<!每)'
+    r'(?P<m1>\d{1,2})\s*(?:\u6708\u4efd?)?\s*(?:[-–—−~至到]\s*)(?P<m2>\d{1,2})\s*\u6708\u4efd?'
+    r'(?!龄|内|以上|以下|左右|之后|之前|后|前|以来|期间|时)')
+DIM_EN = re.compile(r'\b(?:([234])[-‐‑]?[dD]|(2|3|4|two|three|four)[-‐‑\s]+dimensional\w*)\b', re.I)
 DIM_ZH = re.compile(r'(?<![零一二两三四五六七八九十百千])([二三四])维')
-_DIM_MAP = {'二': '2', '三': '3', '四': '4', 'two': '2', 'three': '3', 'four': '4'}
+_DIM_MAP = {'2': 'TWO', '3': 'THREE', '4': 'FOUR', '二': 'TWO', '三': 'THREE', '四': 'FOUR',
+            'two': 'TWO', 'three': 'THREE', 'four': 'FOUR'}
 DIGITS = '零一二三四五六七八九'
 SUPERSCRIPTS = str.maketrans('⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹','+-0123456789')
 
@@ -77,7 +81,7 @@ def plain(text, dates=None):
         if dates is not None:
             dates[('range', year, m1, m2)] += 1
             return ' | '
-        return f" {year or 0:04d}M{m1:02d}-M{m2:02d} "
+        return f" {year} " if year else " "
 
     def normalize_month_range_zh(match):
         m1, m2 = int(match['m1']), int(match['m2'])
@@ -87,12 +91,12 @@ def plain(text, dates=None):
         if dates is not None:
             dates[('range', year, m1, m2)] += 1
             return ' | '
-        return f" {year or 0:04d}M{m1:02d}-M{m2:02d} "
+        return f" {year} " if year else " "
 
     text = MONTH_RANGE_EN.sub(normalize_month_range_en, text)
     text = MONTH_RANGE_ZH.sub(normalize_month_range_zh, text)
-    text = DIM_EN.sub(lambda m: f' __DIM{m[1] or _DIM_MAP[m[2].lower()]}__ ', text)
-    text = DIM_ZH.sub(lambda m: f' __DIM{_DIM_MAP[m[1]]}__ ', text)
+    text = DIM_EN.sub(lambda m: f' __DIM_{_DIM_MAP[(m[1] or m[2]).lower()]}__ ', text)
+    text = DIM_ZH.sub(lambda m: f' __DIM_{_DIM_MAP[m[1]]}__ ', text)
     def normalize_date(match):
         value = _calendar_date(match, text)
         if value is None:

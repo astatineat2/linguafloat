@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.30.4 · 2026-12-17
+
+- **纯化学式与纯数学符号标签跳过（问题 1）**：
+  - `document_layout.py`：在 `pre_translate` 阶段识别纯化学式（完整元素周期表校验 + 至少 2 个元素且含元素后接数字，排除 `In 2`/`No 5`/`Fig. 2` 等英文短语）与纯希腊字母/数学运算符标签，直接保留原文字形、不送译也不打红框（`nwaf066.pdf` 18 页实测未翻译区域由 **7 降至 0**）。
+- **极端位置参考文献边界补全（问题 2）**：
+  - `document_references.py`：新增不污染 `_digital_lines` 的局部同基线碎片合并（`_merge_same_baseline_rows`），支持左栏底端仅剩 1 条 APS 文献且右栏 `>=3` 条文献的跨栏识别（`1411.3249v1(1).pdf` 第 44–48 页参考文献完整识别）；在 `_reference_column_split` 中排除页底 `©`/版权声明对双栏中缝的遮挡（`nwaf066.pdf` 第 18 页尾页参考文献完整识别）。
+- **数值与公式边界校验加固（问题 3 + Claude 独立审计 P1/P2）**：
+  - `document_quantities.py`：维度归一化记号改为不含数字的 `__DIM_TWO__`/`__DIM_THREE__`/`__DIM_FOUR__`，根除 `2DEG: Two-dimensional electron gas` 等缩写表误报多出 `2×1`；为 `MONTH_RANGE_ZH` 增加中文时长负向保护（不再误伤 `6–12月龄`、`随访3–6月`），并消除无年份月份区间输出 `0000M..` 产生的幽灵 `0`。
+  - `document_scientific.py`：`translate_formula_segments` 小数前缀锁定覆盖 `'unknown'` 公式类型，与下游边界校验保持对称。
+  - `document_pdf.py`：修复第 1046 行最后一处残留的 `policy.paragraph_pages[id(paragraph)]` 为 `policy.pid(paragraph)`，消除单段绘制失败时的潜在崩溃风险。
+- **验证**：167 项核心回归与新增负向对照组单测全部通过；离线三篇冻结语料回放 `case 01`/`19`/`22` 全部 `after {}`、`network 0`；完成 `v0.30.3 → v0.30.4` 隔离升级验收。
+
 ## v0.30.3 · 2026-12-17
 
 - **非对称双栏与牛津/温哥华/arXiv 参考文献增强（F7）**：

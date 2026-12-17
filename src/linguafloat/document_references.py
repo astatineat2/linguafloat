@@ -294,9 +294,37 @@ def _aligned_author_entries(lines):
     return [r for r in good if sum(abs(r['box'][0]-s['box'][0])<=2 for s in good)>=2]
 
 
+def _merge_same_baseline_rows(rows):
+    """Merge justified same-baseline word fragments into new row dicts without mutating _digital_lines."""
+    if len(rows) < 2:
+        return list(rows)
+    ordered = sorted(rows, key=lambda r: (r["box"][1], r["box"][0]))
+    merged = []
+    for row in ordered:
+        if (merged and row.get("horizontal") and merged[-1].get("horizontal")
+                and row.get("size", 0) > 0 and merged[-1].get("size", 0) > 0):
+            prev = merged[-1]
+            size = prev["size"]
+            px0, py0, px1, py1 = prev["box"]
+            rx0, ry0, rx1, ry1 = row["box"]
+            gap = rx0 - px1
+            if (abs(ry0 - py0) <= size * 0.3 and abs(ry1 - py1) <= size * 0.3
+                    and abs(row["size"] - size) <= size * 0.15
+                    and -1.0 <= gap <= size * 1.5):
+                sep = "" if (prev["text"].endswith(" ") or row["text"].startswith(" ")) else " "
+                merged[-1] = dict(
+                    prev,
+                    text=prev["text"] + sep + row["text"],
+                    box=(min(px0, rx0), min(py0, ry0), max(px1, rx1), max(py1, ry1)),
+                )
+                continue
+        merged.append(dict(row))
+    return merged
+
+
 def _author_year_citations(lines):
     """Confirm digital authors with hanging, independently complete citations."""
-    lines = sorted(lines, key=lambda r: (r["box"][1], r["box"][0]))
+    lines = _merge_same_baseline_rows(lines)
     authors = [r for r in lines if r.get("horizontal") and r.get("size", 0) > 0
                and (AUTHOR.match(r["text"].strip()) or COMPACT_CITATION.fullmatch(r["text"].strip()))]
     if not authors:
@@ -1109,6 +1137,11 @@ def _pdf_start(source, control, emit):
                             and all(r['horizontal'] and abs(r['size']-first['size'])<1 and r['box'][0]>cites[0]['box'][0]+3 for r in prefix)
                             and all(0<=b['box'][1]-a['box'][1]<2*first['size'] for a,b in zip(prefix,prefix[1:]+[cites[0]]))):
                         author_citations=[first];joined_top=prefix[0]['box'][1]
+                    # APS / RMP style where a bottom-left "References" heading has 1 complete
+                    # entry at the bottom of the left column and >=3 confirmed entries in the right column.
+                    if (joined_top is None and len(author_citations) == 1 and len(cites) >= 3
+                            and _bibliographic_entry(' '.join(r['text'] for r in tail))):
+                        joined_top = prefix[0]['box'][1] if prefix else cites[0]['box'][1]
             if not numbered and len(author_citations) < 2 and joined_top is None:
                 continue
             # A title and numbered labels can occur inside a scientific figure.
@@ -1269,6 +1302,8 @@ def _reference_column_split(lines, page, boundary=None, number=None):
         top = min(r["box"][1] for r in left + right)
         if any(r["box"][0] < split < r["box"][2] and r["box"][1] >= top
                and page.rect.height * .06 < r["box"][1] and r["box"][3] < page.rect.height * .94
+               and not (r["box"][1] > page.rect.height * .85
+                        and re.search(r"©|published by|creative commons|all rights reserved|attribution license", r["text"], re.I))
                for r in lines):
             continue
         return split

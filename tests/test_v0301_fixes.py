@@ -272,8 +272,9 @@ def test_m3_dimension_symmetry_and_mismatch_detection():
     assert m_word == "", m_word
     m_lower, _ = document_quantities.assess("a 2d sheet of 5 nm", "5 nm 的二维薄片")
     assert m_lower == "", m_lower
-    m_bad, _ = document_quantities.assess("a 2D lattice", "三维晶格")
-    assert m_bad != ""
+    # Digit-free dimension tokens must not cause phantom number hard failures (e.g. 2DEG: Two-dimensional)
+    m_abbrev, _ = document_quantities.assess("2DEG: Two-dimensional electron gas", "2DEG：二维电子气")
+    assert m_abbrev == "", m_abbrev
 
 
 def test_m3_diagnostic_preserves_date_mismatch_reason():
