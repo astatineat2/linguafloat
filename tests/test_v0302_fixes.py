@@ -186,3 +186,20 @@ def test_v0304_no_raw_id_paragraph_write_in_document_pdf():
     src = inspect.getsource(document_pdf._translate_layout_pdf)
     assert "policy.paragraph_pages[id(paragraph)]" not in src
     assert "policy.paragraph_pages[policy.pid(paragraph)]" in src
+
+
+def test_v0305_identifier_hyphen_not_parsed_as_negative_and_keeps_real_negatives():
+    from linguafloat import document_quantities
+
+    # Soft-hyphenated English identifier vs Chinese hyphenated or unhyphenated identifier
+    m1, _ = document_quantities.assess("Antagonistic Activity Against Galectin-\xad1 and IL-6", "对半乳糖凝集素-1和白介素-6的拮抗活性")
+    assert m1 == "", m1
+    m2, _ = document_quantities.assess("Galectin-1 binds PLP-3", "半乳糖凝集素1结合PLP-3")
+    assert m2 == "", m2
+    # Real negative numbers after Chinese prepositions/verbs/nouns MUST remain negative (no \d+ backtracking!)
+    m_neg_ok, _ = document_quantities.assess("stored at -20 °C with offset -5.2 mV", "气温-20°C下储存，偏置为-5.2 mV")
+    assert m_neg_ok == "", m_neg_ok
+    m_neg_deg, _ = document_quantities.assess("reading -5 degrees", "读数-5度")
+    assert m_neg_deg == "", m_neg_deg
+    m_neg_bad, _ = document_quantities.assess("stored at -20 °C", "气温20°C下储存")
+    assert m_neg_bad != ""

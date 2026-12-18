@@ -123,7 +123,13 @@ def plain(text, dates=None):
     text = re.sub(r'\$(\d+(?:\.\d+)?)\s+billion\b',lambda m:str(Decimal(m[1])*10)+'亿美元',text,flags=re.I)
     text = re.sub(r'(\d+(?:\.\d+)?)\s*×\s*10([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)',
                   lambda m:m[1]+'e'+m[2].translate(SUPERSCRIPTS), text)
+    text = text.replace('\xad', '')
     text = re.sub(r'(?<=[A-Za-z㐀-鿿])-(?=\d+\s*[-‐‑]\s*[A-Za-z㐀-鿿])', ' ', text)
+    # Normalize non-mathematical identifier hyphens (e.g. Galectin-1, IL-6, 半乳糖凝集素-1)
+    # without touching real negative measurements like "气温-20°C", "读数-5度", "为-5.2", or "x-1".
+    # The (?!\d) guard prevents \d+ from backtracking past a protected unit suffix.
+    text = re.sub(r'(?<=[A-Za-z]{2})[-‐‑](?=\d+(?!\d|[.,]\d|\s*(?:°C|℃|K\b|%|％|mV|V\b|mm|cm|nm|μm|µm|um|mg|kg)))', ' ', text)
+    text = re.sub(r'(?<=[\u3400-\u9fff])(?<![在为至到达约从于呈有较比减增差值度率低高降升温移数位得分])[-‐‑](?=\d+(?!\d|[.,]\d|\s*(?:°C|℃|K\b|%|％|mV|V\b|kJ|kcal|度|米|克|秒|个|mm|cm|nm|μm|µm|um|mg|kg)))', ' ', text)
     text = GROUPS.sub(lambda m: m[0].replace(',', '') if m[0].count(',') > 1 or
                       COUNT_NOUN.match(text,m.end()) else m[0], text)
     return normalize_numeric_ranges(separate_dotted_cross_references(text))
