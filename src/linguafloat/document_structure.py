@@ -159,9 +159,14 @@ def _metadata_candidates(page):
         badges = [d for d in drawings if d.get('fill') is not None and min(d['fill']) < .9
                   and f.Rect(d['rect']).contains(box) and d['rect'].width <= max(80, box.width*4)
                   and d['rect'].height <= span['size']*3]
+        unique_badges = {}
+        for d in badges:
+            key = (round(d['rect'].x0, 1), round(d['rect'].y0, 1), round(d['rect'].x1, 1), round(d['rect'].y1, 1),
+                   tuple(round(c, 2) for c in d['fill']))
+            unique_badges.setdefault(key, d)
         badge = None
-        if len(badges) == 1:
-            d = badges[0]
+        if len(unique_badges) == 1:
+            d = next(iter(unique_badges.values()))
             badge = dict(width=d['rect'].width, height=d['rect'].height, fill=list(d['fill']),
                          offset=[box.x0-d['rect'].x0, box.y0-d['rect'].y0])
         if box.y1 > 60 and (page.number != 0 or badge is None):

@@ -7,7 +7,7 @@ from linguafloat.document_core import DocumentError
 
 
 HEADING = re.compile(r"^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.、)\s]+)?(?:references|bibliography|works cited|参考文献|参考资料|引用文献)\s*[:：]?$", re.I)
-LABEL = re.compile(r"^\s*(?:\[(\d{1,3})\]|(\d{1,3})[.)、]|\((\d{1,3})\))\s*")
+LABEL = re.compile(r"^\s*(?:\[(\d{1,3})\]|(\d{1,3})(?:\.(?!\d)|\)(?!\s*[:;,])|、)|\((\d{1,3})\))\s*")
 NUMBER = re.compile(LABEL.pattern + r"\S")
 AUTHOR = re.compile(r"(?:[^\W\d_][\w'’\-]+(?:\s+[^\W\d_][\w'’\-]+)*,\s*(?:[A-Z]\.))"
                     r"|(?:(?:[A-Z]\.\s*){1,3}[^\W\d_][\w'’\-]+)")
@@ -236,7 +236,9 @@ def _bibliographic_publication(text):
         r"[A-Z][A-Za-z.&'\u2019-]*(?:\s+(?:[A-Z][A-Za-z.&'\u2019-]*|of|the|and|for|in)){0,7}\s+"
         r"\d{1,4}(?:\([A-Za-z0-9\-\u2013]{1,12}\))?,\s*(?:[A-Za-z]*\d+[A-Za-z]?\d*)(?:\s*[-\u2013\u2212]\s*[A-Za-z]*\d+)?\b", text)
     arxiv_id = re.search(r"\barXiv:\s*(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?\b", text, re.I)
-    return bool(DOI.search(text) or arxiv_id or (year and publication) or dated_publication or issue_without_pages
+    vancouver_publication = re.search(
+        r"\b(?:18|19|20)\d{2};\s*\d{1,4}(?:\s*\([^)]{1,20}\))?\s*:\s*[A-Za-z]?\d+", text)
+    return bool(DOI.search(text) or arxiv_id or vancouver_publication or (year and publication) or dated_publication or issue_without_pages
                 or ieee_publication or volume_year_pages or issue_year or dated_source or dated_publisher
                 or aps_dated_publication)
 
@@ -489,6 +491,25 @@ def _numbered_body_after_citations(rows):
                 and abs(row["box"][0] - rows[stop]["box"][0]) <= 3
                 and abs((row.get("size") or 0) - (rows[stop].get("size") or 0)) <= 1.0
             )
+            if not inline_note and number > 1 and re.search(r"\b(?:19|20)\d{2}\b", text):
+                # Bridge two consecutive dated corporate/software/supplement citations
+                # (e.g. EFSA report + Suppl article, or R Core Team + PAST software)
+                # when both share the reference column geometry and lead directly to
+                # a confirmed numbered citation at number + 2.
+                cur_idx = starts.index(start)
+                if cur_idx + 2 < len(starts):
+                    mid_start, nxt_start = starts[cur_idx + 1], starts[cur_idx + 2]
+                    mid_row, nxt_row = rows[mid_start], rows[nxt_start]
+                    mid_text = " ".join(_citation_lines(rows[mid_start:nxt_start]))
+                    if (_reference_number(mid_row) == number + 1
+                            and _reference_number(nxt_row) == number + 2
+                            and re.search(r"\b(?:19|20)\d{2}\b", mid_text)
+                            and row.get("box") and mid_row.get("box") and nxt_row.get("box")
+                            and abs(row["box"][0] - mid_row["box"][0]) <= 3
+                            and abs(row["box"][0] - nxt_row["box"][0]) <= 3
+                            and abs((row.get("size") or 0) - (nxt_row.get("size") or 0)) <= 1.0
+                            and _numbered_citation_evidence(_citation_lines(rows[nxt_start:]), count=1)):
+                        inline_note = True
             bridge = ((book_title or _JOURNAL_YEAR.search(clean)) and COMPACT_AUTHORS.match(clean) and next_is_citation) or inline_note
             if entry and not (AUTHOR.match(entry) or bridge):
                 return row
@@ -836,6 +857,13 @@ def filter_layout_paragraphs(page, boundary, retain=None):
                     keep.append(paragraph)
                     continue
             if not any(box.x >= a[0]-2 and box.x2 <= a[2]+2 and box.y >= a[1]-4 and box.y2 <= a[3]+4 for a in overlaps):
+                # Single-line running headers/footers in the top/bottom page margin
+                # overlapping publisher furniture are page furniture, not body prose.
+                pub_raw = boundary.get("publisher_boxes", {}).get(str(page.page_number), [])
+                pub_pdf = [(x0, height - y1, x1, height - y0) for x0, y0, x1, y1 in pub_raw]
+                is_margin_line = (box.y2 - box.y <= 14 and (box.y2 <= 50 or box.y >= height - 50))
+                if is_margin_line and any(box.x < a[2] and box.x2 > a[0] and box.y < a[3] and box.y2 > a[1] for a in pub_pdf):
+                    continue
                 error = DocumentError(f"第 {page.page_number + 1} 页参考文献边界穿过正文段落；该段保留原文，需核对。")
                 if retain is None:
                     raise error
@@ -1486,10 +1514,15 @@ def _citation_wraps(rows, lines, height):
     current = _reference_number(start)
     lines = list(lines)
     lines.sort(key=lambda r: r['box'][1])
-    if (len(lines) > 2 and lines[0]['box'][3] < height * .08
-            and lines[1]['box'][1] - lines[0]['box'][3] > lines[0]['size'] * 2
-            and _reference_number(lines[0]) is None and not AFTER_REFERENCES.match(lines[0]['text'])):
-        lines.pop(0)  # A detached running title is not part of the citation.
+    # Drop detached top-margin running header/page-number lines (may share one y band).
+    top_run = 0
+    while (top_run < len(lines) - 1 and lines[top_run]['box'][3] < height * .08
+           and _reference_number(lines[top_run]) is None
+           and not AFTER_REFERENCES.match(lines[top_run]['text'])):
+        top_run += 1
+    if (top_run and len(lines) - top_run >= 2
+            and lines[top_run]['box'][1] - max(r['box'][3] for r in lines[:top_run]) > lines[0]['size'] * 2):
+        del lines[:top_run]
     anchor = next((i for i, r in enumerate(lines) if _reference_number(r) is not None), None)
     if anchor is None or not 1 <= anchor <= 4 or _reference_number(lines[anchor]) != current + 1:
         return False

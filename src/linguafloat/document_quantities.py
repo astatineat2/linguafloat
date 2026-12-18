@@ -29,12 +29,13 @@ YEAR = (
 )
 DATE = re.compile(
     rf'(?<![A-Za-z0-9_.])(?P<day_first>{DAY})(?:(?:st|nd|rd|th)\s*|\s+|(?-i:(?=[A-Z])))(?P<month_after>{MONTH})\s*(?P<year_after>{YEAR})'
-    rf'|(?<![A-Za-z0-9_])(?P<month_first>{MONTH})\s+(?P<day_after>{DAY}){ORDINAL}(?:\s*[,\uff0c]\s*|\s+)(?P<year_last>{YEAR})'
+    rf'|(?<![A-Za-z0-9_])(?P<month_first>{MONTH})\s*(?P<day_after>{DAY}){ORDINAL}(?:\s*[,\uff0c]\s*|\s+)(?P<year_last>{YEAR})'
     rf'|(?<![A-Za-z0-9_])(?P<month_only>{MONTH})(?:\s*[,\uff0c]\s*|\s+)(?P<year_only>{YEAR})'
     r'|(?<!\d)(?P<year_zh>\d{4})\s*\u5e74\s*(?P<month_zh>\d{1,2})\s*\u6708'
     r'(?:\s*(?P<day_zh>\d{1,2})\s*[\u65e5\u53f7])?'
     r'|(?<!\d)(?P<year_iso>(?:19|20)\d{2})[-/](?P<month_iso>0?[1-9]|1[0-2])[-/](?P<day_iso>0?[1-9]|[12]\d|3[01])(?!\d)', re.I)
 MONTH_DAY = re.compile(rf'\b({MONTH})\s+({DAY})\b(?![.,]\d|\s+\d)', re.I)
+DAY_MONTH = re.compile(rf'(?<![A-Za-z0-9_.])({DAY}){ORDINAL}\s+({MONTH})(?!\s+[0-9]{{4}}|[A-Za-z0-9_])', re.I)
 TITLE_MONTH = '|'.join(name.title() for name in sorted(MONTH_NUMBER, key=len, reverse=True))
 JOINED_DATE = re.compile(
     rf'(?i:\b(?:as\s+of|up\s+to|prior\s+to|starting\s+on|week\s+ending|received|revised|accepted|published|available\s+online):?)'
@@ -118,14 +119,21 @@ def plain(text, dates=None):
     text = DATE.sub(normalize_date, text)
     text = re.sub(r'\b((?:ratios?|values?|coefficients?)\s+(?:approach(?:es|ing|ed)?|near|close to|equal to)\s+)unity\b',
                   r'\g<1>1', text, flags=re.I)
-    text = re.sub(r'\bNo\.(?=\d)', 'No. ',text,flags=re.I)
+    text = re.sub(r'\b(?:No|Vol|pp?|Figs?|Eqs?|Tabs?|Refs?)\.(?=\d)', r'\g<0> ', text, flags=re.I)
     def normalize_month_day(m):
         day = int(m[2])
         if not 1 <= day <= 31 or m[1] == 'may' or COUNT_NOUN.match(text, m.end()) or UNIT.match(text, m.end()):
             return m[0]
         return f" {MONTH_NUMBER[m[1].rstrip('.').lower()]}月{day}日"
 
-    text = MONTH_DAY.sub(normalize_month_day,text)
+    def normalize_day_month(m):
+        day = int(m[1])
+        if not 1 <= day <= 31 or m[2] == 'may' or COUNT_NOUN.match(text, m.end()) or UNIT.match(text, m.end()):
+            return m[0]
+        return f" {MONTH_NUMBER[m[2].rstrip('.').lower()]}月{day}日"
+
+    text = MONTH_DAY.sub(normalize_month_day, text)
+    text = DAY_MONTH.sub(normalize_day_month, text)
     text = re.sub(r'(?<!\d)(\d{2})\s*世纪\s*(\d0)\s*年代',lambda m:str((int(m[1])-1)*100+int(m[2]))+'s',text)
     text = re.sub(r'\b(\d+)\s+decades?\b',lambda m:str(int(m[1])*10)+' years',text,flags=re.I)
     text = re.sub(r'\$(\d+(?:\.\d+)?)\s+billion\b',lambda m:str(Decimal(m[1])*10)+'亿美元',text,flags=re.I)
@@ -137,6 +145,7 @@ def plain(text, dates=None):
     # without touching real negative measurements like "气温-20°C", "读数-5度", "为-5.2", or "x-1".
     # The (?!\d) guard prevents \d+ from backtracking past a protected unit suffix.
     text = re.sub(r'(?<=[A-Za-z]{2})[-‐‑](?=\d+(?!\d|[.,]\d|\s*(?:°C|℃|K\b|%|％|mV|V\b|mm|cm|nm|μm|µm|um|mg|kg)))', ' ', text)
+    text = re.sub(r'(?<![A-Za-z0-9_])([CHONSPF])[-‐‑](?=\d+(?!\d|[.,]\d|\s*(?:°C|℃|K\b|%|％|mV|V\b|mm|cm|nm|μm|µm|um|mg|kg)))', r'\1 ', text)
     text = re.sub(r'(?<=[\u3400-\u9fff])(?<![在为至到达约从于呈有较比减增差值度率低高降升温移数位得分])[-‐‑](?=\d+(?!\d|[.,]\d|\s*(?:°C|℃|K\b|%|％|mV|V\b|kJ|kcal|度|米|克|秒|个|mm|cm|nm|μm|µm|um|mg|kg)))', ' ', text)
     text = GROUPS.sub(lambda m: m[0].replace(',', '') if m[0].count(',') > 1 or
                       COUNT_NOUN.match(text,m.end()) else m[0], text)
@@ -294,6 +303,31 @@ def assess(source, target):
                 return str(n)
             return m[0]
         b = re.sub(r'(?<![零一二两三四五六七八九十百千])([一二三四五六七八九])(?:分之一|(?=状态|狀態|[种项类个态组]))',word,b)
+    # Match spelled-out mathematical "one"/"unity" or "zero" in English source
+    # ONLY when the translation actually wrote the corresponding digit 1 or 0
+    # (so both "简化为 1" and "简化为一", "0 浓度" and "零浓度" pass cleanly).
+    extra = Counter(map(key,NUMBER.finditer(b))) - Counter(map(key,NUMBER.finditer(a)))
+    if extra[(Decimal(1), False)] > 0:
+        one_pat = re.compile(
+            r'\b((?:reduc(?:e[sd]?|ing)|approach(?:es|ing|ed)?|tend(?:s|ed|ing)?|converg(?:e[sd]?|ing)'
+            r'|equal(?:s|ed)?|close|near|becom(?:e[sd]?|ing))(?:\s+to)?\s+)(?:unity|one)\b', re.I)
+        def _consume_one(m):
+            if extra[(Decimal(1), False)] > 0:
+                extra[(Decimal(1), False)] -= 1
+                return m[1] + '1'
+            return m[0]
+        a = one_pat.sub(_consume_one, a)
+    if extra[(Decimal(0), False)] > 0:
+        zero_pat = re.compile(
+            r'\b((?:at|to|near|equal(?:s|ed)?\s+to|approach(?:es|ing|ed)?|tend(?:s|ed|ing)?\s+to'
+            r'|reduc(?:e[sd]?|ing)\s+to|from)\s+)zero\b|\bzero(?=\s+(?:concentration|value|slope|intercept|point|order|level|rate|offset|shift|bias|field|pressure|temperature|energy|current|voltage|density|frequency))',
+            re.I)
+        def _consume_zero(m):
+            if extra[(Decimal(0), False)] > 0:
+                extra[(Decimal(0), False)] -= 1
+                return (m[1] or '') + '0'
+            return m[0]
+        a = zero_pat.sub(_consume_zero, a)
     if Counter(map(key,NUMBER.finditer(a))) != Counter(map(key,NUMBER.finditer(b))):
         # Try both interpretations for a *specific* comma token, never erase all
         # commas. Even a plausible decimal conversion is not proof of locale.

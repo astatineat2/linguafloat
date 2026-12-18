@@ -91,10 +91,12 @@ def expanded_boxes(box, obstacles, page_box):
     from babeldoc.format.pdf.document_il import Box
     original = bounds(box)
     yield copy.copy(box)
-    for down, right in ((2, 0), (4, 0), (6, 0), (10, 0), (16, 0),
-                        (0, 2), (0, 4), (0, 8), (2, 4), (4, 8)):
-        candidate = (original[0], original[1] - down, original[2] + right, original[3])
-        if candidate[1] < page_box[1] + 12 or candidate[2] > page_box[2] - 12:
+    for down, right, up in ((2, 0, 0), (4, 0, 0), (6, 0, 0), (10, 0, 0), (16, 0, 0),
+                            (0, 2, 0), (0, 4, 0), (0, 8, 0), (0, 16, 0), (2, 4, 0), (4, 8, 0),
+                            (0, 0, 2), (0, 0, 3), (0, 4, 2), (0, 8, 3), (0, 16, 3), (0, 24, 3),
+                            (1, 0, 1), (1, 16, 1), (1, 24, 2)):
+        candidate = (original[0], original[1] - down, original[2] + right, original[3] + up)
+        if candidate[1] < page_box[1] + 6 or candidate[2] > page_box[2] - 6 or candidate[3] > page_box[3] - 6:
             continue
         if any(intersection(candidate, other) > intersection(original, other) + .01 for other in obstacles):
             continue
@@ -244,6 +246,7 @@ class LayoutPolicy:
         self.row_order_offsets = ParagraphIdMap(self.identities)
         self.retained_regions = defaultdict(list)
         self.original_boxes = ParagraphIdMap(self.identities)
+        self.source_texts = ParagraphIdMap(self.identities)
         self.prepared = set()
         self.creator = None
         self.font_bindings = {}
@@ -692,13 +695,15 @@ class LayoutPolicy:
                     from linguafloat.document_geometry import shift_unit, space_formula_lines
                     placed, fits = space_formula_lines(placed, box, size*scale)
                     fitted_box = box
-                    if not fits and paragraph.layout_label == 'title' and not paragraph.vertical:
+                    if not fits and not paragraph.vertical:
                         ink = [u for u in placed if not u.is_space]
                         if ink and all(u.unicode and not u.formular for u in ink) and len({
                                 round(getattr(u, '_lf_line_y', u.box.y), 3) for u in ink}) == 1:
-                            # Latin source ink can be shorter than a single CJK line.
+                            # Latin source ink (e.g. titles and compact table cells without
+                            # descenders) can be shorter than a single CJK line; safe_placement
+                            # still vetoes any obstacle or page-edge collision below.
                             lift = box.y - min(u.box.y for u in ink)
-                            if 0 < lift <= size * scale / 2:
+                            if 0 < lift <= size * scale * .6:
                                 from babeldoc.format.pdf.document_il import Box
                                 fitted_box = Box(box.x, box.y, box.x2, box.y2 + lift)
                                 placed = [shift_unit(u, lift) for u in placed]
@@ -748,16 +753,31 @@ class LayoutPolicy:
         return True
 
     def defer(self, engine, paragraph, page, units):
-        original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
+        sid = self.pid(paragraph)
+        original = self.original_boxes.get(sid, paragraph.box)
         from linguafloat.document_geometry import owns, box_of, union
         glyphs = [box_of(c) for c in self.source_characters.get(page.page_number, [])
                   if c.xobj_id == paragraph.xobj_id and (c.char_unicode or "").strip() and owns(original, c)]
         restore_box = union([original, *glyphs])
-        reason = "按原字号、1.3/1.2 倍行距、安全扩框及字号下限尝试后仍放不下，继续扩框可能遮挡相邻内容"
-        self.retained_regions[page.page_number].append(dict(
-            box=bounds(restore_box), reason=reason, stage="排版", status="untranslated", coordinates="bottom-left"))
-        self.warnings.append(f"原始第 {page.page_number + 1} 页，区域 {bounds(original)}：{reason}。"
-                             "已保留该处原文，未新增页面；位置见问题日志。")
+        # If the approved output contains no CJK and is identical to the original
+        # source text (allowing CJK/ASCII punctuation normalization like ，/、/（/）),
+        # restoring native glyphs preserves exact fidelity rather than an error.
+        _punct = str.maketrans("，、；：（）【】。", ",,;:()[].")
+        def _norm(s):
+            t = re.sub(r"<style\b[^>]*>|</style\s*>", "", s or "").translate(_punct)
+            return re.sub(r"\s*([,;:()\[\].])\s*", r"\1", re.sub(r"\s+", " ", t)).strip()
+        cand_norm = _norm(paragraph.unicode)
+        src_norm = _norm(self.source_texts.get(sid, ""))
+        if cand_norm and src_norm and cand_norm == src_norm and not re.search(r"[\u3400-\u9fff]", cand_norm):
+            self.retained_regions[page.page_number].append(dict(
+                box=bounds(restore_box), kind="graphic_source",
+                preserve_reason="unchanged_non_cjk", coordinates="bottom-left"))
+        else:
+            reason = "按原字号、1.3/1.2 倍行距、安全扩框及字号下限尝试后仍放不下，继续扩框可能遮挡相邻内容"
+            self.retained_regions[page.page_number].append(dict(
+                box=bounds(restore_box), reason=reason, stage="排版", status="untranslated", coordinates="bottom-left"))
+            self.warnings.append(f"原始第 {page.page_number + 1} 页，区域 {bounds(original)}：{reason}。"
+                                 "已保留该处原文，未新增页面；位置见问题日志。")
         # Restore the original region at assembly, including its original fonts.
         # Keep its box as an obstacle for subsequent translated paragraphs.
         paragraph.unicode = ""
@@ -1114,6 +1134,7 @@ class LayoutPolicy:
                 for index, paragraph in enumerate(page.pdf_paragraph):
                     policy.paragraph_pages[policy.pid(paragraph)] = page
                     policy.original_boxes[policy.pid(paragraph)] = copy.copy(paragraph.box)
+                    policy.source_texts[policy.pid(paragraph)] = paragraph.unicode or ""
                     locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
             from linguafloat.document_pipeline_invariants import check_page_invariants
             for page in docs.page:

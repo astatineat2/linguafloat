@@ -296,3 +296,113 @@ def test_v0306_article_history_joined_dates_and_iso_dates_match():
     # Wrong date MUST still fail validation
     bad_msg, _ = dq.assess("Received 12 September 2012", "收稿：2013-09-12")
     assert bad_msg != ""
+
+
+def test_v0307_spelled_out_one_and_zero_math_words():
+    from linguafloat import document_quantities as dq
+
+    # Both digit and Chinese numeral translations must pass
+    assert dq.assess("it would reduce to one when small", "当粒子很小时会简化为 1")[0] == ""
+    assert dq.assess("it would reduce to one when small", "当粒子很小时会简化为一")[0] == ""
+    assert dq.assess("intercept at zero concentration", "在 0 浓度处的截距")[0] == ""
+    assert dq.assess("intercept at zero concentration", "在零浓度处的截距")[0] == ""
+    # Unrelated "one of" must NOT swallow an invented digit 1
+    assert dq.assess("one of the samples was tested", "检测了 1 个样品中的 2 个")[0] != ""
+
+
+def test_v0307_defer_preserves_unchanged_non_cjk_without_untranslated_flag():
+    from types import SimpleNamespace
+    from babeldoc.format.pdf.document_il import Box
+    from linguafloat.document_layout import LayoutPolicy
+
+    policy = LayoutPolicy(SimpleNamespace(checkpoint=lambda: None))
+    page = SimpleNamespace(page_number=1)
+    p = SimpleNamespace(
+        box=Box(100, 500, 140, 505),
+        xobj_id=-1,
+        unicode="P. ovata Forssk.",
+        pdf_paragraph_composition=[],
+        scale=1,
+    )
+    sid = policy.pid(p)
+    policy.original_boxes[sid] = Box(100, 500, 140, 505)
+    policy.source_texts[sid] = "Xyl (72.17%), Ara (20.65%), Rha (2.28%)"
+    p.unicode = "Xyl (72.17%)、Ara (20.65%)、Rha (2.28%)"
+    policy.defer(None, p, page, [])
+    retained = policy.retained_regions[1]
+    assert len(retained) == 1
+    assert retained[0].get("kind") == "graphic_source"
+    assert retained[0].get("preserve_reason") == "unchanged_non_cjk"
+    assert retained[0].get("status") != "untranslated"
+
+    # A paragraph whose translation HAS Chinese must still be flagged untranslated if deferred
+    p2 = SimpleNamespace(
+        box=Box(100, 480, 140, 485),
+        xobj_id=-1,
+        unicode="剂量",
+        pdf_paragraph_composition=[],
+        scale=1,
+    )
+    sid2 = policy.pid(p2)
+    policy.original_boxes[sid2] = Box(100, 480, 140, 485)
+    policy.source_texts[sid2] = "Dosage"
+    policy.defer(None, p2, page, [])
+    assert policy.retained_regions[1][-1].get("status") == "untranslated"
+
+
+def test_v0307_expanded_boxes_includes_upward_micro_expansion():
+    from babeldoc.format.pdf.document_il import Box
+    from linguafloat.document_layout import expanded_boxes
+
+    # Horizontal table rule directly below box (y=708..709) blocks downward expansion
+    box = Box(100, 709.5, 130, 714.5)
+    obstacles = [(50, 708.0, 500, 709.2)]
+    candidates = list(expanded_boxes(box, obstacles, (0, 0, 595, 790)))
+    assert any(c.y2 > box.y2 for c in candidates), "Expected upward micro-expansion when downward is blocked by a rule"
+
+
+def test_v0307_round2_dates_vol_pp_and_atom_hyphens():
+    from linguafloat import document_quantities as dq
+
+    # 37_Qin: day-first without year ("14 August")
+    assert dq.assess("Received 14 August; accepted 23 December 2009.", "2009年8月14日收稿；2009年12月23日录用。")[0] == "" or dq.assess("Received 14 August; accepted 23 December 2009.", "8月14日收稿；2009年12月23日录用。")[0] == ""
+    assert dq.assess("Received 14 August; accepted 23 December 2009.", "8月14日收稿；2009年12月23日录用。")[0] == ""
+    # 28_Martens: VOL.284, pp.24673, September11, 2009
+    assert dq.assess(
+        "VOL.284, NO.37, pp.24673–24677, September11, 2009",
+        "第284卷，第37期，第24673–24677页，2009年9月11日",
+    )[0] == ""
+    # 09_Hu: May16, 2012 joined month+day
+    assert dq.assess("Received: May16, 2012 Revised: October25, 2012", "收稿：2012年5月16日 修订：2012年10月25日")[0] == ""
+    # 06_Yin: NMR atom-position identifiers H-2 / C-2 / O-3 must not be parsed as negative
+    assert dq.assess("signals corresponded to H-1, H-2, and C-3", "信号对应于H1、H2和C3")[0] == ""
+    assert dq.assess("x-2 = 0", "x+2 = 0")[0] != ""
+
+
+def test_v0307_round3_duplicate_badge_rect_still_detected_as_running_metadata():
+    import pymupdf as fitz
+    from linguafloat.document_structure import _running_metadata
+
+    doc = fitz.open()
+    for i in range(3):
+        p = doc.new_page(width=625.4, height=818.4)
+        y = 58.0 if i == 0 else 47.0
+        # Draw TWO identical green badge rects (like ACS J. Agric. Food Chem.)
+        for _ in range(2):
+            p.draw_rect(fitz.Rect(529.2, y, 570.0, y + 14.0), fill=(0.23, 0.47, 0.28), color=None)
+        p.insert_text((536.4, y + 10.0), "Article", fontsize=8.0, color=(1, 1, 1))
+    meta = _running_metadata(doc[0])
+    assert len(meta) == 1 and meta[0]["text"] == "Article"
+    doc.close()
+
+
+def test_v0307_round3_vancouver_and_suppl_paren_not_ref_label():
+    from linguafloat import document_references as dr
+
+    # "2):S187–91." wrapped from "(Suppl\n2):S187–91." must NOT be parsed as reference #2
+    assert dr._reference_number({"text": "2):S187–91."}) is None
+    assert dr._reference_number({"text": "49. Griffin I, Davila P."}) == 49
+    # PubMed/Vancouver semicolon publication formats
+    assert dr._bibliographic_publication("Trends Food Sci Technol 1998;9(8–9):328–35.") is True
+    assert dr._bibliographic_publication("EFSA Journal 2010;8(10):1809.") is True
+    assert dr._bibliographic_publication("J Nutr 1999;129(7 Suppl): 1407S–11S.") is True
