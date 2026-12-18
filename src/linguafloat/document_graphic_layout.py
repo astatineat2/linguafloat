@@ -443,6 +443,44 @@ def vertical_rule_grids(page, words, drawings=None):
     return result
 
 
+def _table_slices_prose(box, words):
+    """Reject pseudo-tables whose outer vertical borders cut through continuous text lines."""
+    y_rows = []
+    for edge in (box.x0, box.x1):
+        for word in words:
+            if word[3] <= box.y0 + 1 or word[1] >= box.y1 - 1:
+                continue
+            if word[0] < edge - 2.5 and word[2] > edge + 2.5:
+                y_rows.append(round((word[1] + word[3]) / 2, 1))
+    # Also catch clean word-gap cuts across continuous horizontal lines.
+    by_line = []
+    for word in sorted(
+        (w for w in words if w[3] > box.y0 + 1 and w[1] < box.y1 - 1),
+        key=lambda w: ((w[1] + w[3]) / 2, w[0]),
+    ):
+        cy = (word[1] + word[3]) / 2
+        h = max(word[3] - word[1], 1.0)
+        if by_line and abs(cy - by_line[-1][0]) <= max(3.0, h * 0.45):
+            by_line[-1][1].append(word)
+        else:
+            by_line.append([cy, [word]])
+    for cy, row_words in by_line:
+        row_words.sort(key=lambda w: w[0])
+        for left, right in zip(row_words, row_words[1:]):
+            gap = right[0] - left[2]
+            h = max(left[3] - left[1], right[3] - right[1], 1.0)
+            if gap > max(12.0, h * 1.8):
+                continue
+            for edge in (box.x0, box.x1):
+                if left[2] <= edge + 2.5 and right[0] >= edge - 2.5 and left[0] < edge - 6.0 and right[2] > edge + 6.0:
+                    y_rows.append(round(cy, 1))
+    distinct = []
+    for y in sorted(y_rows):
+        if not distinct or y - distinct[-1] > 4.0:
+            distinct.append(y)
+    return len(distinct) >= 2
+
+
 def native_table_regions(page):
     """Recover populated vector tables the area model omitted.
 
@@ -468,6 +506,8 @@ def native_table_regions(page):
                 box = expanded
         populated = sum(bool(text and text.strip()) for row in table.extract() for text in row)
         if table.row_count < 2 or populated < max(4, table.row_count*table.col_count*.5):
+            continue
+        if _table_slices_prose(box, words):
             continue
         result.append(dict(kind='table', box=list(box), coordinates='top-left',
                            confidence=1, evidence='native-table-rules'))

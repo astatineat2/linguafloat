@@ -11,7 +11,7 @@ SCHEMA = "graphics-v25-native-description"
 LABEL_SCHEMA = "series-and-axis-v4-label-completeness"
 AREA_SCHEMA = "graphic-areas-v5-caption-edges"
 # Area ownership changed: old body snapshots may already contain table prose.
-PROTECTION_SCHEMA = "graphics-v13-vertical-table"
+PROTECTION_SCHEMA = "graphics-v14-prose-table-guard"
 
 CONNECTIVES = frozenset("of in to at on by for and the a an or with without from".split())
 CHEMICAL_LOCANT = re.compile(
@@ -1098,7 +1098,7 @@ class GraphicAnalyzer:
         """
         import numpy as np
         import pymupdf as fitz
-        key = f"{AREA_SCHEMA}:vertical-table-v2:{digest}:{page.number}"
+        key = f"{AREA_SCHEMA}:vertical-table-v3:{digest}:{page.number}"
         cached = self.store.get(key) if self.store else None
         if cached:
             return json.loads(cached)
@@ -1112,11 +1112,17 @@ class GraphicAnalyzer:
         prediction = self.model.predict(rgb[:,:,::-1].copy(),imgsz=1024)[0]
         captions = []
         pattern = r"^\s*(?:(?:Box|Extended Data|Supplementary)\s+)?(Fig(?:ure)?\.?|Table)\s*\d+"
+        caption_delim = r"^\s*(?:(?:Box|Extended Data|Supplementary)\s+)?Fig(?:ure)?\.?\s*\d+\s*[|.:—–-]"
         for block in page.get_text('dict')['blocks']:
             for line in block.get('lines', []):
-                match = re.match(pattern, ''.join(s['text'] for s in line['spans']), re.I)
+                line_text = ''.join(s['text'] for s in line['spans'])
+                match = re.match(pattern, line_text, re.I)
                 if match:
-                    captions.append(('table' if match[1].lower() == 'table' else 'figure', fitz.Rect(line['bbox'])))
+                    captions.append((
+                        'table' if match[1].lower() == 'table' else 'figure',
+                        fitz.Rect(line['bbox']),
+                        bool(re.match(caption_delim, line_text, re.I)),
+                    ))
         areas = []
         for item in prediction.boxes:
             label = prediction.names[int(item.cls)]
@@ -1126,11 +1132,19 @@ class GraphicAnalyzer:
             box = fitz.Rect([float(v)/2 for v in item.xyxy]) & page.rect
             if box.is_empty:
                 continue
-            nearby = [(kind, caption) for kind, caption in captions
+            nearby = [(kind, caption) for kind, caption, _ in captions
                       if (min(caption.x1,box.x1)-max(caption.x0,box.x0) > box.width*.6
                           and -1 <= caption.y0-box.y1 <= 32) or
                          (kind=='figure' and abs(caption.x0-box.x0)<=8 and caption.width>box.width*.18
                           and -caption.height*.8<=caption.y0-box.y1<=12)]
+            if not nearby and label == 'figure':
+                # A figure box may overshoot downwards and swallow its own caption.
+                # Match formal figure captions in the lower half of the box and trim above them.
+                nearby = [(kind, caption) for kind, caption, has_delim in captions
+                          if kind == 'figure' and has_delim and caption.width >= 90
+                          and box.y0 + box.height * .4 <= caption.y0 < box.y1 - 2
+                          and caption.y1 <= box.y1 + 4
+                          and min(caption.x1, box.x1) - max(caption.x0, box.x0) > min(caption.width, box.width) * .5]
             nearby.sort(key=lambda entry:abs(entry[1].y0-box.y1))
             evidence = 'layout-model'
             if nearby:

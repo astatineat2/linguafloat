@@ -203,3 +203,96 @@ def test_v0305_identifier_hyphen_not_parsed_as_negative_and_keeps_real_negatives
     assert m_neg_deg == "", m_neg_deg
     m_neg_bad, _ = document_quantities.assess("stored at -20 °C", "气温20°C下储存")
     assert m_neg_bad != ""
+
+
+def test_v0306_table_slices_prose_rejects_pseudo_tables_and_keeps_real_tables():
+    import pymupdf as fitz
+    from linguafloat.document_graphic_layout import _table_slices_prose
+
+    # Pseudo-table whose left/right borders cut through two-column body prose
+    pseudo = fitz.Rect(117.2, 38.0, 480.5, 754.5)
+    sliced_words = [
+        (40.0, 585.0, 100.0, 595.0, "spatial", 0, 0, 0),
+        (103.0, 585.0, 155.0, 595.0, "confinement", 0, 0, 1),  # straddles x0=117.2
+        (40.0, 600.0, 112.0, 610.0, "optical", 0, 1, 0),
+        (120.0, 600.0, 170.0, 610.0, "coherent", 0, 1, 1),     # word-gap straddles x0=117.2
+    ]
+    assert _table_slices_prose(pseudo, sliced_words) is True
+
+    # Real table: all cell words lie cleanly inside [39.7, 294.8]
+    real_table = fitz.Rect(39.7, 65.9, 294.8, 285.2)
+    real_words = [
+        (42.5, 68.0, 82.0, 77.0, "Quantity", 0, 0, 0),
+        (120.0, 68.0, 155.0, 77.0, "Silicon", 0, 0, 1),
+        (200.0, 68.0, 240.0, 77.0, "Diamond", 0, 0, 2),
+        (260.0, 68.0, 290.0, 77.0, "Units", 0, 0, 3),
+        # Neighboring right-column prose separated by a wide gutter (>11pt)
+        (306.1, 68.0, 360.0, 77.0, "absorption", 1, 0, 0),
+    ]
+    assert _table_slices_prose(real_table, real_words) is False
+
+
+def test_v0306_discover_areas_trims_figure_box_that_swallowed_caption():
+    import types
+    import pymupdf as fitz
+    from linguafloat.document_graphics import GraphicAnalyzer
+
+    class _Box:
+        def __init__(self, xyxy, cls=3, conf=0.769):
+            self.xyxy = xyxy
+            self.cls = cls
+            self.conf = conf
+
+    class _Pred:
+        names = {3: "figure"}
+
+        def __init__(self, boxes):
+            self.boxes = boxes
+
+    class _FakeModel:
+        def predict(self, img, imgsz=1024):
+            # Scale=2 coordinates matching [113.4, 49.8, 487.2, 564.7]
+            return [_Pred([_Box([226.8, 99.6, 974.4, 1129.4], cls=3, conf=0.769)])]
+
+    class _Ctrl:
+        def checkpoint(self):
+            pass
+
+    doc = fitz.open()
+    page = doc.new_page(width=595.3, height=790.9)
+    # Draw figure area content and an embedded Fig. 1 | caption starting at y=459.5
+    page.insert_text((140, 100), "Diamond or silicon crystal", fontsize=9)
+    page.insert_text(
+        (39.7, 468.0),
+        "Fig. 1 | Generation and detection of valley-polarized electrons",
+        fontsize=8.5,
+    )
+    ga = GraphicAnalyzer(store=None, control=_Ctrl(), emit=lambda *a, **k: None)
+    ga.model = _FakeModel()
+    areas = ga.discover_areas(page, "digest-test")
+    assert len(areas) == 1
+    assert areas[0]["kind"] == "figure"
+    assert areas[0]["evidence"] == "layout-model+native-caption"
+    # Box bottom must be trimmed cleanly above the Fig. 1 caption
+    assert areas[0]["box"][3] < 462.0
+    doc.close()
+
+
+def test_v0306_article_history_joined_dates_and_iso_dates_match():
+    from linguafloat import document_quantities as dq
+
+    cases = [
+        ("Received 12 September 2012Accepted 8 April 2013", "收稿：2012年9月12日 录用：2013年4月8日"),
+        ("Received:May 16, 2012Revised: October 25, 2012", "收稿：2012年5月16日 修订：2012年10月25日"),
+        ("Available online 12 November 20212590-1575/©", "2021年11月12日在线发表 2590-1575/©"),
+        ("Received 31st July 2017, Accepted 28th October 2017", "收稿：2017-07-31，录用：2017-10-28"),
+        ("Received 31stJuly 2017, Accepted 28th October 2017", "收稿日期：2017年7月31日，录用日期：2017年10月28日"),
+        ("available in January, 2010.", "将于2010年1月出版。"),
+    ]
+    for src, cand in cases:
+        msg, _ = dq.assess(src, cand)
+        assert msg == "", f"{src!r} vs {cand!r} -> {msg!r}"
+
+    # Wrong date MUST still fail validation
+    bad_msg, _ = dq.assess("Received 12 September 2012", "收稿：2013-09-12")
+    assert bad_msg != ""

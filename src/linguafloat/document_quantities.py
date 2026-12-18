@@ -22,17 +22,23 @@ MONTH_NAMES = '|'.join(sorted(MONTH_NUMBER, key=len, reverse=True))
 MONTH = rf'(?:{MONTH_NAMES})\.?'
 DAY = r'[0-9]{1,2}'
 ORDINAL = r'(?:st|nd|rd|th)?'
-YEAR = r'[0-9]{4}(?![A-Za-z0-9_]|[.,]\d)'
+YEAR = (
+    r'(?:(?:19|20)[0-9]{2}(?-i:(?![a-z0-9_]|[A-Z](?![a-z])|[.,]\d))'
+    r'|(?:19|20)[0-9]{2}(?=\d{4}-\d{3}[\dX])'
+    r'|[0-9]{4}(?![A-Za-z0-9_]|[.,]\d))'
+)
 DATE = re.compile(
-    rf'(?<![A-Za-z0-9_.])(?P<day_first>{DAY}){ORDINAL}\s+(?P<month_after>{MONTH})\s+(?P<year_after>{YEAR})'
+    rf'(?<![A-Za-z0-9_.])(?P<day_first>{DAY})(?:(?:st|nd|rd|th)\s*|\s+|(?-i:(?=[A-Z])))(?P<month_after>{MONTH})\s*(?P<year_after>{YEAR})'
     rf'|(?<![A-Za-z0-9_])(?P<month_first>{MONTH})\s+(?P<day_after>{DAY}){ORDINAL}(?:\s*[,\uff0c]\s*|\s+)(?P<year_last>{YEAR})'
-    rf'|(?<![A-Za-z0-9_])(?P<month_only>{MONTH})\s+(?P<year_only>{YEAR})'
+    rf'|(?<![A-Za-z0-9_])(?P<month_only>{MONTH})(?:\s*[,\uff0c]\s*|\s+)(?P<year_only>{YEAR})'
     r'|(?<!\d)(?P<year_zh>\d{4})\s*\u5e74\s*(?P<month_zh>\d{1,2})\s*\u6708'
-    r'(?:\s*(?P<day_zh>\d{1,2})\s*[\u65e5\u53f7])?', re.I)
+    r'(?:\s*(?P<day_zh>\d{1,2})\s*[\u65e5\u53f7])?'
+    r'|(?<!\d)(?P<year_iso>(?:19|20)\d{2})[-/](?P<month_iso>0?[1-9]|1[0-2])[-/](?P<day_iso>0?[1-9]|[12]\d|3[01])(?!\d)', re.I)
 MONTH_DAY = re.compile(rf'\b({MONTH})\s+({DAY})\b(?![.,]\d|\s+\d)', re.I)
 TITLE_MONTH = '|'.join(name.title() for name in sorted(MONTH_NUMBER, key=len, reverse=True))
-JOINED_DATE = re.compile(rf'(?i:\b(?:as\s+of|up\s+to|prior\s+to|starting\s+on|week\s+ending))'
-                         rf'(?=(?:{TITLE_MONTH})\.?\s+(?:{YEAR}|{DAY}{ORDINAL},?\s+{YEAR})|(?i:{DAY}{ORDINAL}\s+{MONTH}\s+{YEAR}))')
+JOINED_DATE = re.compile(
+    rf'(?i:\b(?:as\s+of|up\s+to|prior\s+to|starting\s+on|week\s+ending|received|revised|accepted|published|available\s+online):?)'
+    rf'(?=(?:{TITLE_MONTH})\.?\s+(?:{YEAR}|{DAY}{ORDINAL},?\s+{YEAR})|(?i:{DAY}{ORDINAL}\s+{MONTH}\s+{YEAR}))')
 MONTH_RANGE_EN = re.compile(
     rf'(?<![A-Za-z0-9_])(?P<m1>{MONTH})(?:\s*[-–—−~]\s*|\s+(?:to|through)\s+)(?P<m2>{MONTH})'
     rf'(?:(?:\s*[,\uff0c]\s*|\s+)(?P<year>{YEAR}))?(?![A-Za-z0-9_])', re.I)
@@ -53,6 +59,8 @@ def _calendar_date(match, text):
     if match['year_zh']:
         y, m = map(int, (match['year_zh'], match['month_zh']))
         d = int(match['day_zh']) if match['day_zh'] else None
+    elif match['year_iso']:
+        y, m, d = map(int, (match['year_iso'], match['month_iso'], match['day_iso']))
     else:
         name = match['month_after'] or match['month_first'] or match['month_only']
         if match['month_only'] and (
