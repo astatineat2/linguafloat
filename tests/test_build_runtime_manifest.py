@@ -38,6 +38,7 @@ def test_discover_worker_modules_captures_recent_and_core_modules():
         "document_formula_index",
         "document_outline_copy",
         "document_glyph_patch",
+        "document_engine",
         "latex_project",
         "latex_manuscript",
     ):
@@ -55,19 +56,17 @@ def test_audit_environment_against_lock_catches_mismatch_normalization_and_missi
     lock = tmp_path / "document-requirements.lock.txt"
     lock.write_text(
         "# core pins\n"
-        "BabelDOC==0.6.2  # inline comment\n"
-        "pdf2zh_next==2.9.0; sys_platform == 'win32'\n"
+        "BabelDOC==0.6.4  # inline comment\n"
         "PyMuPDF==1.25.2\n"
-        "rapidocr==3.9.2\n",
+        "rapidocr==3.10.1\n",
         encoding="utf-8",
     )
 
     errors, warnings = mod.audit_environment_against_lock(
         {
             "babeldoc": "0.6.3",
-            "pdf2zh-next": "2.9.0",
             "pymupdf": "1.25.2",
-            "rapidocr": "3.9.2",
+            "rapidocr": "3.10.1",
             "onnxruntime": "1.30.0",
             "ruff": "0.16.10",
             "opencv_python": "5.0.0.93",
@@ -77,7 +76,6 @@ def test_audit_environment_against_lock_catches_mismatch_normalization_and_missi
     )
     assert any("BabelDOC" in err and "0.6.3" in err for err in errors)
     assert any("onnxruntime" in err and "missing from lockfile" in err for err in errors)
-    assert not any("pdf2zh-next" in err for err in errors)
     assert any("ruff" in warn for warn in warnings)
     assert any("duplicate OpenCV" in warn for warn in warnings)
 

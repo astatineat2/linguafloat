@@ -12,7 +12,7 @@ def main():
     destination = ROOT / "source-materials"
     lock = json.loads((destination / "source-lock.json").read_text(encoding="utf-8"))
     fetched = []
-    for name, version in (("babeldoc", "0.6.2"), ("pdf2zh-next", "2.9.0"), ("PyMuPDF", "1.25.2")):
+    for name, version in (("babeldoc", "0.6.4"), ("PyMuPDF", "1.25.2")):
         with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=30) as response:
             info = json.load(response)
         source = next(item for item in info["urls"] if item["packagetype"] == "sdist")

@@ -397,7 +397,7 @@ def main():
                 import onnxruntime
                 if job.pdf_mode == "layout":
                     import scipy
-                    import pdf2zh_next.high_level
+                    import babeldoc.format.pdf.high_level
                 emit({"type": "measurement", "name": "文档引擎导入", "seconds": active_clock(control) - started})
 
             def commands():

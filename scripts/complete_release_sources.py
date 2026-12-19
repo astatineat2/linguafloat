@@ -126,7 +126,7 @@ def process(value):
 
 def main():
     lock = json.loads((DEST / "source-lock.json").read_text(encoding="utf-8"))
-    wanted = [("BabelDOC", "0.6.2"), ("pdf2zh-next", "2.9.0"), ("PyMuPDF", "1.25.2"),
+    wanted = [("BabelDOC", "0.6.4"), ("PyMuPDF", "1.25.2"),
               ("pynput", "1.8.2"), ("Levenshtein", "0.27.5"), ("marisa-trie", "1.4.1"),
               ("orjson", "3.13.0"), ("certifi", "2026.7.22"), ("tqdm", "4.70.1"),
               ("antlr4-python3-runtime", "4.9.3"), ("ffmpy", "1.0.0"),
@@ -138,8 +138,8 @@ def main():
          "url": "https://codeload.github.com/google/flatbuffers/tar.gz/refs/tags/v25.12.19", "sha256": None},
         {"component": "MuPDF", "version": "1.25.2", "file": "mupdf-1.25.2-source.tar.gz",
          "url": "https://mupdf.com/downloads/archive/mupdf-1.25.2-source.tar.gz", "sha256": None},
-        {"component": "RapidOCR", "version": "3.9.2", "file": "RapidOCR-3.9.2.tar.gz",
-         "url": "https://codeload.github.com/RapidAI/RapidOCR/tar.gz/refs/tags/v3.9.2", "sha256": None}
+        {"component": "RapidOCR", "version": "3.10.1", "file": "RapidOCR-3.10.1.tar.gz",
+         "url": "https://codeload.github.com/RapidAI/RapidOCR/tar.gz/refs/tags/v3.10.1", "sha256": None}
     ])
     with ThreadPoolExecutor(max_workers=4) as pool:
         tasks = [pool.submit(pypi_source, *item) for item in wanted]

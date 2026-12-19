@@ -781,8 +781,9 @@ class LayoutPolicy:
         # restoring native glyphs preserves exact fidelity rather than an error.
         _punct = str.maketrans("，、；：（）【】。／", ",,;:()[]./")
         def _norm(s):
-            t = re.sub(r"<style\b[^>]*>|</style\s*>", "", s or "").translate(_punct)
-            return re.sub(r"\s*([,;:()\[\]./↓↑→←&])\s*", r"\1", re.sub(r"\s+", " ", t)).strip()
+            t = re.sub(r"<style\b[^>]*>|</style\s*>", "", s or "")
+            t = re.sub(r"\{[vV]\d+\}|[《》↓↑→←]", " ", t).translate(_punct)
+            return re.sub(r"\s*([,;:()\[\]./&])\s*", r"\1", re.sub(r"\s+", " ", t)).strip()
         cand_norm = _norm(paragraph.unicode)
         src_norm = _norm(self.source_texts.get(sid, ""))
         if cand_norm and src_norm and cand_norm == src_norm and not re.search(r"[\u3400-\u9fff]", cand_norm):
@@ -1359,3 +1360,8 @@ class LayoutPolicy:
         if getattr(self, "_patch_tx", None) is not None:
             self._patch_tx.restore()
             self._patch_tx = None
+        for attr in ("source_characters", "source_lines", "source_words", "source_subscripts",
+                     "source_structures", "caption_words", "native_blocks"):
+            mapping = getattr(self, attr, None)
+            if isinstance(mapping, dict):
+                mapping.clear()

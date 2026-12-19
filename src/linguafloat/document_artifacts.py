@@ -57,13 +57,13 @@ def _decoder(kind):
 
 class LayoutSnapshot:
     def __init__(self, directory, job, pages, policy_key=""):
-        from importlib.metadata import version
         from linguafloat.document_context import POLICY
+        from linguafloat.document_engine import engine_runtime_versions
         with open(job.source, "rb") as handle:
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
         scope = dict(schema=1, source=digest, pages=pages, target=job.target, language=job.source_language,
                      provider={k: job.provider.get(k) for k in ("id", "base_url", "model", "api_mode")},
-                     versions={name: version(name) for name in ("babeldoc", "pdf2zh-next", "pymupdf", "xsdata")},
+                     versions=engine_runtime_versions(),
                      translation_policy=POLICY + "-subscript-v1-no-glossary-no-table")
         from linguafloat.api_compat import request_options
         options = request_options(job.provider)

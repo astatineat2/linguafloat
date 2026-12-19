@@ -51,7 +51,6 @@ GUI_ONLY_MODULES = frozenset({
 
 CORE_PINNED_PACKAGES = (
     "BabelDOC",
-    "pdf2zh-next",
     "PyMuPDF",
     "rapidocr",
     "onnxruntime",

@@ -712,44 +712,15 @@ def translate_layout_pdf(job, translator, output, emit):
 
 
 def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False):
+    import gc
     translator.location = "PDF 保留版式引擎（无法可靠定位原始页码）"
-    # Upstream internal adapters are isolated here and only used with tested versions.
-    if version("pdf2zh-next") != "2.9.0" or version("babeldoc") != "0.6.2":
-        raise DocumentError("版式引擎版本不匹配，请使用配套文档运行环境。")
-    import pdf2zh_next.high_level as engine
+    # Upstream internal adapters are isolated in document_engine and verified before use.
+    from linguafloat.document_engine import build_babeldoc_config, verify_babeldoc_contract
+    babeldoc_version = verify_babeldoc_contract()
     from babeldoc.format.pdf import high_level as babel
     from babeldoc.progress_monitor import ProgressMonitor
     from babeldoc.format.pdf.document_il.backend.pdf_creater import PDFCreater
-    from pdf2zh_next.config.model import SettingsModel
-    from pdf2zh_next.translator.base_translator import BaseTranslator
     from linguafloat.document_layout import LayoutPolicy
-
-    class Adapter(BaseTranslator):
-        name = "linguafloat"
-
-        def __init__(self, settings):
-            # Never use the engine's shared cache or its unbounded retries.
-            self.lang_in, self.lang_out = settings.translation.lang_in, settings.translation.lang_out
-            self.model = job.provider["model"]
-            self.translate_call_count = self.translate_cache_call_count = 0
-
-        def translate(self, text, ignore_cache=False, rate_limit_params=None):
-            return self.do_translate(text, rate_limit_params)
-
-        def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
-            return self.do_llm_translate(text, rate_limit_params)
-
-        def do_translate(self, text, rate_limit_params=None):
-            return translator.request(self.prompt(text))
-
-        def do_llm_translate(self, text, rate_limit_params=None):
-            if not text:
-                return text
-            is_batch = bool(
-                getattr(policy.active, "batch", False)
-                and len(getattr(policy.active, "paragraphs", ())) > 1
-            )
-            return translator.request([{"role": "user", "content": text}], adaptive=is_batch)
 
     with open_document(job.source) as document:
         all_pages = selected_pages(job.pages, len(document), job.trial)
@@ -811,7 +782,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                          any(entries for _, entries in policy.scientific.references.values()) else '')
     from linguafloat.document_policy_key import build_layout_policy_key
     policy_key = build_layout_policy_key(
-        babeldoc_version=version("BabelDOC"),
+        babeldoc_version=babeldoc_version,
         settings={
             "skip_references": bool(job.skip_references),
             "contents_pages": bool(policy.contents_pages),
@@ -822,19 +793,6 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         extra_tags=(symbol_key, isolated_refs_key, graphic_key),
     )
     snapshot = LayoutSnapshot(translator.store.path.parent, job, pages, policy_key=policy_key)
-    settings = SettingsModel.model_validate({
-        "translation": {"lang_in": "zh" if job.source_language == "zh-Hans" else job.source_language,
-                        "lang_out": "zh" if job.target == "zh-Hans" else job.target,
-                        "output": str(output), "qps": 1, "pool_max_workers": translator.gate.maximum,
-                        "no_auto_extract_glossary": True, "ignore_cache": True},
-        "pdf": {"pages": ",".join(str(p + 1) for p in pages), "no_mono": False,
-                "no_dual": True, "watermark_output_mode": "no_watermark",
-                "translate_table_text": False, "use_alternating_pages_dual": job.bilingual_layout == "alternating",
-                "only_include_translated_page": False},
-        "translate_engine_settings": {"translate_engine_type": "OpenAI", "openai_api_key": "local-adapter",
-                                      "openai_model": job.provider["model"]}})
-    settings.validate_settings()
-    adapter = Adapter(settings)
     # Some engine stages recover from translation errors by retaining source text.
     # Record transport failures so such a document cannot be reported as successful.
     failures = []
@@ -864,16 +822,10 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
             raise
 
     translator.request = guarded_request
-    original, original_term = engine.get_translator, engine.get_term_translator
     emit({"type": "progress", "stage": "解析中", "value": None, "message": "加载 PDF 版式模型和字体（首次可能需要下载）"})
-    try:
-        engine.get_translator = lambda settings: adapter
-        engine.get_term_translator = lambda settings: adapter
-        started = active_clock(translator.control)
-        config = engine.create_babeldoc_config(settings, Path(job.source))
-        emit({"type": "measurement", "name": "版式引擎配置及资源初始化", "seconds": active_clock(translator.control) - started})
-    finally:
-        engine.get_translator, engine.get_term_translator = original, original_term
+    started = active_clock(translator.control)
+    config = build_babeldoc_config(job=job, translator=translator, policy=policy, output=output, pages=pages)
+    emit({"type": "measurement", "name": "版式引擎配置及资源初始化", "seconds": active_clock(translator.control) - started})
 
     def progress(**event):
         if event["type"].startswith("progress"):
@@ -908,6 +860,8 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         path = getattr(final, "no_watermark_mono_pdf_path", None) or getattr(final, "mono_pdf_path", None)
         if not path or not Path(path).is_file():
             raise DocumentError("PDF 引擎未生成完整译文。")
+        # Release BabelDOC IL trees before PyMuPDF assembles large bilingual PDFs.
+        gc.collect()
         emit({"type": "progress", "stage": "保存中", "stage_key": "assemble", "value": None, "message": "逐页恢复原文并生成输出"})
         return assemble_layout_pdf(job, all_pages, path, output, policy.continuation_indices,
                                    translator.control, policy.margin_references, policy.continuation_layout,
@@ -1084,18 +1038,22 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         return pdf
 
     from babeldoc.format.pdf.document_il.backend import pdf_creater as cmap_backend
+    from linguafloat.document_babeldoc_patch import BabelDocPatchTransaction
     from linguafloat.document_fonts import keep_mapped_spaces
     original_make_cmap = cmap_backend.make_tounicode
-    cmap_backend.make_tounicode = keep_mapped_spaces(original_make_cmap)
-    PDFCreater.save_pdf_with_timeout = staticmethod(save)
-    PDFCreater.subset_fonts_in_subprocess = staticmethod(subset)
-    PDFCreater.render_paragraph_to_char = render
-    PDFCreater.create_render_units_for_page = render_page
-    babel._do_translate_single = single
-    babel.fix_media_box = remember_boxes
+    pdf_tx = (
+        BabelDocPatchTransaction()
+        .add(cmap_backend, "make_tounicode", keep_mapped_spaces(original_make_cmap))
+        .add(PDFCreater, "save_pdf_with_timeout", staticmethod(save))
+        .add(PDFCreater, "subset_fonts_in_subprocess", staticmethod(subset))
+        .add(PDFCreater, "render_paragraph_to_char", render)
+        .add(PDFCreater, "create_render_units_for_page", render_page)
+        .add(babel, "_do_translate_single", single)
+        .add(babel, "fix_media_box", remember_boxes)
+    )
     try:
         from linguafloat.document_fonts import BabelDOCFontPolicy
-        with BabelDOCFontPolicy(job.chinese_font, job.latin_font) as fonts:
+        with pdf_tx, BabelDOCFontPolicy(job.chinese_font, job.latin_font) as fonts:
             from linguafloat.document_formula_boundaries import formula_boundaries
             from linguafloat.document_formula_index import indexed_formula_shapes
             from linguafloat.document_form_clip import visible_form_characters
@@ -1118,13 +1076,6 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         (output / "layout-report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
         return paths, list(dict.fromkeys(policy.warnings))
     finally:
-        cmap_backend.make_tounicode = original_make_cmap
-        PDFCreater.save_pdf_with_timeout = staticmethod(original_save)
-        PDFCreater.subset_fonts_in_subprocess = staticmethod(original_subset)
-        PDFCreater.render_paragraph_to_char = original_render
-        PDFCreater.create_render_units_for_page = original_page_render
-        babel._do_translate_single = original_single
-        babel.fix_media_box = original_boxes
         translator.request = original_request
 
 

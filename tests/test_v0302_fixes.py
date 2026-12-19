@@ -64,9 +64,11 @@ def test_f3_inline_note_inside_numbered_references_bridged():
 
 
 def test_f4_batch_llm_translate_enables_adaptive_timeout_split():
-    src = inspect.getsource(document_pdf._translate_layout_pdf)
-    assert "adaptive=is_batch" in src
-    assert "kwargs.get(\"adaptive\") and isinstance(exc, DocumentRequestError) and exc.timeout" in src
+    from linguafloat import document_engine
+    engine_src = inspect.getsource(document_engine.create_babel_translator)
+    pdf_src = inspect.getsource(document_pdf._translate_layout_pdf)
+    assert "adaptive=is_batch" in engine_src
+    assert "kwargs.get(\"adaptive\") and isinstance(exc, DocumentRequestError) and exc.timeout" in pdf_src
 
 
 def test_f5_show_source_region_direct_clip_fallback_preserves_glyphs():
