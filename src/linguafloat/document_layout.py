@@ -1077,10 +1077,23 @@ class LayoutPolicy:
         self.warnings.append(f"原始第 {page.page_number + 1} 页：小区域无法安全容纳标记 {marker}，"
                              f"对应编号及原文位置已列入右侧引用栏，完整译文保存在{destination}。")
 
+    def release_chunk_memory(self, chunk_pages):
+        """Free per-chunk IL/grid caches after a chunk PDF has been written to disk."""
+        for number in chunk_pages:
+            self._page_static_grids.pop(number, None)
+            self.continuations.pop(number, None)
+            if isinstance(self.source_characters, dict):
+                self.source_characters.pop(number, None)
+
     def append_continuations(self, pdf, config):
-        if self.continuation_indices:
+        pending = [
+            (number, fragments)
+            for number, fragments in sorted(self.continuations.items())
+            if number not in self.continuation_indices
+        ]
+        if not pending:
             return
-        for number, fragments in sorted(self.continuations.items()):
+        for number, fragments in pending:
             for index, fragment in enumerate(fragments):
                 self.control.checkpoint()
                 # Copy font/resource dictionaries, then replace the entire content

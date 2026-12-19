@@ -354,8 +354,26 @@ def _author_year_citations(lines):
     return _aligned_author_entries(lines) or confirmed
 
 
-def _author_year_right_top(lines, split, left_anchors):
+def _scanned_bibliographic_rows(rows):
+    return [
+        r for r in rows
+        if r.get("horizontal") and r.get("confidence", 0) >= .95
+        and _bibliographic_entry(r["text"].strip())
+    ]
+
+
+def _author_year_right_top(lines, split, left_anchors, *, scanned=False):
     right = [r for r in lines if r["box"][0] >= split]
+    if scanned:
+        citations = _scanned_bibliographic_rows(right)
+        if len(citations) < 2:
+            return None
+        first_y = citations[0]["box"][1]
+        # Include any immediate continuation lines from the bottom of the left column
+        # sitting right above the first right-column entry (below running header band).
+        prefix = [r for r in right if r["box"][1] < first_y and r["box"][1] > 60
+                  and first_y - r["box"][3] <= 32]
+        return prefix[0]["box"][1] if prefix else first_y
     citations = _author_year_citations(right)
     if len(citations) < 2:
         return None
@@ -1047,6 +1065,38 @@ _SCAN_REF_CUE = re.compile(
     r"[\s:.\-—]*$",
     re.I,
 )
+_OCR_CONFUSABLES = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "6": "g", "8": "b", "|": "i", "!": "i",
+})
+_SCAN_SECTION_PREFIX = re.compile(r"^(?:[IVXLCDM\d]+[.)]?\s+)")
+_SCAN_HEADING_TARGETS = ("references", "bibliography", "workscited", "literaturecited")
+_SCAN_TAIL_YEAR_LINE = re.compile(r"(?:\(\s*(?:19|20)\d{2}[a-z]?\s*\)|,\s*(?:19|20)\d{2}[a-z]?[,.\s])")
+
+
+def _bounded_edit_distance(a: str, b: str, limit: int = 2) -> int:
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i] + [limit + 1] * len(b)
+        row_min = i
+        lo = max(1, i - limit)
+        hi = min(len(b), i + limit)
+        for j in range(lo, hi + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > limit:
+            return limit + 1
+        prev = curr
+    return prev[-1]
+
+
+_SCAN_PROSE_LEADERS = frozenset({
+    "a", "an", "the", "and", "or", "of", "in", "to", "for", "with", "by", "from", "as", "set", "this", "that",
+})
 
 
 def _has_scan_reference_cue(text):
@@ -1058,6 +1108,27 @@ def _has_scan_reference_cue(text):
             continue
         if is_heading(line) or _SCAN_REF_CUE.fullmatch(line):
             return True
+        words = line.split()
+        if len(line) <= 42 and len(words) <= 4:
+            if words[0].lower().strip("([\"'") in _SCAN_PROSE_LEADERS:
+                continue
+            stripped = _SCAN_SECTION_PREFIX.sub("", line).lower().translate(_OCR_CONFUSABLES)
+            compact = re.sub(r"[^a-z]", "", stripped)
+            if 7 <= len(compact) <= 20 and compact != "reference":
+                if any(_bounded_edit_distance(compact, target, 2) <= 2 for target in _SCAN_HEADING_TARGETS):
+                    return True
+    return False
+
+
+def _has_scan_citation_density(text, *, min_lines: int = 6) -> bool:
+    if not text or not text.strip():
+        return False
+    hits = 0
+    for raw in text.splitlines():
+        if _SCAN_TAIL_YEAR_LINE.search(raw):
+            hits += 1
+            if hits >= min_lines:
+                return True
     return False
 
 
@@ -1090,11 +1161,14 @@ def _pdf_start(source, control, emit):
         rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
         return layout_model.predict(rgb[:, :, ::-1].copy(), imgsz=1024)[0]
 
-    for number, page in enumerate(source):
+    skipped_scan_tail = []
+    tail_floor = int(len(source) * 0.65) if len(source) >= 6 else len(source)
+
+    def _inspect_page(number, page, *, force_ocr=False):
         control.checkpoint()
         cropped = bool(page.cropbox.x0 or page.cropbox.y0)
         if not _unrotated_reference_frame(page):
-            continue
+            return None
         if cropped:
             from linguafloat.document_source_fidelity import cropped_bibliography
             verified=cropped_bibliography(page)
@@ -1103,22 +1177,24 @@ def _pdf_start(source, control, emit):
         has_hidden = has_scanned_text_layer(page)
         scanned = has_hidden or needs_page_ocr(page, text)
         if cropped and scanned:
-            continue
+            return None
         if scanned:
             # Searchable scans already carry a hidden OCR layer; avoid running
             # full-page RapidOCR on dozens of body pages that contain no
             # reference-heading cue. Candidate pages are still verified via OCR.
-            if has_hidden and text.strip() and not _has_scan_reference_cue(text):
-                continue
+            if not force_ocr and has_hidden and text.strip() and not _has_scan_reference_cue(text):
+                if number >= tail_floor and _has_scan_citation_density(text):
+                    skipped_scan_tail.append((number, page))
+                return None
             lines = _reference_ocr(ocr, page, len(source), emit)
         else:
             lines = _digital_lines(page)
         lines.sort(key=lambda line: (line["box"][1], line["box"][0]))
         if any(re.fullmatch(r"(?:table of )?contents|目录|目\s+录", row["text"].strip(), re.I)
                and row["box"][1] < page.rect.height * .25 for row in lines):
-            continue
+            return None
         if sum(bool(re.search(r"(?:\.{3,}|…{2,}|·{3,})\s*\d+\s*$", row["text"])) for row in lines) >= 2:
-            continue  # Contents pages can contain a References entry.
+            return None  # Contents pages can contain a References entry.
         if not scanned and (columns := headed_numbered_columns(page, lines)):
             return columns
         for line in lines:
@@ -1149,9 +1225,7 @@ def _pdf_start(source, control, emit):
             following_rows = [r for r in lines if r["box"][1] > top + 2
                               and (line["box"][0] < middle < line["box"][2]
                                    or (r["box"][0] >= middle) == (line["box"][0] >= middle))]
-            author_citations = _author_year_citations(following_rows) if not scanned else [
-                r for r in following_rows if r.get('horizontal') and r.get('confidence', 0) >= .95
-                and _bibliographic_entry(r['text'].strip())]
+            author_citations = _author_year_citations(following_rows) if not scanned else _scanned_bibliographic_rows(following_rows)
             evidence_rows = following_rows if scanned else _join_numbered_publication_lines(following_rows, None)
             following = _citation_lines(evidence_rows if scanned else _citation_rows_without_folio(evidence_rows, page))
             numbered = _numbered_citation_evidence(following)
@@ -1225,7 +1299,7 @@ def _pdf_start(source, control, emit):
                 split = _reference_column_split(column_lines, page)
                 if split is None:
                     continue
-                right_top = joined_top if joined_top is not None else _author_year_right_top(column_lines, split, author_citations)
+                right_top = joined_top if joined_top is not None else _author_year_right_top(column_lines, split, author_citations, scanned=scanned)
                 column = "both" if right_top is not None else "left"
                 boxes = [[0, top, split, page.rect.height]]
                 if right_top is not None:
@@ -1283,6 +1357,18 @@ def _pdf_start(source, control, emit):
                 boundary = _untitled_numbered_boundary(page, number, candidate, predict(page, number))
                 if boundary:
                     return boundary
+        return None
+
+    for number, page in enumerate(source):
+        found = _inspect_page(number, page, force_ocr=False)
+        if found is not None:
+            return found
+    # Fallback for severely degraded hidden OCR layers where the heading word
+    # itself was mangled or dropped: verify high-citation-density tail pages via OCR.
+    for number, page in skipped_scan_tail:
+        found = _inspect_page(number, page, force_ocr=True)
+        if found is not None:
+            return found
     return None
 
 
@@ -1477,7 +1563,7 @@ def _join_numbered_publication_lines(lines, split):
     return result
 
 
-def _reference_continues(lines, last_number, split=None, *, author_year=False, page=None):
+def _reference_continues(lines, last_number, split=None, *, author_year=False, page=None, scanned=False):
     numbers = [n for row in lines if (n := _reference_number(row)) is not None]
     # Wrapped DOI suffixes such as "10.1016/..." are not numbered entries in
     # an independently confirmed author-year bibliography.
@@ -1518,6 +1604,11 @@ def _reference_continues(lines, last_number, split=None, *, author_year=False, p
                    uri.startswith(r['text'].strip()) for r in first if r['text'].strip()) for link in page.get_links())
     columns = [lines] if split is None else [[r for r in lines if r["box"][0] < split],
                                             [r for r in lines if r["box"][0] >= split]]
+    if scanned:
+        # OCR lines do not carry font size metadata (size == 0); mirror _pdf_start's
+        # high-confidence bibliographic entry gate across populated columns.
+        populated = [col for col in columns if len(col) >= 2] or [lines]
+        return all(len(_scanned_bibliographic_rows(col)) >= 2 for col in populated)
     return all(len(_author_year_citations(column)) >= 2 for column in columns)
 
 
@@ -1625,7 +1716,7 @@ def pdf_boundary(source, control, emit):
             prefix = lines[:lines.index(end)]
         if number > boundary["page"] and (not end or any(_reference_number(r) is not None for r in prefix)) and not _reference_continues(
                 prefix, last_number, split, author_year=boundary.get("evidence") == "headed-author-year-citations",
-                page=None if scanned else page):
+                page=None if scanned else page, scanned=scanned):
             boundary["uncertain_end"] = dict(page=number, reason="unconfirmed-reference-continuation")
             emit({"type": "progress", "stage": "解析中", "value": None,
                   "message": f"第 {number + 1} 页未确认参考文献续页，不将后续正文自动纳入保护范围。"})

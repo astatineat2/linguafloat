@@ -5,7 +5,9 @@ import html
 import io
 import hashlib
 import json
+import os
 import re
+import shutil
 import threading
 from importlib.metadata import version
 from pathlib import Path
@@ -14,6 +16,63 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from linguafloat.document_core import DocumentError, selected_pages
 from linguafloat.document_metrics import active_clock
 from linguafloat.document_references import reference_after_end, reference_boxes, reference_page_only
+
+
+def chunk_page_numbers(pages: list[int], *, chunk_size: int = 20, threshold: int = 30) -> list[list[int]]:
+    """Split long PDF page lists into bounded chunks while keeping short docs single-pass."""
+    if not pages or chunk_size <= 0 or len(pages) <= threshold:
+        return [list(pages)]
+    return [list(pages[i:i + chunk_size]) for i in range(0, len(pages), chunk_size)]
+
+
+def merge_chunk_rendered_pdfs(
+    source_path: Path,
+    chunk_outputs: list[tuple[list[int], Path]],
+    output_path: Path,
+    continuation_indices: dict[int, list[int]],
+    control=None,
+) -> Path:
+    """Merge per-chunk BabelDOC mono PDFs while preserving exact 0-based page numbers and remapping continuations."""
+    import pymupdf as fitz
+
+    owner_map: dict[int, int] = {}
+    for chunk_idx, (chunk_pages, _) in enumerate(chunk_outputs):
+        for page_no in chunk_pages:
+            owner_map[page_no] = chunk_idx
+
+    chunk_docs = [fitz.open(chunk_path) for _, chunk_path in chunk_outputs]
+    try:
+        with fitz.open(source_path) as source_doc, fitz.open() as merged:
+            total = len(source_doc)
+            for page_no in range(total):
+                if control is not None:
+                    control.checkpoint()
+                owner = owner_map.get(page_no)
+                if owner is not None:
+                    merged.insert_pdf(chunk_docs[owner], from_page=page_no, to_page=page_no)
+                else:
+                    merged.insert_pdf(source_doc, from_page=page_no, to_page=page_no)
+
+            for chunk_idx, (chunk_pages, _) in enumerate(chunk_outputs):
+                src_chunk = chunk_docs[chunk_idx]
+                for page_no in chunk_pages:
+                    old_indices = continuation_indices.get(page_no)
+                    if not old_indices:
+                        continue
+                    remapped: list[int] = []
+                    for old_idx in old_indices:
+                        if control is not None:
+                            control.checkpoint()
+                        new_idx = len(merged)
+                        merged.insert_pdf(src_chunk, from_page=old_idx, to_page=old_idx)
+                        remapped.append(new_idx)
+                    continuation_indices[page_no] = remapped
+
+            merged.save(str(output_path), garbage=1, deflate=True)
+    finally:
+        for doc in chunk_docs:
+            doc.close()
+    return output_path
 
 
 def open_document(path):
@@ -844,13 +903,27 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                   "value": min(99, int(value)) if value is not None else None,
                   "progress_scope": "stage", "message": message})
 
-    def run():
-        # The pinned engine's async callback can lose its completion signal.
-        # A synchronous worker is already off the GUI thread and returns reliably.
-        with ProgressMonitor(babel.get_translation_stage(config), progress_change_callback=progress,
+    def _chunk_size_and_threshold():
+        raw = os.environ.get("LINGUAFLOAT_PDF_CHUNK_PAGES", "20").strip()
+        try:
+            size = int(raw)
+        except ValueError:
+            size = 20
+        if size <= 0:
+            return 0, 0
+        return max(5, size), max(30, size + 10)
+
+    def _run_single_config(cfg, *, part_label: str = ""):
+        def _chunk_progress(**event):
+            if part_label and event.get("type", "").startswith("progress"):
+                progress(**event)
+                return
+            progress(**event)
+
+        with ProgressMonitor(babel.get_translation_stage(cfg), progress_change_callback=_chunk_progress,
                              finish_callback=lambda **_: None, cancel_event=threading.Event()) as monitor:
             try:
-                final = babel.do_translate(monitor, config)
+                final = babel.do_translate(monitor, cfg)
             except Exception:
                 if failures:
                     raise failures[0]
@@ -860,6 +933,57 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         path = getattr(final, "no_watermark_mono_pdf_path", None) or getattr(final, "mono_pdf_path", None)
         if not path or not Path(path).is_file():
             raise DocumentError("PDF 引擎未生成完整译文。")
+        return Path(path)
+
+    def run():
+        # The pinned engine's async callback can lose its completion signal.
+        # A synchronous worker is already off the GUI thread and returns reliably.
+        chunk_size, chunk_threshold = _chunk_size_and_threshold()
+        native_repair = bool(getattr(translator, "_native_plan", None))
+        has_full_snapshot = (not native_repair) and snapshot.path.is_file()
+        chunks = (
+            chunk_page_numbers(pages, chunk_size=chunk_size, threshold=chunk_threshold)
+            if (chunk_size > 0 and not native_repair and not has_full_snapshot)
+            else [list(pages)]
+        )
+        if len(chunks) <= 1:
+            path = _run_single_config(config)
+        else:
+            nonlocal chunked_execution
+            chunked_execution = True
+            chunk_outputs = []
+            chunk_dirs = []
+            try:
+                for idx, chunk in enumerate(chunks, 1):
+                    translator.control.checkpoint()
+                    emit({
+                        "type": "progress",
+                        "stage": "解析中",
+                        "stage_key": f"chunk-{idx}",
+                        "value": None,
+                        "message": f"长文档分段处理 · 第 {idx}/{len(chunks)} 段（原稿第 {chunk[0] + 1}–{chunk[-1] + 1} 页）",
+                    })
+                    chunk_dir = output / f".chunk-{idx}"
+                    chunk_dir.mkdir(parents=True, exist_ok=True)
+                    chunk_dirs.append(chunk_dir)
+                    chunk_cfg = build_babeldoc_config(
+                        job=job, translator=translator, policy=policy, output=chunk_dir, pages=chunk,
+                    )
+                    chunk_path = _run_single_config(chunk_cfg, part_label=f"第 {idx}/{len(chunks)} 段")
+                    chunk_outputs.append((chunk, chunk_path))
+                    policy.release_chunk_memory(chunk)
+                    gc.collect()
+                merged_path = output / "_chunk_merged_mono.pdf"
+                path = merge_chunk_rendered_pdfs(
+                    Path(job.source),
+                    chunk_outputs,
+                    merged_path,
+                    policy.continuation_indices,
+                    control=translator.control,
+                )
+            finally:
+                for chunk_dir in chunk_dirs:
+                    shutil.rmtree(chunk_dir, ignore_errors=True)
         # Release BabelDOC IL trees before PyMuPDF assembles large bilingual PDFs.
         gc.collect()
         emit({"type": "progress", "stage": "保存中", "stage_key": "assemble", "value": None, "message": "逐页恢复原文并生成输出"})
@@ -881,6 +1005,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     original_single, original_boxes = babel._do_translate_single, babel.fix_media_box
     media_boxes = {}
     restored = False
+    chunked_execution = False
     paragraph_pages = {}
 
     def remember_boxes(document):
@@ -901,18 +1026,25 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
             capture_accepted(translator, docs)
         # Older snapshots can split a chemical base and subscript. Recover exact
         # original glyphs locally, without OCR, layout detection or model requests.
+        # On fresh runs we already captured source_characters from the primary parse
+        # pass; only fall back to a text-only re-parse (no vector curves) on replay.
         needs_source_geometry = any(part.pdf_formula
             for page in docs.page for paragraph in page.pdf_paragraph
             for part in paragraph.pdf_paragraph_composition)
-        if needs_source_geometry:
+        missing_source_chars = any(page.page_number not in policy.source_characters for page in docs.page)
+        if needs_source_geometry and missing_source_chars:
+            import copy as _copy
             from babeldoc.format.pdf.new_parser.native_parse import parse_prepared_pdf_with_new_parser_to_legacy_ir
             started = active_clock(translator.control)
+            text_only_cfg = _copy.copy(engine.translation_config)
+            text_only_cfg.enable_graphic_element_process = False
             with open_document(job.source) as original_pdf:
                 original_docs = parse_prepared_pdf_with_new_parser_to_legacy_ir(
-                    Path(job.source), config=engine.translation_config, doc_pdf=original_pdf)
-            policy.source_characters = {page.page_number: page.pdf_character for page in original_docs.page}
+                    Path(job.source), config=text_only_cfg, doc_pdf=original_pdf)
+            for orig_page in original_docs.page:
+                policy.source_characters[orig_page.page_number] = orig_page.pdf_character
             emit({"type": "measurement", "name": "原始公式与符号字形恢复", "seconds": active_clock(translator.control) - started})
-        if restored:
+        if restored or chunked_execution:
             return
         if failures:
             raise failures[0]
@@ -949,7 +1081,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
 
     def single(monitor, translation_config):
         nonlocal restored
-        if Path(translation_config.input_file).resolve() == Path(job.source).resolve():
+        if not chunked_execution and Path(translation_config.input_file).resolve() == Path(job.source).resolve():
             translator.control.checkpoint()
             started = active_clock(translator.control)
             native_repair = bool(getattr(translator, '_native_plan', None))
@@ -1038,12 +1170,23 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
         return pdf
 
     from babeldoc.format.pdf.document_il.backend import pdf_creater as cmap_backend
+    from babeldoc.format.pdf.new_parser import native_parse as native_parse_mod
     from linguafloat.document_babeldoc_patch import BabelDocPatchTransaction
     from linguafloat.document_fonts import keep_mapped_spaces
     original_make_cmap = cmap_backend.make_tounicode
+    original_parse_ir = native_parse_mod.parse_prepared_pdf_with_new_parser_to_legacy_ir
+
+    def capture_source_characters(temp_pdf_path, *, config, doc_pdf):
+        docs = original_parse_ir(temp_pdf_path, config=config, doc_pdf=doc_pdf)
+        for p in getattr(docs, "page", ()):
+            if p.page_number not in policy.source_characters:
+                policy.source_characters[p.page_number] = list(p.pdf_character)
+        return docs
+
     pdf_tx = (
         BabelDocPatchTransaction()
         .add(cmap_backend, "make_tounicode", keep_mapped_spaces(original_make_cmap))
+        .add(native_parse_mod, "parse_prepared_pdf_with_new_parser_to_legacy_ir", capture_source_characters)
         .add(PDFCreater, "save_pdf_with_timeout", staticmethod(save))
         .add(PDFCreater, "subset_fonts_in_subprocess", staticmethod(subset))
         .add(PDFCreater, "render_paragraph_to_char", render)
@@ -1054,10 +1197,11 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     try:
         from linguafloat.document_fonts import BabelDOCFontPolicy
         with pdf_tx, BabelDOCFontPolicy(job.chinese_font, job.latin_font) as fonts:
+            from linguafloat.document_fast_parse import fast_pdf_parsing
             from linguafloat.document_formula_boundaries import formula_boundaries
             from linguafloat.document_formula_index import indexed_formula_shapes
             from linguafloat.document_form_clip import visible_form_characters
-            with policy, formula_boundaries(), indexed_formula_shapes(translator.control.checkpoint), visible_form_characters(policy.geometry_repairs):
+            with policy, fast_pdf_parsing(), formula_boundaries(), indexed_formula_shapes(translator.control.checkpoint), visible_form_characters(policy.geometry_repairs):
                 paths = run()
         report = {"minimum_body_pt": 6, "paragraphs": policy.records, "warnings": policy.warnings,"export_formulas":export_formulas,
              "font_policy": fonts.report(), "render_policy_key": snapshot.render_key,
