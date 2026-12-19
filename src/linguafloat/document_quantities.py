@@ -54,6 +54,7 @@ _DIM_MAP = {'2': 'TWO', '3': 'THREE', '4': 'FOUR', '二': 'TWO', '三': 'THREE',
             'two': 'TWO', 'three': 'THREE', 'four': 'FOUR'}
 DIGITS = '零一二三四五六七八九'
 SUPERSCRIPTS = str.maketrans('⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹','+-0123456789')
+SUBSCRIPTS = str.maketrans('₀₁₂₃₄₅₆₇₈₉','0123456789')
 
 
 def _calendar_date(match, text):
@@ -139,6 +140,7 @@ def plain(text, dates=None):
     text = re.sub(r'\$(\d+(?:\.\d+)?)\s+billion\b',lambda m:str(Decimal(m[1])*10)+'亿美元',text,flags=re.I)
     text = re.sub(r'(\d+(?:\.\d+)?)\s*×\s*10([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)',
                   lambda m:m[1]+'e'+m[2].translate(SUPERSCRIPTS), text)
+    text = text.translate(SUBSCRIPTS)
     text = text.replace('\xad', '')
     text = re.sub(r'(?<=[A-Za-z㐀-鿿])-(?=\d+\s*[-‐‑]\s*[A-Za-z㐀-鿿])', ' ', text)
     # Normalize non-mathematical identifier hyphens (e.g. Galectin-1, IL-6, 半乳糖凝集素-1)
@@ -317,6 +319,14 @@ def assess(source, target):
                 return m[1] + '1'
             return m[0]
         a = one_pat.sub(_consume_one, a)
+    if extra[(Decimal(1), False)] > 0:
+        for nth in re.findall(r'\bevery\s+(\d+)(?:st|nd|rd|th)\b', a, re.I):
+            if extra[(Decimal(1), False)] <= 0:
+                break
+            zh_every = re.compile(rf'(每\s*{re.escape(nth)}\s*个[^。，；\n]{{0,16}}?中(?:有)?\s*)1(\s*个)')
+            if zh_every.search(b):
+                b = zh_every.sub(r'\g<1>一\g<2>', b, count=1)
+                extra[(Decimal(1), False)] -= 1
     if extra[(Decimal(0), False)] > 0:
         zero_pat = re.compile(
             r'\b((?:at|to|near|equal(?:s|ed)?\s+to|approach(?:es|ing|ed)?|tend(?:s|ed|ing)?\s+to'

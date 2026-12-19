@@ -296,22 +296,56 @@ def checkbox_label_rows(page, lines):
     return result
 
 
+def _is_author_year_ref_line(text):
+    stripped = text.strip()
+    return bool(
+        re.match(r"^[A-Z][A-Za-z'\-\u00C0-\u024F]{1,24},\s+[A-Z]\.", stripped)
+        or re.search(r"\((?:19|20)\d{2}[a-z]?\)\.", stripped)
+    )
+
+
+def _is_author_byline(text):
+    stripped = " ".join(text.split())
+    if len(stripped) < 15 or len(stripped) > 450:
+        return False
+    if re.search(r"\b(?:the|was|were|is|are|have|has|had|this|that|from|with|into|which|been|using|abstract|introduction)\b", stripped, re.I):
+        return False
+    names = re.findall(r"\b[A-Z][a-z\u00C0-\u024F]{1,20}(?:\s+[A-Z](?:\.|[a-z\u00C0-\u024F]{1,20})){1,3}", stripped)
+    return len(names) >= 3 and ("," in stripped or "&" in stripped)
+
+
+def _line_in_fence(lbox, fence, pad=2.5):
+    padded = fence + (-pad, -pad, pad, pad)
+    center = (lbox.tl + lbox.br) / 2
+    if not padded.contains(center):
+        return False
+    area = lbox.get_area()
+    return area <= 0 or (lbox & padded).get_area() >= area * .6
+
+
 def build_regions(page, kind, lines, areas, *, analyzer=None):
-    from linguafloat.document_scan_recovery import starts_numbered_item
+    from linguafloat.document_scan_recovery import has_prose, starts_numbered_item
     import pymupdf as fitz
     allowed = {"plain text", "title", "figure_caption", "table_caption"}
     protected = [fitz.Rect(a["box"]) for a in areas if a["label"] not in allowed]
     visible = [fitz.Rect(c[3]) for s in page.get_texttrace()
                if s.get("type") != 3 and s.get("opacity", 1) > 0 for c in s.get("chars", ())]
     used, regions = set(), []
+    page_h = page.rect.height
     # Fence native seeds and pixels too, even when OCR recognized no labels.
     for area in areas:
-        if area['label'] in ('figure','owned_table') and area['confidence'] >= .9:
+        if area['label'] in ('figure', 'owned_table') and area['confidence'] >= .85:
             fence = fitz.Rect(area['box']) & page.rect
-            used.update(i for i, l in enumerate(lines) if fence.contains(fitz.Rect(l['box'])))
+            used.update(i for i, l in enumerate(lines) if _line_in_fence(fitz.Rect(l['box']), fence))
             regions.append(dict(box=list(fence), text='', lines=[], label=area['label'], preserved=True,
-                                reason='独立表格由单元格流程处理' if area['label']=='owned_table' else
+                                reason='独立表格由单元格流程处理' if area['label'] == 'owned_table' else
                                 '图内文字由图片翻译处理，正文保留原图'))
+        elif (area['label'] == 'abandon' and area['confidence'] >= .85
+              and (area['box'][3] <= page_h * .14 or area['box'][1] >= page_h * .86)):
+            fence = fitz.Rect(area['box']) & page.rect
+            used.update(i for i, l in enumerate(lines) if _line_in_fence(fitz.Rect(l['box']), fence))
+            regions.append(dict(box=list(fence), text='', lines=[], label='abandon', preserved=True,
+                                reason='页眉、页脚或期刊标识，保留原文'))
 
     def add(group, label, reason):
         rect = fitz.Rect(group[0]["box"])
@@ -346,11 +380,22 @@ def build_regions(page, kind, lines, areas, *, analyzer=None):
                    and not any(field.contains(fitz.Rect(line['box'])) for field in fields)]
         used.update(i for i, _ in members)
         members.sort(key=lambda pair: (round(pair[1]["box"][1] / 3), pair[1]["box"][0]))
-        headings = [l for l in lines if normalize(l["text"]) in {"references", "参考文献"}
-                    and 0 <= rect.y0 - l["box"][1] <= 120
-                    and rect.x0 - 10 <= (l["box"][0] + l["box"][2]) / 2 <= rect.x1 + 10]
-        if headings and sum(starts_numbered_item(l["text"]) for _, l in members) >= 2:
+        ref_headings = [l for l in lines if normalize(l["text"]) in {"references", "参考文献"}]
+        in_ref_zone = any(
+            (0 <= rect.y0 - h["box"][1] <= 120
+             and rect.x0 - 10 <= (h["box"][0] + h["box"][2]) / 2 <= rect.x1 + 10)
+            or rect.x0 >= h["box"][2] - 10
+            for h in ref_headings
+        )
+        if in_ref_zone and (
+                sum(starts_numbered_item(l["text"]) for _, l in members) >= 2
+                or sum(_is_author_year_ref_line(l["text"]) for _, l in members) >= 2):
             add([l for _, l in members], area["label"], "参考文献保留原有编号、元数据及原始字形")
+            regions[-1]["preserved"] = True
+            continue
+        if (page.number == 0 and rect.y1 <= page_h * .45 and members
+                and _is_author_byline(join_ocr_lines([l for _, l in members]))):
+            add([l for _, l in members], area["label"], "作者署名行，保留原文")
             regions[-1]["preserved"] = True
             continue
         if area['label'] in ('figure_caption', 'table_caption') and members:
@@ -414,12 +459,22 @@ def build_regions(page, kind, lines, areas, *, analyzer=None):
             regions[-1].update(atomic=True, field_box=list(field), box=list(fitz.Rect(regions[-1]['box']) & field))
     for i, line in enumerate(lines):
         if i not in used:
+            lbox = fitz.Rect(line["box"])
             regions.append(dict(box=list(line["box"]), text=line["text"], lines=[line],
                                 reason="图形、公式或未确认的文字区域，保持原样"))
             if (re.match(r'^Downloaded (?:from|via)\b', line['text'], re.I) and any(
                     a['label'] == 'abandon' and a['confidence'] >= .9 and
-                    fitz.Rect(a['box']).contains(fitz.Rect(line['box'])) for a in areas)):
+                    fitz.Rect(a['box']).contains(lbox) for a in areas)):
                 regions[-1].update(preserved=True, reason='下载水印，保留原文')
+            elif any(a['label'] == 'table' and a['confidence'] >= .85
+                     and _line_in_fence(lbox, fitz.Rect(a['box']) & page.rect) for a in areas):
+                regions[-1].update(preserved=True, reason='表格内文字保留原图')
+            elif any(a['label'] == 'abandon' and a['confidence'] >= .80
+                     and (a['box'][3] <= page_h * .14 or a['box'][1] >= page_h * .86)
+                     and _line_in_fence(lbox, fitz.Rect(a['box']) & page.rect) for a in areas):
+                regions[-1].update(preserved=True, reason='页眉、页脚或期刊标识，保留原文')
+            elif lbox.width < 6 and lbox.height < 6 and not has_prose(line['text']):
+                regions[-1].update(preserved=True, reason='非正文微小标记，保留原图')
     if not regions:
         regions.append(dict(box=list(page.rect), text="", reason="本地 OCR 未识别到可验证文字，整页保持原样"))
     separate_regions(page, regions)
@@ -820,7 +875,14 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
                     fitting_region = dict(region, _font_resolver=cached_font[2]) if cached_font[2] is not None else region
                     fitted = fit_translation(page, fitting_region, translation, translator.job.target, translator.control)
                     if fitted is None:
-                        reason = fitting_region.get('_fit_failure') or "译文在原框及字号下限内无法完整排入，未扩大页面或新增续页"
+                        raw_text = region.get("text", "").strip()
+                        if (region.get("label") == "title" and len(region.get("lines", [])) == 1
+                                and re.fullmatch(r"[A-Z0-9][A-Z0-9/\-.,\s]{1,20}", raw_text)
+                                and not re.search(r"[a-z]{3,}", raw_text)):
+                            region["preserved"] = True
+                            reason = "专业缩写标题，保留原文"
+                        else:
+                            reason = fitting_region.get('_fit_failure') or "译文在原框及字号下限内无法完整排入，未扩大页面或新增续页"
                 except Exception as error:
                     details = diagnostic(error, stage)
                     reason = details.pop("reason")

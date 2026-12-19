@@ -81,3 +81,78 @@ class BabelDocPatchTransaction:
 
     def __exit__(self, *_exc) -> None:
         self.restore()
+
+
+MAX_CMAP_RANGE_SPAN = 65536
+
+
+def add_cmap_range_guards(tx: BabelDocPatchTransaction, max_span: int = MAX_CMAP_RANGE_SPAN) -> BabelDocPatchTransaction:
+    """Backport GHSA-m8gf-v64p-gfmg bounds checks onto BabelDOC 0.6.2 CMap parsers.
+
+    Prevents crafted or corrupt PDFs with huge cidrange/bfrange spans (e.g.
+    <00000000> <FFFFFFFF>) from triggering unbounded memory/CPU exhaustion.
+    """
+    import struct
+    from babeldoc.format.pdf.new_parser.runtime import to_unicode_parser_runtime as tup
+    from babeldoc.format.pdf.babelpdf import cmap as bcmap
+
+    def _safe_cidrange(unicode_map: object, stack: list[object]) -> None:
+        for start_byte, end_byte, cid in tup._chop(3, stack):
+            if not isinstance(start_byte, bytes | bytearray) or not isinstance(end_byte, bytes | bytearray):
+                continue
+            if not isinstance(cid, int) or len(start_byte) != len(end_byte):
+                continue
+            start_prefix, end_prefix = bytes(start_byte[:-4]), bytes(end_byte[:-4])
+            if start_prefix != end_prefix:
+                continue
+            start_var, end_var = bytes(start_byte[-4:]), bytes(end_byte[-4:])
+            if not start_var:
+                continue
+            start, end = tup._nunpack(start_var), tup._nunpack(end_var)
+            if end < start or (end - start + 1) > max_span:
+                continue
+            value_len = len(start_var)
+            for index in range(end - start + 1):
+                value = start_prefix + struct.pack(">L", start + index)[-value_len:]
+                unicode_map.add_cid2unichr(cid + index, value)
+
+    def _safe_bfrange(unicode_map: object, stack: list[object]) -> None:
+        for start_byte, end_byte, code in tup._chop(3, stack):
+            if not isinstance(start_byte, bytes | bytearray) or not isinstance(end_byte, bytes | bytearray):
+                continue
+            if len(start_byte) != len(end_byte):
+                continue
+            start, end = tup._nunpack(bytes(start_byte)), tup._nunpack(bytes(end_byte))
+            if end < start:
+                continue
+            if isinstance(code, list):
+                for cid, unicode_value in zip(range(start, min(end + 1, start + max_span)), code, strict=False):
+                    unicode_map.add_cid2unichr(cid, unicode_value)
+                continue
+            if not isinstance(code, bytes | bytearray) or not code or (end - start + 1) > max_span:
+                continue
+            code = bytes(code)
+            value = code[-4:]
+            base = tup._nunpack(value)
+            prefix = code[:-4]
+            value_len = len(value)
+            for index in range(end - start + 1):
+                mapped = prefix + struct.pack(">L", base + index)[-value_len:]
+                unicode_map.add_cid2unichr(start + index, mapped)
+
+    orig_propagation = bcmap.propagation
+
+    def _safe_propagation(r, c):
+        bounded = []
+        for one_r in r:
+            val_l, len_l = bcmap.parse_blob_value(one_r[0])
+            val_r, len_r = bcmap.parse_blob_value(one_r[1])
+            if len_l != len_r or val_r < val_l or (val_r - val_l + 1) > max_span:
+                continue
+            bounded.append(one_r)
+        return orig_propagation(bounded, c)
+
+    tx.add(tup, "_apply_cidrange", _safe_cidrange, description="Bound cidrange span (GHSA-m8gf-v64p-gfmg)")
+    tx.add(tup, "_apply_bfrange", _safe_bfrange, description="Bound bfrange span (GHSA-m8gf-v64p-gfmg)")
+    tx.add(bcmap, "propagation", _safe_propagation, description="Bound legacy CMap range span (GHSA-m8gf-v64p-gfmg)")
+    return tx

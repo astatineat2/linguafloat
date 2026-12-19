@@ -28,7 +28,13 @@ class DocumentRapidOCR(RapidOCR):
         finally:
             self._word_rotations = ()
 
-    def calc_word_boxes(self, img, dt_boxes, rec_res):
+    def calc_word_boxes(self, img, dt_boxes, rec_res, rotated_180=None):
+        if rotated_180 is not None:
+            rec_res = self.cal_rec_boxes(img, dt_boxes, rec_res, self.return_single_char_box, rotated_180)
+            return tuple(
+                tuple((text, score, box) for text, score, box in line if box is not None)
+                for line in rec_res.word_results
+            )
         rec_res = self.cal_rec_boxes(img, dt_boxes, rec_res, self.return_single_char_box)
         corrected = []
         for i, line in enumerate(rec_res.word_results):

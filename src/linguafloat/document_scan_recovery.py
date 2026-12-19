@@ -294,9 +294,16 @@ class Recovery:
                 if tight is None:
                     candidates.append(dict(original, box=list(bounds), text=text, lines=[dict(line, box=list(bounds), text=text)]))
                     continue
+                if tight[2] - tight[0] < 6 and tight[3] - tight[1] < 6 and not has_prose(text):
+                    good = False
                 reason = "" if good else "公式、符号或数字保持原位"
                 if good and not hidden_agrees and min(w["confidence"] for w in group) < .9:
-                    reason = "局部高分辨率 OCR 仍有低置信度文字"
+                    raw_agrees = max((SequenceMatcher(None, normalize(t), normalize(line["text"]), autojunk=False).ratio()
+                                      for t in raw), default=0) >= .98
+                    digits_confident = all(w["confidence"] >= .9 for w in group if re.search(r"\d", w["text"]))
+                    if not (raw_agrees and line["confidence"] >= .98 and digits_confident
+                            and min(w["confidence"] for w in group) >= .65):
+                        reason = "局部高分辨率 OCR 仍有低置信度文字"
                 observation = dict(line, box=tight, text=text)
                 if original.get('outline_prose') and not mixed:
                     observation['outline_whole_row'] = outline_row_matches_source(line, original.get('lines', []))

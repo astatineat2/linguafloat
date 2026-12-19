@@ -429,7 +429,7 @@ def restore_bilingual_source_links(dual, source, page_map, arrangement, control=
     return dict(restored=restored, omitted=omitted)
 
 
-def check_layout_paragraph(paragraph, characters, page_number=None):
+def check_layout_paragraph(paragraph, characters, page_number=None, *, floor_override=None):
     """Reject detectable lost text or excessive shrinking in the pinned engine."""
     if not (paragraph.unicode or "").strip():
         return
@@ -446,8 +446,10 @@ def check_layout_paragraph(paragraph, characters, page_number=None):
                             "可能原因：文本框、字体或复杂格式处理异常；尚不能确认具体原因。\n"
                             "处理建议：保留版式模式未改变；检查该页字体、文本框及排版报告，可复用译文仅重新排版。\n"
                             "输出状态：未发布不完整结果，原文件未修改。")
-    # Original small print may remain small; it cannot be shrunk further.
-    floor = min(original_size, 6) if original_size else 6
+    # Original small print may remain small; it cannot be shrunk further,
+    # except compact CJK table cells explicitly authorized by LayoutPolicy.find.
+    base_floor = floor_override if isinstance(floor_override, (int, float)) and 4.5 <= floor_override <= 6 else 6
+    floor = min(original_size, base_floor) if original_size else base_floor
     if original_size and original_size * scale < floor - 1e-6:
         raise DocumentError(f"[PDF 字号过小] {location}\n"
                             f"检查结果：原段落字号 {original_size:.4f}pt，缩放系数 {scale:.4f}，"
@@ -1049,7 +1051,12 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     def render(creater, paragraph):
         try:
             characters = original_render(creater, paragraph)
-            check_layout_paragraph(paragraph, characters, paragraph_pages.get(id(paragraph)))
+            check_layout_paragraph(
+                paragraph,
+                characters,
+                paragraph_pages.get(id(paragraph)),
+                floor_override=policy.compact_cell_floors.get(policy.pid(paragraph)),
+            )
         except Exception as exc:
             policy.retain_error(paragraph, exc, "绘制/校验")
             return []

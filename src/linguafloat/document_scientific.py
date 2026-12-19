@@ -1017,8 +1017,10 @@ def translate_formula_segments(translate_input, translator):
         if re.search(r'\bsignificantly (?:elevated|increased|higher)\b',item['input'],re.I):
             constraints.append(f"Fragment {item['id']}: explicitly translate the direction and significance for each comparator; do not move either to a later clause.")
     if constraints: messages[0]['content']+=' '+' '.join(constraints)
+    import time
     # Both allowances are per paragraph, never replenished for each fragment.
     content_left = formula_content_repair_limit(getattr(translator, 'content_repairs', None))
+    repair_deadline = time.monotonic() + max(0.01, float(getattr(translator, 'formula_repair_deadline', 300.0)))
     store = getattr(translator, "store", None)
     control = getattr(translator, "control", None)
     recovered = False
@@ -1056,6 +1058,11 @@ def translate_formula_segments(translate_input, translator):
         checkpoint()
         if getattr(getattr(translator, "job", None), "relayout_only", False):
             stop(reason + "；仅重新排版不会发送补译请求")
+        if time.monotonic() >= repair_deadline:
+            if partial_key and accepted:
+                store.put(partial_key,json.dumps(accepted,ensure_ascii=False))
+                reason+=f'；已单独保留 {len(accepted)} 个通过片段，未把整段标为通过'
+            stop(reason + "；单段补译耗时已达上限")
         if content_left <= 0:
             if partial_key and accepted:
                 store.put(partial_key,json.dumps(accepted,ensure_ascii=False))
@@ -1064,19 +1071,60 @@ def translate_formula_segments(translate_input, translator):
         content_left -= 1
         recovered = True
 
+    def _chunk_messages(chunk_items):
+        if len(chunk_items) == len(fragments):
+            return messages
+        chunk_msgs = copy.deepcopy(messages)
+        chunk_msgs[1]["content"] = json.dumps(
+            dict(fragments=chunk_items, context=translate_input.unicode[:4000]), ensure_ascii=False
+        )
+        return chunk_msgs
+
+    def _request_chunk(chunk_items, part_label):
+        chunk_msgs = _chunk_messages(chunk_items)
+        while True:
+            if time.monotonic() >= repair_deadline:
+                if partial_key and accepted:
+                    store.put(partial_key, json.dumps(accepted, ensure_ascii=False))
+                stop(f"{part_label}；单段补译耗时已达上限")
+            try:
+                response = _repair_request(translator, chunk_msgs, budget=budget, part=part_label)
+            except DocumentError as exc:
+                if len(chunk_items) > 1 and "请求超时或连接断开" in str(exc):
+                    mid = len(chunk_items) // 2
+                    left = _request_chunk(chunk_items[:mid], f"{part_label}·前半")
+                    right = _request_chunk(chunk_items[mid:], f"{part_label}·后半")
+                    return {**left, **right}
+                raise
+            checkpoint()
+            try:
+                return _formula_reply(response, chunk_items)
+            except ValueError as exc:
+                discard(chunk_msgs)
+                reserve(str(exc))
+
     previous={}
     if saved:
         try:previous={int(k):v for k,v in json.loads(saved).items() if isinstance(v,str)}
         except (ValueError,AttributeError,TypeError):store.discard(partial_key)
-    while not previous:
-        response = _repair_request(translator, messages, budget=budget, part="公式间文字补译")
-        checkpoint()
-        try:
-            values = _formula_reply(response, fragments)
-            break
-        except ValueError as exc:
-            discard(messages)
-            reserve(str(exc))
+    if not previous:
+        if len(fragments) > 6:
+            chunks = []
+            cur, cur_len = [], 0
+            for it in fragments:
+                it_len = len(it['input'])
+                if cur and (len(cur) >= 5 or cur_len + it_len > 500):
+                    chunks.append(cur)
+                    cur, cur_len = [], 0
+                cur.append(it)
+                cur_len += it_len
+            if cur:
+                chunks.append(cur)
+            values = {}
+            for ci, ch in enumerate(chunks, 1):
+                values.update(_request_chunk(ch, f"公式间文字补译·分块 {ci}/{len(chunks)}"))
+        else:
+            values = _request_chunk(fragments, "公式间文字补译")
     if previous:
         values={f['id']:previous.get(f['id']) for f in fragments}
         recovered=True

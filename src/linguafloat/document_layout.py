@@ -103,9 +103,9 @@ def expanded_boxes(box, obstacles, page_box):
         yield Box(*candidate)
 
 
-def font_scales(size):
-    # Original small print may stay small, but must not be shrunk further below 6pt.
-    floor = min(1.0, 6 / size) if size and size > 0 else 1.0
+def font_scales(size, *, min_size=6.0):
+    # Original small print may stay small, but body prose must not be shrunk below 6pt.
+    floor = min(1.0, min_size / size) if size and size > 0 else 1.0
     yield 1.0
     value = .95
     while value > floor + 1e-6:
@@ -278,6 +278,7 @@ class LayoutPolicy:
         self.active = threading.local()
         self.request_keys = ParagraphIdMap(self.identities, default_factory=set)
         self.review_trace = ParagraphIdMap(self.identities)
+        self.compact_cell_floors = ParagraphIdMap(self.identities)
         self.reference_boundary = {}
         if source and translator:
             from linguafloat.document_scientific import ScientificLayout
@@ -682,8 +683,19 @@ class LayoutPolicy:
         # previous 1.2 minimum forced these short paragraphs down to 6pt.
         # Try readable native size with a modest 1.1 leading first; the ink
         # and neighbor checks below still veto actual line collisions.
-        spacings = (1.3, 1.2, 1.1) if paragraph.layout_label == 'plain text' else (1.3, 1.2)
-        for scale in font_scales(size):
+        compact_cell = (
+            not paragraph.vertical
+            and paragraph.layout_label != 'title'
+            and size <= 8.5
+            and (original.y2 - original.y) <= 10.5
+            and len((paragraph.unicode or "").strip()) <= 45
+            and bool(re.search(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]", paragraph.unicode or ""))
+        )
+        spacings = (1.3, 1.2, 1.1, 1.02) if compact_cell else (
+            (1.3, 1.2, 1.1) if paragraph.layout_label == 'plain text' else (1.3, 1.2)
+        )
+        min_floor = min(size, 4.8) if compact_cell else 6.0
+        for scale in font_scales(size, min_size=min_floor):
             self.control.checkpoint()
             for box in boxes:
                 for spacing in spacings:
@@ -715,6 +727,11 @@ class LayoutPolicy:
                     if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox)):
                         continue
                     if apply_layout:
+                        pid = self.pid(paragraph)
+                        if compact_cell and size * scale < min(size, 6.0) - 1e-6:
+                            self.compact_cell_floors[pid] = round(min_floor, 4)
+                        else:
+                            self.compact_cell_floors.pop(pid, None)
                         self.apply(engine, paragraph, page, placed, fitted_box, scale)
                         self.records.append(dict(page=page.page_number + 1, text=paragraph.unicode, role=paragraph.layout_label,
                                                  size=size * scale, original_size=size,
@@ -762,10 +779,10 @@ class LayoutPolicy:
         # If the approved output contains no CJK and is identical to the original
         # source text (allowing CJK/ASCII punctuation normalization like ，/、/（/）),
         # restoring native glyphs preserves exact fidelity rather than an error.
-        _punct = str.maketrans("，、；：（）【】。", ",,;:()[].")
+        _punct = str.maketrans("，、；：（）【】。／", ",,;:()[]./")
         def _norm(s):
             t = re.sub(r"<style\b[^>]*>|</style\s*>", "", s or "").translate(_punct)
-            return re.sub(r"\s*([,;:()\[\].])\s*", r"\1", re.sub(r"\s+", " ", t)).strip()
+            return re.sub(r"\s*([,;:()\[\]./↓↑→←&])\s*", r"\1", re.sub(r"\s+", " ", t)).strip()
         cand_norm = _norm(paragraph.unicode)
         src_norm = _norm(self.source_texts.get(sid, ""))
         if cand_norm and src_norm and cand_norm == src_norm and not re.search(r"[\u3400-\u9fff]", cand_norm):
@@ -1314,9 +1331,10 @@ class LayoutPolicy:
                 del page.pdf_form[forms:]
                 recover(paragraph, error, "排版")
 
-        from linguafloat.document_babeldoc_patch import BabelDocPatchTransaction
+        from linguafloat.document_babeldoc_patch import BabelDocPatchTransaction, add_cmap_range_guards
         from linguafloat.document_richtext import styled_translate_input
         tx = BabelDocPatchTransaction()
+        add_cmap_range_guards(tx)
         tx.add(LazyPassthroughInstruction, "__deepcopy__", _copy_passthrough_instruction, require_existing=False, description="Avoid recursion in deepcopy")
         tx.add(Typesetting, "typesetting_document", document)
         tx.add(Typesetting, "render_paragraph", typeset_paragraph)

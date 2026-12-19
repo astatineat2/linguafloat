@@ -663,6 +663,7 @@ class DocumentTranslator:
             raise DocumentRequestError(f"{label} · 请求 {identity}：{exc}") from None
         attempt = 0
         retried_ambiguous_rejection = False
+        empty_retries = 0
         while True:
             started = active_clock(self.control)
             last_notice = [0.0]
@@ -741,6 +742,19 @@ class DocumentTranslator:
                     details['network_failure_stage'] = failure_stage
                     reason += '\n连接失败环节：' + failure_stage
                 if isinstance(exc, ApiResponseError):
+                    if "空译文" in str(exc) and empty_retries < 2 and budget[0] > 0:
+                        empty_retries += 1
+                        budget[0] -= 1
+                        attempt += 1
+                        delay = 1.5 * empty_retries
+                        self.trace_request(identity, "retry", label, digest, request_started, attempt,
+                                           retry_after=delay, **details)
+                        self.emit({"type": "measurement", "name": "请求重试", "seconds": 0})
+                        self.emit({"type": "activity", "message": f"{label}：{reason} 退避约 {delay:.0f} 秒后重试，剩余重试额度 {budget[0]}。"})
+                        self.gate.release(reservation, actual)
+                        reservation = None
+                        self.wait(delay)
+                        continue
                     raise DocumentError(f"[翻译响应校验失败] {reason}") from None
                 delay = retry_delay(exc, attempt)
                 is_content_policy = (
@@ -800,6 +814,15 @@ class DocumentTranslator:
                 if reservation is not None:
                     self.gate.release(reservation, actual)
             if not value or not value.strip():
+                if empty_retries < 2 and budget[0] > 0:
+                    empty_retries += 1
+                    budget[0] -= 1
+                    attempt += 1
+                    delay = 1.5 * empty_retries
+                    self.trace_request(identity, "retry", label, digest, request_started, attempt, retry_after=delay)
+                    self.emit({"type": "measurement", "name": "请求重试", "seconds": 0})
+                    self.wait(delay)
+                    continue
                 raise DocumentError(f"{label}：模型返回了空译文，请检查模型或更换供应商。")
             value = value.strip()
             if validate:
