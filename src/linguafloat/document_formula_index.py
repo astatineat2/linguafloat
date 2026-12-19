@@ -22,17 +22,48 @@ def indexed_formula_shapes(checkpoint):
         protect = getattr(cfg, 'figure_table_protection_threshold', .9)
         overlap = getattr(cfg, 'non_formula_line_iou_threshold', .9)
         boxes = [b for p in page.pdf_paragraph if (b := get_paragraph_bounding_box(p))]
+        if not boxes:
+            return
         layouts, labels = build_layout_index(page)
+        fig_boxes = [
+            (layout.box.x, layout.box.y, layout.box.x2, layout.box.y2)
+            for layout in getattr(page, 'page_layout', ())
+            if getattr(layout, 'class_name', None) in {'figure', 'table'} and getattr(layout, 'box', None)
+        ]
+        para_tree = Index()
+        for bi, b in enumerate(boxes):
+            if b.x <= b.x2 and b.y <= b.y2:
+                para_tree.insert(bi, (b.x, b.y, b.x2, b.y2))
         kept = []
         try:
             for i, curve in enumerate(page.pdf_curve):
                 if not i % 256:
                     checkpoint()
-                if (not curve.box or is_curve_in_figure_table_layout(curve, layouts, labels, protect)
-                        or not any(calculate_iou_for_boxes(curve.box, b) > overlap for b in boxes)):
+                cb = curve.box
+                if not cb:
+                    kept.append(curve)
+                    continue
+                cx0, cy0, cx1, cy1 = cb.x, cb.y, cb.x2, cb.y2
+                # Fast-path O(1): strictly inside a figure/table layout box -> always keep.
+                if fig_boxes and any(fx0 <= cx0 and fy0 <= cy0 and cx1 <= fx1 and cy1 <= fy1 for fx0, fy0, fx1, fy1 in fig_boxes):
+                    kept.append(curve)
+                    continue
+                if cx0 <= cx1 and cy0 <= cy1:
+                    hits = list(para_tree.intersection((cx0, cy0, cx1, cy1)))
+                    if not hits:
+                        kept.append(curve)
+                        continue
+                    if is_curve_in_figure_table_layout(curve, layouts, labels, protect):
+                        kept.append(curve)
+                        continue
+                    if not any(calculate_iou_for_boxes(cb, boxes[h]) > overlap for h in hits):
+                        kept.append(curve)
+                elif (is_curve_in_figure_table_layout(curve, layouts, labels, protect)
+                        or not any(calculate_iou_for_boxes(cb, b) > overlap for b in boxes)):
                     kept.append(curve)
             page.pdf_curve = kept
         finally:
+            para_tree.close()
             layouts.close()
 
     def collect(engine, page):

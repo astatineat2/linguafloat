@@ -18,9 +18,7 @@ def _native_lines(page):
 
     if page.rotation:
         return
-    strokes = [item[1:] for drawing in page.get_drawings() if drawing.get('type') in {'s', 'fs'}
-               for item in drawing['items'] if item[0] == 'l'
-               and abs(item[1].y-item[2].y) <= .15 and .6 <= abs(item[1].x-item[2].x) <= 9]
+    strokes = None
     hidden = [f.Rect(s['bbox']) for s in page.get_texttrace()
               if s.get('type') == 3 or s.get('opacity', 1) <= .05]
     for block in page.get_text('rawdict', flags=f.TEXTFLAGS_RAWDICT & ~f.TEXT_PRESERVE_IMAGES)['blocks']:
@@ -39,9 +37,19 @@ def _native_lines(page):
                 size, baseline = char['size'], char['origin'][1]
                 if not size*.14 <= right-left <= size*.65:
                     continue
+                if strokes is None:
+                    strokes = [
+                        (item[1], item[2])
+                        for drawing in page.get_cdrawings()
+                        if drawing.get('type') in {'s', 'fs'}
+                        for item in drawing['items']
+                        if item[0] == 'l'
+                        and abs(item[1][1] - item[2][1]) <= .15
+                        and .6 <= abs(item[1][0] - item[2][0]) <= 9
+                    ]
                 for a, b in strokes:
-                    x0, x1 = sorted((a.x, b.x))
-                    if (abs(a.y-baseline) <= size*.12 and left-.4 <= x0 < x1 <= right+.4
+                    x0, x1 = (a[0], b[0]) if a[0] <= b[0] else (b[0], a[0])
+                    if (abs(a[1]-baseline) <= size*.12 and left-.4 <= x0 < x1 <= right+.4
                             and x1-x0 >= (right-left)*.6):
                         chars[i] = dict(char, c='_')
                         break

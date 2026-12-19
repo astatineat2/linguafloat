@@ -3,12 +3,7 @@
   "items": [
     {
       "component": "BabelDOC",
-      "version": "0.6.2",
-      "status": "matching source, notices and build mapping supplied; see README and LICENSES"
-    },
-    {
-      "component": "PDFMathTranslate-next",
-      "version": "2.9.0",
+      "version": "0.6.4",
       "status": "matching source, notices and build mapping supplied; see README and LICENSES"
     },
     {
@@ -28,13 +23,14 @@
   "archives": [
     {
       "component": "RapidOCR",
-      "version": "3.9.2",
-      "file": "RapidOCR-3.9.2.tar.gz",
-      "url": "https://codeload.github.com/RapidAI/RapidOCR/tar.gz/refs/tags/v3.9.2",
-      "sha256": "0342bb616322661038eec54e6d14935a09e13fd0bcfecc7d8c3faf16e34fa805",
-      "size": 2180973,
+      "version": "3.10.1",
+      "file": "RapidOCR-3.10.1.tar.gz",
+      "url": "https://codeload.github.com/RapidAI/RapidOCR/tar.gz/refs/tags/v3.10.1",
+      "sha256": "a766026fe494f121ff0c62bca052b845a6e888c6ea7cc4a6570f727994a84184",
+      "size": 2213325,
       "notices": [
-        "LICENSES/upstream/RapidOCR/LICENSE"
+        "LICENSES/upstream/RapidOCR/LICENSE",
+        "LICENSES/upstream/RapidOCR/python/LICENSE"
       ],
       "checksum_verified": false,
       "checksum_evidence": "locally calculated SHA-256 of HTTPS official tagged source"
@@ -68,25 +64,12 @@
       "checksum_evidence": "upstream published SHA-256"
     },
     {
-      "component": "pdf2zh-next",
-      "version": "2.9.0",
-      "file": "pdf2zh_next-2.9.0.tar.gz",
-      "url": "https://files.pythonhosted.org/packages/87/5e/d971946ec7ad3e0b0aeada46e323485e7b2fb29ed5285b0d854e285b9d8d/pdf2zh_next-2.9.0.tar.gz",
-      "sha256": "cadd8380eb8b3c06427f04e4c4a3a3bafc56a2a6b5e2293f9b5ad07c3c3011dd",
-      "size": 7759383,
-      "notices": [
-        "LICENSES/upstream/pdf2zh-next/LICENSE"
-      ],
-      "checksum_verified": true,
-      "checksum_evidence": "upstream published SHA-256"
-    },
-    {
       "component": "BabelDOC",
-      "version": "0.6.2",
-      "file": "babeldoc-0.6.2.tar.gz",
-      "url": "https://files.pythonhosted.org/packages/5e/2b/e0f23e7fde25a7d9b90ff219ca60c220105552ec96f290a5dfaadabe4590/babeldoc-0.6.2.tar.gz",
-      "sha256": "b2b2769aa9f8372b35071b46788da531ebb58bc3cf31ab4dbb5deb06e9424026",
-      "size": 16391367,
+      "version": "0.6.4",
+      "file": "babeldoc-0.6.4.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/a8/6b/96925501ac8d8b22bcbddd3a8baebe53575e37cd1f82ba634b95000d0bfe/babeldoc-0.6.4.tar.gz",
+      "sha256": "dbd2a69ccaf6678c34089f8c422a38a0fa170f5fa88ee1313b4235103421a875",
+      "size": 16415074,
       "notices": [
         "LICENSES/upstream/BabelDOC/babeldoc/pdfminer/LICENSE",
         "LICENSES/upstream/BabelDOC/LICENSE"

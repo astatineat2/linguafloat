@@ -155,25 +155,57 @@ def _metadata_candidates(page):
         # Position alone is insufficient for an offset first-page label: require
         # a compact non-white filled badge, matched to subsequent pages below.
         if drawings is None:
-            drawings = page.get_drawings()
-        badges = [d for d in drawings if d.get('fill') is not None and min(d['fill']) < .9
-                  and f.Rect(d['rect']).contains(box) and d['rect'].width <= max(80, box.width*4)
-                  and d['rect'].height <= span['size']*3]
+            top_band = page.rect.height * .16
+            drawings = [
+                d for d in page.get_cdrawings()
+                if d.get('fill') is not None and min(d['fill']) < .9 and d['rect'][3] <= top_band
+            ]
+        badges = [d for d in drawings
+                  if d['rect'][0] <= box.x0 and d['rect'][1] <= box.y0
+                  and d['rect'][2] >= box.x1 and d['rect'][3] >= box.y1
+                  and (d['rect'][2] - d['rect'][0]) <= max(80, box.width*4)
+                  and (d['rect'][3] - d['rect'][1]) <= span['size']*3]
         unique_badges = {}
         for d in badges:
-            key = (round(d['rect'].x0, 1), round(d['rect'].y0, 1), round(d['rect'].x1, 1), round(d['rect'].y1, 1),
+            r = d['rect']
+            key = (round(r[0], 1), round(r[1], 1), round(r[2], 1), round(r[3], 1),
                    tuple(round(c, 2) for c in d['fill']))
             unique_badges.setdefault(key, d)
         badge = None
         if len(unique_badges) == 1:
             d = next(iter(unique_badges.values()))
-            badge = dict(width=d['rect'].width, height=d['rect'].height, fill=list(d['fill']),
-                         offset=[box.x0-d['rect'].x0, box.y0-d['rect'].y0])
+            r = d['rect']
+            badge = dict(width=r[2] - r[0], height=r[3] - r[1], fill=list(d['fill']),
+                         offset=[box.x0 - r[0], box.y0 - r[1]])
         if box.y1 > 60 and (page.number != 0 or badge is None):
             continue
         result.append(dict(text=text, box=list(box), font=span['font'], size=span['size'],
                            color=span['color'], baseline=span['origin'][1], badge=badge))
     return result
+
+
+_METADATA_CACHE: dict[tuple[int, str, int, int, int], list[dict]] = {}
+
+
+def _cached_metadata_candidates(page):
+    import os
+    document = page.parent
+    name = getattr(document, 'name', '') or ''
+    if not name:
+        return _metadata_candidates(page)
+    try:
+        st = os.stat(name)
+    except OSError:
+        return _metadata_candidates(page)
+    key = (id(document), name, st.st_mtime_ns, st.st_size, page.number)
+    cached = _METADATA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_METADATA_CACHE) >= 256:
+        _METADATA_CACHE.clear()
+    value = _metadata_candidates(page)
+    _METADATA_CACHE[key] = value
+    return value
 
 
 def _running_metadata(page):
@@ -191,7 +223,7 @@ def _running_metadata(page):
     for index in range(max(0, number-2), min(len(document), number+3)):
         other = document[index]
         if abs(other.rect.width-page.rect.width) < 1 and abs(other.rect.height-page.rect.height) < 1:
-            candidates[index] = _metadata_candidates(other)
+            candidates[index] = _cached_metadata_candidates(other)
 
     def matches(a, b, first):
         if (a['text'] != b['text'] or a['font'] != b['font'] or a['color'] != b['color']

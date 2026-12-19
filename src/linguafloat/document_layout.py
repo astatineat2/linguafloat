@@ -86,11 +86,102 @@ def intersection(a, b):
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
 
+class _SpatialGrid:
+    """Exact 2D spatial hash grid for O(1) AABB obstacle collision checks."""
+    __slots__ = ("cell", "buckets", "large", "boxes")
+
+    def __init__(self, boxes, cell: float = 32.0):
+        self.cell = cell
+        self.buckets: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+        self.large: list[tuple[float, float, float, float]] = []
+        self.boxes = list(boxes)
+        inv = 1.0 / cell
+        for box in self.boxes:
+            gx0 = int(box[0] * inv)
+            gy0 = int(box[1] * inv)
+            gx1 = int(box[2] * inv)
+            gy1 = int(box[3] * inv)
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 16:
+                self.large.append(box)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        key = (gx, gy)
+                        bucket = self.buckets.get(key)
+                        if bucket is None:
+                            self.buckets[key] = [box]
+                        else:
+                            bucket.append(box)
+
+    def candidates(self, box):
+        inv = 1.0 / self.cell
+        gx0 = int(box[0] * inv)
+        gy0 = int(box[1] * inv)
+        gx1 = int(box[2] * inv)
+        gy1 = int(box[3] * inv)
+        seen = set()
+        for other in self.large:
+            yield other
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                bucket = self.buckets.get((gx, gy))
+                if not bucket:
+                    continue
+                for other in bucket:
+                    oid = id(other)
+                    if oid not in seen:
+                        seen.add(oid)
+                        yield other
+
+
+class _SpatialObstacles:
+    """Composite of a cached static page grid and per-paragraph dynamic boxes."""
+    __slots__ = ("static_grid", "dynamic", "_dynamic_grid")
+
+    def __init__(self, static_grid: _SpatialGrid, dynamic):
+        self.static_grid = static_grid
+        self.dynamic = list(dynamic)
+        self._dynamic_grid = _SpatialGrid(self.dynamic) if len(self.dynamic) > 64 else None
+
+    def __len__(self):
+        return len(self.static_grid.boxes) + len(self.dynamic)
+
+    def __iter__(self):
+        yield from self.dynamic
+        yield from self.static_grid.boxes
+
+    def collides(self, box, original, *, tolerance: float, use_max_margin: bool) -> bool:
+        bx0, by0, bx1, by1 = box
+        dyn_iter = self._dynamic_grid.candidates(box) if self._dynamic_grid is not None else self.dynamic
+        for other in dyn_iter:
+            if other[2] <= bx0 or other[0] >= bx1 or other[3] <= by0 or other[1] >= by1:
+                continue
+            inter = intersection(box, other)
+            if inter <= tolerance:
+                continue
+            orig_inter = intersection(original, other)
+            limit = max(tolerance, orig_inter) if use_max_margin else orig_inter + tolerance
+            if inter > limit:
+                return True
+        for other in self.static_grid.candidates(box):
+            if other[2] <= bx0 or other[0] >= bx1 or other[3] <= by0 or other[1] >= by1:
+                continue
+            inter = intersection(box, other)
+            if inter <= tolerance:
+                continue
+            orig_inter = intersection(original, other)
+            limit = max(tolerance, orig_inter) if use_max_margin else orig_inter + tolerance
+            if inter > limit:
+                return True
+        return False
+
+
 def expanded_boxes(box, obstacles, page_box):
     """Small, bounded steps; reject new intersections, including thin rules."""
     from babeldoc.format.pdf.document_il import Box
     original = bounds(box)
     yield copy.copy(box)
+    is_spatial = isinstance(obstacles, _SpatialObstacles)
     for down, right, up in ((2, 0, 0), (4, 0, 0), (6, 0, 0), (10, 0, 0), (16, 0, 0),
                             (0, 2, 0), (0, 4, 0), (0, 8, 0), (0, 16, 0), (2, 4, 0), (4, 8, 0),
                             (0, 0, 2), (0, 0, 3), (0, 4, 2), (0, 8, 3), (0, 16, 3), (0, 24, 3),
@@ -98,7 +189,10 @@ def expanded_boxes(box, obstacles, page_box):
         candidate = (original[0], original[1] - down, original[2] + right, original[3] + up)
         if candidate[1] < page_box[1] + 6 or candidate[2] > page_box[2] - 6 or candidate[3] > page_box[3] - 6:
             continue
-        if any(intersection(candidate, other) > intersection(original, other) + .01 for other in obstacles):
+        if is_spatial:
+            if obstacles.collides(candidate, original, tolerance=.01, use_max_margin=False):
+                continue
+        elif any(intersection(candidate, other) > intersection(original, other) + .01 for other in obstacles):
             continue
         yield Box(*candidate)
 
@@ -279,6 +373,7 @@ class LayoutPolicy:
         self.request_keys = ParagraphIdMap(self.identities, default_factory=set)
         self.review_trace = ParagraphIdMap(self.identities)
         self.compact_cell_floors = ParagraphIdMap(self.identities)
+        self._page_static_grids = {}
         self.reference_boundary = {}
         if source and translator:
             from linguafloat.document_scientific import ScientificLayout
@@ -372,21 +467,22 @@ class LayoutPolicy:
         from linguafloat.document_proof_fragments import resistivity_witnesses
         self.source_resistivity = resistivity_witnesses(self.source_words.values())
 
-    def obstacles(self, page, paragraph):
-        result = [tuple(r["box"]) for r in self.retained_regions.get(page.page_number, [])]
-        height=page.cropbox.box.y2-page.cropbox.box.y
-        for area in self.frontmatter.get(page.page_number,[])+self.graphic_regions.get(page.page_number,[]):
+    def _static_page_grid(self, page):
+        key = (id(page), len(getattr(page, "pdf_curve", ())), len(getattr(page, "pdf_character", ())))
+        grid = self._page_static_grids.get(key)
+        if grid is not None:
+            return grid
+        static_boxes = []
+        height = page.cropbox.box.y2 - page.cropbox.box.y
+        for area in self.frontmatter.get(page.page_number, []) + self.graphic_regions.get(page.page_number, []):
             from linguafloat.document_geometry import protected_pdf_box
-            result.append(protected_pdf_box(area,height))
+            static_boxes.append(protected_pdf_box(area, height))
         if self.reference_boundary:
             from linguafloat.document_references import reference_boxes
-            result.extend(self.reference_boundary.get('pdf_boxes',{}).get(str(page.page_number)) or [(x0,height-y1,x1,height-y0) for x0,y0,x1,y1 in reference_boxes(self.reference_boundary,page.page_number)])
-        for other in page.pdf_paragraph:
-            if other is paragraph:
-                continue
-            box = bounds(other)
-            if box:
-                result.append(box)
+            static_boxes.extend(
+                self.reference_boundary.get('pdf_boxes', {}).get(str(page.page_number))
+                or [(x0, height - y1, x1, height - y0) for x0, y0, x1, y1 in reference_boxes(self.reference_boundary, page.page_number)]
+            )
         for name in ("pdf_figure", "pdf_form", "pdf_curve", "pdf_rectangle", "pdf_character"):
             for item in getattr(page, name, []):
                 if name == "pdf_character" and not (item.char_unicode or "").strip():
@@ -394,8 +490,23 @@ class LayoutPolicy:
                 box = bounds(getattr(item, "visual_bbox", None)) or bounds(item)
                 if box:
                     # Give zero-width vector rules a real collision boundary.
-                    result.append((box[0] - .3, box[1] - .3, box[2] + .3, box[3] + .3))
-        return result
+                    static_boxes.append((box[0] - .3, box[1] - .3, box[2] + .3, box[3] + .3))
+        grid = _SpatialGrid(static_boxes)
+        self._page_static_grids[key] = grid
+        return grid
+
+    def obstacles(self, page, paragraph):
+        dynamic = [tuple(r["box"]) for r in self.retained_regions.get(page.page_number, [])]
+        for other in page.pdf_paragraph:
+            if other is paragraph:
+                continue
+            box = bounds(other)
+            if box:
+                dynamic.append(box)
+        static_grid = self._static_page_grid(page)
+        if len(static_grid.boxes) + len(dynamic) > 64:
+            return _SpatialObstacles(static_grid, dynamic)
+        return dynamic + static_grid.boxes
 
     def prepare_page(self, page):
         if id(page) in self.prepared:
@@ -757,7 +868,10 @@ class LayoutPolicy:
                 box = (box[0]-left, box[1]-bottom, box[2]+right, box[3]+top)
             if box[0] < page_box[0] - .5 or box[1] < page_box[1] - .5 or box[2] > page_box[2] + .5 or box[3] > page_box[3] + .5:
                 return False
-            if any(intersection(box, other) > max(.5, intersection(original, other)) for other in obstacles):
+            if isinstance(obstacles, _SpatialObstacles):
+                if obstacles.collides(box, original, tolerance=.5, use_max_margin=True):
+                    return False
+            elif any(intersection(box, other) > max(.5, intersection(original, other)) for other in obstacles):
                 return False
             if not getattr(unit, "is_space", False):
                 lines[round(getattr(unit, "_lf_line_y", box[1]), 1)].append(box)
@@ -1361,7 +1475,7 @@ class LayoutPolicy:
             self._patch_tx.restore()
             self._patch_tx = None
         for attr in ("source_characters", "source_lines", "source_words", "source_subscripts",
-                     "source_structures", "caption_words", "native_blocks"):
+                     "source_structures", "caption_words", "native_blocks", "_page_static_grids"):
             mapping = getattr(self, attr, None)
             if isinstance(mapping, dict):
                 mapping.clear()

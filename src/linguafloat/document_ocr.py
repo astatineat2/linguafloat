@@ -19,7 +19,7 @@ def undo_classifier_rotation(points, quad):
 class DocumentRapidOCR(RapidOCR):
     def build_final_output(self, ori_img, det_res, cls_res, rec_res, cropped_img_list, op_record):
         decisions = getattr(cls_res, "cls_res", None) or ()
-        threshold = self.text_cls.cls_thresh
+        threshold = getattr(self.text_cls, "cls_thresh", 0.9)
         self._word_rotations = [
             i < len(decisions) and "180" in decisions[i][0] and decisions[i][1] > threshold
             for i, text in enumerate(rec_res.txts or ()) if text.strip()]

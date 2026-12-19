@@ -1040,6 +1040,27 @@ def headed_numbered_columns(page, lines=None):
                 evidence='headed-terminal-numbered-columns', policy='bibliography-only-v3')
 
 
+_SCAN_REF_CUE = re.compile(
+    r"^(?:[IVXLCDM\d]+[.)]?\s*)?"
+    r"(?:r\s*e\s*f\s*e\s*r\s*e\s*n\s*c\s*e\s*s|references(?:\s+and\s+notes)?|notes\s+and\s+references"
+    r"|bibliography|literature\s+cited|works\s+cited|cited\s+literature|参考\s*文献|引用\s*文献)"
+    r"[\s:.\-—]*$",
+    re.I,
+)
+
+
+def _has_scan_reference_cue(text):
+    if not text or not text.strip():
+        return False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or len(line) > 64:
+            continue
+        if is_heading(line) or _SCAN_REF_CUE.fullmatch(line):
+            return True
+    return False
+
+
 def _reference_ocr(ocr, page, total, emit, *, continuation=False):
     number = page.number + 1
     action = "核对参考文献续页" if continuation else "查找参考文献标题"
@@ -1079,10 +1100,16 @@ def _pdf_start(source, control, emit):
             verified=cropped_bibliography(page)
             if verified:return verified
         text = page.get_text("text")
-        scanned = has_scanned_text_layer(page) or needs_page_ocr(page, text)
+        has_hidden = has_scanned_text_layer(page)
+        scanned = has_hidden or needs_page_ocr(page, text)
         if cropped and scanned:
             continue
         if scanned:
+            # Searchable scans already carry a hidden OCR layer; avoid running
+            # full-page RapidOCR on dozens of body pages that contain no
+            # reference-heading cue. Candidate pages are still verified via OCR.
+            if has_hidden and text.strip() and not _has_scan_reference_cue(text):
+                continue
             lines = _reference_ocr(ocr, page, len(source), emit)
         else:
             lines = _digital_lines(page)
