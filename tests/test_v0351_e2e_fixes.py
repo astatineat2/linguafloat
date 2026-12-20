@@ -132,3 +132,16 @@ def test_release_chunk_memory_frees_page_references_and_creator():
     assert list(policy.paragraph_pages.keys()) == [202]
     assert policy.font_bindings == {}
     assert policy.creator is None
+
+
+def test_document_prompts_preserve_author_names_verbatim():
+    """Document translation instructions must explicitly forbid transliterating author names."""
+    from linguafloat import document_context
+    from linguafloat.document_core import DocumentTranslator
+
+    assert "never transliterate author names" in document_context.INSTRUCTIONS
+    dummy = object.__new__(DocumentTranslator)
+    dummy.job = SimpleNamespace(target="zh-Hans")
+    msgs = dummy.messages("Jairo Sinova")
+    assert "do not transliterate" in msgs[0]["content"].lower()
+

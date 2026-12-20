@@ -29,7 +29,7 @@ INSTRUCTIONS = (
     "All document definitions and completed translation pairs are candidates, not confirmed terminology. "
     "Use source evidence for the SAME concept consistently; do not assume an ambiguous acronym's "
     "expansion or force one translation on different concepts. Keep abbreviations where the source uses them. "
-    "Retain Latin scientific names and strain identifiers verbatim, including case and digits. "
+    "Retain Latin scientific names, paper author personal names, and strain identifiers verbatim, including case and digits; never transliterate author names. "
     "Do not make the first completed translation canonical or resolve conflicting candidates by proximity. "
     "Neighbor excerpts may be incomplete: translate only the current target, never copy or omit text "
     "because it also occurs in the reference. Do not add facts, definitions or conclusions. "

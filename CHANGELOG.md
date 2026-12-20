@@ -1,5 +1,26 @@
 # 更新日志
 
+## v0.35.2 · 2026-12-20
+
+- **作者人名保留原名不音译**：
+  - `document_context.py` / `document_core.py`：在文档级翻译系统提示词中明确约束保留论文作者原名（不音译为中文），解决 GPT 等模型在论文首页偶发将部分作者音译、风格不统一的问题。
+
+## v0.35.1 · 2026-12-20
+
+- **修复老版本覆盖升级残留旧版依赖（P0）**：
+  - `scripts/installer/LinguaFloat.iss`：新增 `[InstallDelete]`，覆盖安装前清理 `{app}\document-runtime` 与 `{app}\_internal`（完整保留 AppData 用户配置、历史与密钥），彻底消除从 `v0.30/v0.31` 升级后残留 `babeldoc-0.6.2` 触发版本契约报错的问题。
+  - `document_engine.py`：新增 `_highest_installed_version()` 兜底解析逻辑。
+- **修复综述长文目录塌缩**：
+  - `document_contents.py`：放宽 `_group_rows()` 纵坐标容差并支持右对齐分离页码列，实测 `RevModPhys.87.1213.pdf` 第 1–2 页全部 40 条目录逐条分行对齐。
+- **长文分块翻译内存优化**：
+  - `document_layout.py`：`release_chunk_memory()` 同步释放已完成分块的 `paragraph_pages`、`font_bindings` 与 `creator` 引用；47 页长文实测峰值内存由 `3735 MB` 降至 `~2803–2853 MB`（降低约 24%）。
+
+## v0.31.0 – v0.35.0 · 2026-12-19 – 2026-12-20
+
+- **引擎与运行时重构**：移除 `pdf2zh-next`，通过 `document_engine.py` 适配器直连 `BabelDOC 0.6.4` 与 `RapidOCR 3.10.1`，引入事务化 PDF 补丁与运行契约校验。
+- **高密度矢量图与长文性能跃升**：新增空间网格索引（`_SpatialGrid`）、C-正则无损内容流解析器（`document_fast_parse.py`）、`get_text("dict")` 跳过图像解码与共享 `TextPage`，以及超过 30 页自动 20 页分块翻译与合并；13.7 万矢量曲线长文实测 48 页全通、0 处未翻译区、无卡死丢线。
+- **参考文献边界与扫描件增强**：支持扫描件作者-年份续页与 OCR 模糊标题识别、东亚连字符首字母缩写及 PRL 引文引导词，用户反馈的高难语料参考文献边界 100% 闭合。
+
 ## v0.30.5 · 2026-12-18
 
 - **前端外观精修（Privacyboard 浅色紫调风格升级）**：
