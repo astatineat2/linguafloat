@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.35.3 · 2026-12-20
+
+- **7 类通用根因批量修复（按版式与机制大类治理）**：
+  - **B1 旋转页面全支持（`/Rotate 90/180/270`）**：`document_pdf.py` / `document_clip.py` / `document_failures.py` / `document_references.py` 在双语并排合成、局部原文恢复与未翻译红框标注中统一归一化旋转页坐标，彻底消除横版旋转表在单语与双语 PDF 中右半部裁切（47 页 RMP P40–P41 实测左右栏 `Mo` 至 `Reference` 100% 完整保留）及红框错位问题，并避免旋转续页触发参考文献扫描报错。
+  - **B2 图注/表注防红线削字**：`document_layout.py` 为 `graphic_source` 保护框引入字体下伸部净空保护（同时在 `expanded_boxes` 与 `safe_placement` 中强制零侵入），`document_pdf.py` 新增红线涂白前后框外字形守恒检测；47 页 RMP P16 表 I 注底行 `Otani (2007)`、`(10) Ando (2008)`、`(11) Liu (2011)` 实测 100% 完整保留。
+  - **B3 跨公式小数边界双向锁定**：`document_scientific.py` 支持带 `<style>` 标签的尾部小数前缀（如 `<style>2</style>.`）与前导小数续段（如 `.<style>113 </style>`）双向锁定；DeepSeek（`deepseek-v4.1-flash`）实测 RMP P15/P28/P30 原三块大面积未翻译红框（7.1% / 17.1% / 8.3%）全部清零并完整保留 `5.3 Å²`、`αSH = 0.113`、`8.2×10²`、`5.7×10³`。
+  - **B4 维度词 `1D–4D` 与中英文图号防误伤**：`document_quantities.py` 补全 `1D ↔ 一维` 与中文紧邻 `（3D模型）` 映射，精确区分原子轨道 `3d/4d`、时长 `1 d`、序数词 `第一维度`/`统一维度` 与中英文图号（`Fig. 2d`、`图 2d`、`扩展数据图 2d`）。
+  - **B5/B6 单条右栏参考文献与多段独立 References**：`document_references.py`（`bibliography-only-v4`）支持页底右栏单条编号文献结合下一页连续编号证据自动确认，不再将整页判入 `uncertain_pages`；支持同一论文内多段独立 `References`（如 Nature/Science 主文 `References` + `Methods` 后第二段 `References`），同步升级 `document_frontmatter.py` / `document_navigation.py` / `document_worker.py`；Nature Physics 18 页实测第 5 页红框彻底消除，第 7–8 页两段参考文献精准跳过，第 8 页 `致谢` 与 `作者贡献` 完整译出（整本 18 页 0 处未翻译）。
+  - **B7 目录拆分防重叠双字形**：`document_contents.py` / `document_layout.py` 在重建目录条目时自动吸收并移除被覆盖的孤立前导序号残留段落，并赋予目录条目独立渲染序偏移，彻底消除 RMP 第 2 页目录 `4` 重叠双影（`'44'`）。
+- **项目级 QA Skill 与自动化盲检硬门禁**：
+  - 新增 `.agents/skills/linguafloat-pdf-qa/SKILL.md` 固化“按类根治 + 禁止仅看说明文件验收 + 必看视觉渲染图”规范；升级 `scripts/pdf_blind_audit.py` 新增字形重叠、红线削字/白框遮盖、旋转双语裁切与大面积未翻译区硬门禁（47 页 RMP 实测 0 `fail`）。
+
 ## v0.35.2 · 2026-12-20
 
 - **作者人名保留原名不音译**：

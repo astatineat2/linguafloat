@@ -379,11 +379,20 @@ def append_bilingual(dual, source, number, fragment, arrangement):
             (fragment, index, fitz.Rect(left.width + gap, header, sheet.rect.width, header + right.height)),
         ):
             # Blank pages have no content stream and cannot be shown with show_pdf_page.
-            if document[page_no].get_contents():
-                sheet.show_pdf_page(rect, document, page_no)
+            page = document[page_no]
+            if page.get_contents():
+                if page.rotation:
+                    # PyMuPDF show_pdf_page ignores source /Rotate and clips rotated
+                    # landscape pages to their unrotated mediabox. Bake rotation into
+                    # a single-page copy so 90/180/270 panels render unclipped.
+                    with fitz.open() as normalized:
+                        normalized.insert_pdf(document, from_page=page_no, to_page=page_no, links=False, annots=False)
+                        normalized[0].remove_rotation()
+                        sheet.show_pdf_page(rect, normalized, 0)
+                else:
+                    sheet.show_pdf_page(rect, document, page_no)
             # show_pdf_page copies drawing operators, not link annotations.
             # These panels use the native page size; external destinations stay exact.
-            page = document[page_no]
             links = page.get_links()
             for button in printed_uri_buttons(page):
                 if not any(button['from'].intersects(link['from']) for link in links):
@@ -1390,6 +1399,12 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                         fragment.insert_pdf(rendered, from_page=index, to_page=index)
                 if layout is not None:
                     append_packed_continuations(fragment, rendered, number, indices, layout, control)
+                source_rotated = bool(source[number].rotation)
+                if fragment[0].rotation:
+                    # Normalize rotated pages (90/180/270) before redaction, source
+                    # recovery, and enhancement so display coordinates past unrotated
+                    # mediabox width are never clipped.
+                    fragment[0].remove_rotation()
                 started = active_clock(control)
                 regions = (retained_regions or {}).get(number, [])
                 skipped_offpage=set()
@@ -1419,8 +1434,28 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                 if draw_regions:
                     from linguafloat.document_clip import prepare_text_redaction
                     prepare_text_redaction(fragment[0])
+                def _outside_chars_snapshot(page_obj, clip_rect, margin=1.5):
+                    out = {}
+                    raw = page_obj.get_text("rawdict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
+                    for blk in raw.get("blocks", ()):
+                        if blk.get("type") != 0:
+                            continue
+                        for ln in blk.get("lines", ()):
+                            for sp in ln.get("spans", ()):
+                                for ch in sp.get("chars", ()):
+                                    c = ch.get("c", "")
+                                    if not c or c.isspace():
+                                        continue
+                                    bx0, by0, bx1, by1 = ch["bbox"]
+                                    cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+                                    if (cx < clip_rect.x0 - margin or cx > clip_rect.x1 + margin
+                                            or cy < clip_rect.y0 - margin or cy > clip_rect.y1 + margin):
+                                        key = (round(cx, 1), round(cy, 1), c)
+                                        out[key] = out.get(key, 0) + 1
+                    return out
                 for region,rect in draw_regions:
                     control.checkpoint()
+                    outside_before = _outside_chars_snapshot(fragment[0], rect) if region.get("kind") == "graphic_source" else None
                     if region.get("kind")=="graphic_source":
                         fragment[0].add_redact_annot(rect,fill=False,cross_out=False)
                         fragment[0].apply_redactions(images=0,graphics=0,text=0)
@@ -1433,6 +1468,16 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                         fragment[0].apply_redactions(images=0, graphics=0, text=0)
                     from linguafloat.document_clip import show_source_region
                     show_source_region(fragment[0],rect,source,number,actual_text=region.get('actual_text'))
+                    if outside_before is not None:
+                        outside_after = _outside_chars_snapshot(fragment[0], rect)
+                        lost = sum(max(0, cnt - outside_after.get(k, 0)) for k, cnt in outside_before.items())
+                        if lost > 0:
+                            region["redaction_outside_loss"] = lost
+                            import logging
+                            logging.getLogger(__name__).warning(
+                                "Graphic source redaction on page %d dropped %d outside-centered glyphs near %s",
+                                number + 1, lost, tuple(round(v, 1) for v in rect),
+                            )
                 measured("局部原文恢复", started, number)
                 if enhance:
                     enhance(source[number],fragment[0])
@@ -1490,7 +1535,24 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                 from linguafloat.document_failures import mark_pdf
                 progress(f"定位未翻译标记 · 第 {ordinal}/{len(pages)} 页", number)
                 started = active_clock(control)
-                mark_pdf(fragment[0], [r for r in regions if id(r) not in skipped_offpage], number, control=control)
+                mark_targets = [r for r in regions if id(r) not in skipped_offpage]
+                if source_rotated and mark_targets:
+                    original_page = source[number]
+                    mtx = original_page.transformation_matrix * original_page.rotation_matrix
+                    mapped = []
+                    for r in mark_targets:
+                        copy_r = dict(r)
+                        if copy_r.get("coordinates", "bottom-left") == "bottom-left":
+                            copy_r["box"] = list(fitz.Rect(copy_r["box"]) * mtx)
+                            copy_r["coordinates"] = "top-left"
+                        mapped.append((r, copy_r))
+                    mark_pdf(fragment[0], [c for _, c in mapped], number, control=control)
+                    for orig_r, copy_r in mapped:
+                        for k in ("id", "label_box", "outline_segments", "marked"):
+                            if k in copy_r:
+                                orig_r[k] = copy_r[k]
+                else:
+                    mark_pdf(fragment[0], mark_targets, number, control=control)
                 measured("未翻译区域标记", started, number)
                 started = active_clock(control)
                 if number == 0 and masthead:

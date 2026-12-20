@@ -162,9 +162,17 @@ def execute(job, key, store, control, emit, translator=None):
                 outputs, warnings = processor(job, translator, work, emit)
             if job.skip_references and job.reference_boundary:
                 boundary = job.reference_boundary
-                location = (f"原始第 {boundary['page'] + 1} 页" + ("右栏" if boundary.get("column")=="right" else "") if "page" in boundary
-                            else boundary.get("section", "Word 正文") + "第 " + str(boundary.get("paragraph", "?")) + " 段")
-                warnings.append(f"已保护参考文献：从{location}“{boundary.get('title', '参考文献')}”起的已确认参考文献区域保留原文；后续独立章节继续翻译。")
+                sections = boundary.get("sections", [])
+                if len(sections) > 1:
+                    locs = "、".join(
+                        f"原始第 {sec['page'] + 1} 页" + ("右栏" if sec.get("column") == "right" else "")
+                        for sec in sections
+                    )
+                    warnings.append(f"已保护参考文献（共 {len(sections)} 处：{locs}）：已确认的参考文献区域保留原文；中间及后续独立章节继续翻译。")
+                else:
+                    location = (f"原始第 {boundary['page'] + 1} 页" + ("右栏" if boundary.get("column")=="right" else "") if "page" in boundary
+                                else boundary.get("section", "Word 正文") + "第 " + str(boundary.get("paragraph", "?")) + " 段")
+                    warnings.append(f"已保护参考文献：从{location}“{boundary.get('title', '参考文献')}”起的已确认参考文献区域保留原文；后续独立章节继续翻译。")
                 if boundary.get("uncertain_end"):
                     warnings.append(f"原始第 {boundary['uncertain_end']['page'] + 1} 页起未确认参考文献续页范围，"
                                     "未自动保护后续正文；请核对参考文献与附录。")

@@ -1152,8 +1152,51 @@ def _reference_ocr(ocr, page, total, emit, *, continuation=False):
     return ocr.recognize(page, positioned=True)
 
 
+def _single_right_anchor_continues(source, number, anchor):
+    """Confirm a lone bottom-right numbered reference continues on the next page."""
+    if re.match(r"^\s*\(\d+\)", anchor["text"]):
+        return False
+    first_num = _reference_number(anchor)
+    if first_num is None or number + 1 >= len(source):
+        return False
+    next_page = source[number + 1]
+    if not _unrotated_reference_frame(next_page):
+        return False
+    next_lines = _digital_lines(next_page)
+    if not next_lines:
+        return False
+    margin = [r for r in next_lines if _is_repeated_margin_line(source, number + 1, r)]
+    col_lines = [r for r in next_lines if r not in margin]
+    split = _reference_column_split(col_lines, next_page)
+    col_lines.sort(key=lambda r: (split is not None and r["box"][0] >= split, r["box"][1], r["box"][0]))
+    col_lines = _join_numbered_publication_lines(col_lines, split)
+    cite_lines = _citation_lines(_citation_rows_without_folio(col_lines, next_page))
+    if _numbered_citation_evidence(cite_lines, start=first_num + 1, count=2):
+        return True
+    if (_numbered_citation_evidence(cite_lines, start=first_num + 1, count=1)
+            and any(AFTER_REFERENCES.match(r["text"].strip()) for r in col_lines)):
+        return True
+    return False
+
+
+def _box_after_end_marker(box, end_marker):
+    split = end_marker.get("split_x")
+    col = end_marker.get("column")
+    ey = end_marker["y"]
+    if split is None or col == "full":
+        return box[1] >= ey - 1
+    if col == "right":
+        return box[0] >= split - 2 and box[1] >= ey - 1
+    return box[0] >= split - 2 or box[1] >= ey - 1
+
+
 def _pdf_start(source, control, emit):
     """Return the first credible heading's page and top coordinate."""
+    return _pdf_start_from(source, control, emit)
+
+
+def _pdf_start_from(source, control, emit, *, start_page=0, after_end=None, headed_only=False):
+    """Locate a credible References heading starting at or after start_page."""
     from linguafloat.document_pdf import DocumentOcr, has_scanned_text_layer, needs_page_ocr
 
     ocr = DocumentOcr()
@@ -1181,7 +1224,7 @@ def _pdf_start(source, control, emit):
         cropped = bool(page.cropbox.x0 or page.cropbox.y0)
         if not _unrotated_reference_frame(page):
             return None
-        if cropped:
+        if cropped and not headed_only:
             from linguafloat.document_source_fidelity import cropped_bibliography
             verified=cropped_bibliography(page)
             if verified:return verified
@@ -1197,7 +1240,7 @@ def _pdf_start(source, control, emit):
             # full-page RapidOCR on dozens of body pages that contain no
             # reference-heading cue. Candidate pages are still verified via OCR.
             if not force_ocr and has_hidden and text.strip() and not _has_scan_reference_cue(text):
-                if number >= tail_floor and _has_scan_citation_density(text):
+                if not headed_only and number >= tail_floor and _has_scan_citation_density(text):
                     skipped_scan_tail.append((number, page))
                 return None
             lines = _reference_ocr(ocr, page, len(source), emit)
@@ -1209,10 +1252,12 @@ def _pdf_start(source, control, emit):
             return None
         if sum(bool(re.search(r"(?:\.{3,}|…{2,}|·{3,})\s*\d+\s*$", row["text"])) for row in lines) >= 2:
             return None  # Contents pages can contain a References entry.
-        if not scanned and (columns := headed_numbered_columns(page, lines)):
+        if not headed_only and not scanned and (columns := headed_numbered_columns(page, lines)):
             return columns
         for line in lines:
             if not is_heading(line["text"]):
+                continue
+            if after_end is not None and number == start_page and not _box_after_end_marker(line["box"], after_end):
                 continue
             if scanned and (line.get("confidence", 0) < .95 or not line.get("horizontal", False)):
                 continue
@@ -1320,7 +1365,11 @@ def _pdf_start(source, control, emit):
                 boxes = [[0, top, split, page.rect.height]]
                 if right_top is not None:
                     boxes.append([split, right_top, page.rect.width, page.rect.height])
-            elif left >= middle and len(right_anchors) >= 2 and left_body:
+            elif left >= middle and left_body and (
+                len(right_anchors) >= 2
+                or (len(right_anchors) == 1 and numbered
+                    and _single_right_anchor_continues(source, number, right_anchors[0]))
+            ):
                 column = "right"
                 left_edge = max(row["box"][2] for row in left_body)
                 right_edge = min(row["box"][0] for row in right_anchors)
@@ -1359,7 +1408,7 @@ def _pdf_start(source, control, emit):
             if not numbered:
                 boundary["evidence"] = "headed-author-year-citations"
             return boundary
-        if not scanned and not cropped:
+        if not headed_only and not scanned and not cropped:
             entries = _untitled_candidate(lines, number, len(source), page)
             if entries:
                 boundary = _untitled_boundary(page, number, entries, predict(page, number))
@@ -1375,16 +1424,17 @@ def _pdf_start(source, control, emit):
                     return boundary
         return None
 
-    for number, page in enumerate(source):
-        found = _inspect_page(number, page, force_ocr=False)
+    for number in range(start_page, len(source)):
+        found = _inspect_page(number, source[number], force_ocr=False)
         if found is not None:
             return found
     # Fallback for severely degraded hidden OCR layers where the heading word
     # itself was mangled or dropped: verify high-citation-density tail pages via OCR.
-    for number, page in skipped_scan_tail:
-        found = _inspect_page(number, page, force_ocr=True)
-        if found is not None:
-            return found
+    if not headed_only:
+        for number, page in skipped_scan_tail:
+            found = _inspect_page(number, page, force_ocr=True)
+            if found is not None:
+                return found
     return None
 
 
@@ -1407,15 +1457,30 @@ def reference_page_only(boundary, number):
 
 
 def reference_after_end(boundary, number, box):
-    end = boundary.get("end", {}) if boundary else {}
-    if end.get("page") != number:
+    if not boundary:
         return False
-    split = end.get("split_x")
-    if split is None or end.get("column") == "full":
-        return box[1] >= end["y"]
-    if end.get("column") == "right":
-        return box[0] >= split and box[1] >= end["y"]
-    return box[0] >= split or box[1] >= end["y"]
+    ends = [sec["end"] for sec in boundary.get("sections", []) if sec.get("end")]
+    if not ends and boundary.get("end"):
+        ends = [boundary["end"]]
+    matched = False
+    for end in ends:
+        if end.get("page") != number:
+            continue
+        split = end.get("split_x")
+        if split is None or end.get("column") == "full":
+            hit = box[1] >= end["y"]
+        elif end.get("column") == "right":
+            hit = box[0] >= split and box[1] >= end["y"]
+        else:
+            hit = box[0] >= split or box[1] >= end["y"]
+        if hit:
+            matched = True
+            break
+    if not matched:
+        return False
+    # Never report a box as "after end" if it belongs to a subsequent References section.
+    import pymupdf as fitz
+    return not any(fitz.Rect(box).intersects(fitz.Rect(area)) for area in reference_boxes(boundary, number))
 
 
 AFTER_REFERENCES = re.compile(
@@ -1675,23 +1740,21 @@ def _citation_wraps(rows, lines, height):
             and _numbered_citation_evidence(_citation_lines([start, *tail, *prefix]), start=current, count=1))
 
 
-def pdf_boundary(source, control, emit):
-    """Locate a bounded bibliography, rather than treating the document tail as one."""
-    boundary = _pdf_start(source, control, emit)
-    if boundary and boundary.get('evidence') in {'cropped-terminal-numbered-columns',
-                                                  'headed-terminal-numbered-columns'}:
-        return boundary
-    if not boundary:
-        return None
+def _trace_reference_section(source, control, emit, boundary, ocr):
+    """Trace one headed bibliography section from its start until end-of-section."""
     from linguafloat.document_pdf import DocumentOcr, has_scanned_text_layer, needs_page_ocr
     areas, whole, splits, publisher = {}, [], {}, {}
     last_number = None
-    ocr = None
     for number in range(boundary["page"], len(source)):
         control.checkpoint()
         page = source[number]
         if not _unrotated_reference_frame(page):
-            raise DocumentError(f"第 {number + 1} 页参考文献范围使用未验证的旋转或裁剪坐标。")
+            if number == boundary["page"]:
+                raise DocumentError(f"第 {number + 1} 页参考文献范围使用未验证的旋转或裁剪坐标。")
+            boundary["uncertain_end"] = dict(page=number, reason="rotated-or-cropped-continuation")
+            emit({"type": "progress", "stage": "解析中", "value": None,
+                  "message": f"第 {number + 1} 页为旋转或裁剪页面，停止向后延续参考文献保护范围。"})
+            break
         scanned = has_scanned_text_layer(page) or needs_page_ocr(page, page.get_text("text"))
         lines = _digital_lines(page)
         if scanned:
@@ -1709,8 +1772,17 @@ def pdf_boundary(source, control, emit):
             lines = _join_numbered_publication_lines(lines, split)
         boxes = boundary["boxes"] if number == boundary["page"] else [[0, 0, page.rect.width, page.rect.height]]
         # A cited title mentioning an appendix does not qualify as a heading.
-        endings = [r for r in lines if _reference_section_end(r, lines, page, split, scanned)
-                   and any(b[0] <= r["box"][0] < b[2] and b[1] <= r["box"][1] < b[3] for b in boxes)]
+        # On a section's start page, ignore any heading above the section's own start
+        # (protects against uncertain full-page boxes picking an earlier Methods heading).
+        endings = [
+            r for r in lines if _reference_section_end(r, lines, page, split, scanned)
+            and any(b[0] <= r["box"][0] < b[2] and b[1] <= r["box"][1] < b[3] for b in boxes)
+            and (
+                number > boundary["page"]
+                or r["box"][1] > boundary["y"] + 2
+                or (split is not None and boundary.get("column") != "right" and r["box"][0] >= split)
+            )
+        ]
         end = endings[0] if endings else None
         prefix = lines[:lines.index(end)] if end else lines
         inside = [r for r in prefix if r['horizontal'] and not is_heading(r['text'])
@@ -1730,6 +1802,8 @@ def pdf_boundary(source, control, emit):
         if numbered_body is not None:
             end = numbered_body
             prefix = lines[:lines.index(end)]
+            inside = [r for r in prefix if r['horizontal'] and not is_heading(r['text'])
+                      and any(b[0] <= r['box'][0] < b[2] and b[1] <= r['box'][1] < b[3] for b in boxes)]
         if number > boundary["page"] and (not end or any(_reference_number(r) is not None for r in prefix)) and not _reference_continues(
                 prefix, last_number, split, author_year=boundary.get("evidence") == "headed-author-year-citations",
                 page=None if scanned else page, scanned=scanned):
@@ -1740,28 +1814,32 @@ def pdf_boundary(source, control, emit):
         end_column = ("full" if split is None or (end and end["box"][0] < split < end["box"][2])
                       else "right" if end and end["box"][0] >= split else "left")
         if end and number not in boundary.get("uncertain_pages", []):
-            clipped = []
-            cut = end['box'][1]
-            if not scanned:
-                # Use the empty gap, not the first prose glyph's ink edge, to
-                # keep the following paragraph's taller font box outside.
-                above = [r['box'][3] for r in prefix if r.get('horizontal')
-                         and (end_column == 'full' or (r['box'][0] >= split) == (end_column == 'right'))
-                         and any(b[0] <= r['box'][0] < b[2] and b[1] <= r['box'][1] < b[3] for b in boxes)]
-                if above and max(above) < cut:
-                    cut -= min(3, (cut-max(above)) / 2)
-            for x0, y0, x1, y1 in boxes:
-                if end_column == "right":
-                    if x0 < split:
-                        clipped.append([x0, y0, min(x1, split), y1])
-                    if x1 > split and cut > y0:
-                        clipped.append([max(x0, split), y0, x1, cut])
-                elif end_column == "left":
-                    if x0 < split and cut > y0:
-                        clipped.append([x0, y0, min(x1, split), cut])
-                elif cut > y0:
-                    clipped.append([x0, y0, x1, cut])
-            boxes = clipped
+            inside_body = [r for r in inside if r not in margin]
+            if number > boundary["page"] and not inside_body:
+                boxes = []
+            else:
+                clipped = []
+                cut = end['box'][1]
+                if not scanned:
+                    # Use the empty gap, not the first prose glyph's ink edge, to
+                    # keep the following paragraph's taller font box outside.
+                    above = [r['box'][3] for r in prefix if r.get('horizontal')
+                             and (end_column == 'full' or (r['box'][0] >= split) == (end_column == 'right'))
+                             and any(b[0] <= r['box'][0] < b[2] and b[1] <= r['box'][1] < b[3] for b in boxes)]
+                    if above and max(above) < cut:
+                        cut -= min(3, (cut-max(above)) / 2)
+                for x0, y0, x1, y1 in boxes:
+                    if end_column == "right":
+                        if x0 < split:
+                            clipped.append([x0, y0, min(x1, split), y1])
+                        if x1 > split and cut > y0:
+                            clipped.append([max(x0, split), y0, x1, cut])
+                    elif end_column == "left":
+                        if x0 < split and cut > y0:
+                            clipped.append([x0, y0, min(x1, split), cut])
+                    elif cut > y0:
+                        clipped.append([x0, y0, x1, cut])
+                boxes = clipped
         if boxes:
             areas[str(number)] = boxes
             if number > boundary["page"] and not end:
@@ -1779,8 +1857,75 @@ def pdf_boundary(source, control, emit):
                                              for b in boxes) and (n := _reference_number(row)) is not None]
         if numbers:
             last_number = numbers[-1]
+    return areas, whole, splits, publisher, ocr
+
+
+def pdf_boundary(source, control, emit):
+    """Locate one or more bounded bibliography sections, rather than treating the tail as one."""
+    boundary = _pdf_start(source, control, emit)
+    if boundary and boundary.get('evidence') in {'cropped-terminal-numbered-columns',
+                                                  'headed-terminal-numbered-columns'}:
+        return boundary
+    if not boundary:
+        return None
+    areas, whole, splits, publisher = {}, [], {}, {}
+    uncertain = list(boundary.get("uncertain_pages", []))
+    sections = []
+    ocr = None
+    current = boundary
+    while current is not None:
+        sec_areas, sec_whole, sec_splits, sec_publisher, ocr = _trace_reference_section(
+            source, control, emit, current, ocr
+        )
+        for key, box_list in sec_areas.items():
+            existing = areas.setdefault(key, [])
+            for b in box_list:
+                if b not in existing:
+                    existing.append(b)
+        for pno in sec_whole:
+            if pno not in whole:
+                whole.append(pno)
+        splits.update(sec_splits)
+        for key, pub_list in sec_publisher.items():
+            existing = publisher.setdefault(key, [])
+            for b in pub_list:
+                if b not in existing:
+                    existing.append(b)
+        for pno in current.get("uncertain_pages", []):
+            if pno not in uncertain:
+                uncertain.append(pno)
+        sections.append({
+            "page": current["page"],
+            "y": current["y"],
+            "title": current.get("title", "References"),
+            "column": current.get("column", "full"),
+            "boxes": current.get("boxes", []),
+            **({"end": current["end"]} if "end" in current else {}),
+            **({"uncertain_end": current["uncertain_end"]} if "uncertain_end" in current else {}),
+        })
+        # Only scan for a subsequent independent References section (e.g. Nature/Science
+        # Methods References) when the previous section terminated cleanly at a following heading.
+        sec_end = current.get("end")
+        if not sec_end or current.get("uncertain_end"):
+            break
+        nxt = _pdf_start_from(source, control, emit, start_page=sec_end["page"], after_end=sec_end, headed_only=True)
+        if nxt is None or (nxt["page"] == current["page"] and abs(nxt["y"] - current["y"]) < 2):
+            break
+        current = nxt
+    whole.sort()
+    uncertain.sort()
+    boundary["uncertain_pages"] = uncertain
+    boundary["sections"] = sections
+    if sections and "end" in sections[-1]:
+        boundary["end"] = sections[-1]["end"]
+    else:
+        boundary.pop("end", None)
+    if sections and "uncertain_end" in sections[-1]:
+        boundary["uncertain_end"] = sections[-1]["uncertain_end"]
+    else:
+        boundary.pop("uncertain_end", None)
     boundary.update(page_boxes=areas, whole_pages=whole, column_splits=splits, publisher_boxes=publisher,
-                    policy="bibliography-only-v3")
+                    policy="bibliography-only-v4")
     from pymupdf import Rect
     pdf_boxes = {index: [list(Rect(b) * ~source[int(index)].transformation_matrix)
                          for b in reference_boxes(boundary, int(index))]

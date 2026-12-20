@@ -74,16 +74,20 @@ def _native_note_tables(page):
 
 
 def repair(source,target,areas,translator):
-    if source.rotation==target.rotation==90 and not source.cropbox.x0 and not source.cropbox.y0:
+    if source.rotation==90 and target.rotation in (0, 90) and not source.cropbox.x0 and not source.cropbox.y0:
         # Never change the input PDF's rotation, even transiently. Native text
-        # and drawing coordinates of both pages are unrotated for this pass.
+        # and drawing coordinates of both pages are unrotated for this pass;
+        # if target was already normalized via remove_rotation() (rotation==0),
+        # run the display-coordinate path directly without flipping rotation.
         with pdf.open() as native:
             native.insert_pdf(source.parent,from_page=source.number,to_page=source.number)
             p=native[0];p.set_rotation(0);tables=_native_note_tables(p)
             if not tables:return []
-            target.set_rotation(0)
+            target_was_rotated = (target.rotation == 90)
+            if target_was_rotated:
+                target.set_rotation(0)
             try:
-                records=_repair(p,target,tables,translator,source.number)
+                records=_repair(p,target,tables,translator,source.number) if target_was_rotated else []
                 if records or translator.job.target!='zh-Hans':return records
                 # Some output streams are already turned into display coordinates.
                 # Confirm the complete line, not merely the presence of "Note:".
@@ -106,7 +110,9 @@ def repair(source,target,areas,translator):
                     write_row(target,dict(box=list(box),text=value,baseline=box.y1-size*.36,size=size),clip=extent)
                     records.append(dict(page=source.number+1,stage='旋转表注',source=src,box=list(box),coordinates='top-left',status='translated'))
                 return records
-            finally:target.set_rotation(90)
+            finally:
+                if target_was_rotated:
+                    target.set_rotation(90)
     return _repair(source,target,areas,translator,source.number)
 
 

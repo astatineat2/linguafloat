@@ -70,16 +70,17 @@ def mark_pdf(page, regions, page_number, control=None, *, text_boxes=()):
     if control:
         control.checkpoint()
     rotation = page.rotation
+    derot = page.derotation_matrix if rotation else None
     try:
         if rotation:
             page.set_rotation(0)
-        return _mark_unrotated_pdf(page, regions, page_number, control, text_boxes)
+        return _mark_unrotated_pdf(page, regions, page_number, control, text_boxes, derot=derot)
     finally:
         if rotation:
             page.set_rotation(rotation)
 
 
-def _mark_unrotated_pdf(page, regions, page_number, control=None, text_boxes=()):
+def _mark_unrotated_pdf(page, regions, page_number, control=None, text_boxes=(), *, derot=None):
     """Inspect one immutable page snapshot; track subsequent paint separately.
 
     Rebuilding a display list for every margin candidate is very expensive on
@@ -93,12 +94,18 @@ def _mark_unrotated_pdf(page, regions, page_number, control=None, text_boxes=())
     display = page.get_displaylist(annots=True)
     if control:
         control.checkpoint()
+    def _to_unrotated_rect(box, coords):
+        r = fitz.Rect(box)
+        if coords == "bottom-left":
+            return r * page.transformation_matrix * page.rotation_matrix
+        if derot is not None:
+            return r * derot
+        return r
     # Interline whitespace still belongs to the translated paragraph when copied.
-    occupied = [fitz.Rect(box)+(-1,-1,1,1) for box in text_boxes]
+    occupied = [((fitz.Rect(box) * derot) if derot is not None else fitz.Rect(box)) + (-1, -1, 1, 1)
+                for box in text_boxes]
     for region in active:
-        box = fitz.Rect(region["box"])
-        if region.get("coordinates", "bottom-left") == "bottom-left":
-            box = box * page.transformation_matrix * page.rotation_matrix
+        box = _to_unrotated_rect(region["box"], region.get("coordinates", "bottom-left"))
         box = (box + (-1, -1, 1, 1)) & page.rect
         occupied.extend((fitz.Rect(box.x0-1, box.y0-1, box.x1+1, box.y0+1),
                          fitz.Rect(box.x0-1, box.y1-1, box.x1+1, box.y1+1),
@@ -108,9 +115,7 @@ def _mark_unrotated_pdf(page, regions, page_number, control=None, text_boxes=())
         if region.get("kind") == "graphic_source" or region.get("status") == "preserved":
             continue
         identity = region.setdefault("id", f"P{page_number + 1}-U{index}")
-        rect = fitz.Rect(region["box"])
-        if region.get("coordinates", "bottom-left") == "bottom-left":
-            rect = rect * page.transformation_matrix * page.rotation_matrix
+        rect = _to_unrotated_rect(region["box"], region.get("coordinates", "bottom-left"))
         rect &= page.rect
         if rect.is_empty or rect.is_infinite:
             raise DocumentError("[未翻译区域坐标无效] 无法安全标记输出。")

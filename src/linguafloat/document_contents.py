@@ -101,6 +101,8 @@ def split_contents(page, words, page_numbers):
     from linguafloat.document_geometry import union
     from linguafloat.document_scientific import composition_chars
     rebuilt, changes = [], []
+    toc_entries = []
+    toc_ids = set()
     page_box = getattr(getattr(page, 'cropbox', None) or getattr(page, 'mediabox', None), 'box', None)
     page_w = (page_box.x2 - page_box.x) if page_box else 0.0
     for paragraph in page.pdf_paragraph:
@@ -169,6 +171,60 @@ def split_contents(page, words, page_numbers):
             )
             if clone.debug_id is not None: clone.debug_id=f'{clone.debug_id}-toc{i}'
             rebuilt.append(clone)
+            toc_ids.add(id(clone))
+            toc_entries.append((frame, clone, _compact(clone.unicode)))
         changes.append(dict(kind='native_contents_entries',count=len(groups)))
+    if toc_entries:
+        # Remove stray sibling paragraphs (e.g. a detached leading item number like "4")
+        # whose geometry and text were already absorbed into a rebuilt TOC entry, so the
+        # original native glyph is not rendered on top of the translated entry.
+        cleaned = []
+        for other in rebuilt:
+            if id(other) in toc_ids or not other.box:
+                cleaned.append(other)
+                continue
+            has_graphics = any(
+                part.pdf_formula and (part.pdf_formula.pdf_curve or part.pdf_formula.pdf_form)
+                for part in getattr(other, 'pdf_paragraph_composition', ())
+            )
+            other_key = _compact(other.unicode or '')
+            absorbed = False
+            if other_key and not has_graphics:
+                ob = other.box
+                oarea = max(0.0, (ob.x2 - ob.x) * (ob.y2 - ob.y))
+                ocx, ocy = (ob.x + ob.x2) / 2, (ob.y + ob.y2) / 2
+                for frame, entry, entry_key in toc_entries:
+                    if getattr(other, 'xobj_id', None) != getattr(entry, 'xobj_id', None):
+                        continue
+                    if len(other_key) >= len(entry_key) or other_key not in entry_key:
+                        continue
+                    # Expand frame slightly for PDF vs PyMuPDF glyph ascent differences.
+                    fx0, fy0, fx1, fy1 = frame.x - 2.5, frame.y - 2.5, frame.x2 + 2.5, frame.y2 + 2.5
+                    inter = max(0.0, min(ob.x2, fx1) - max(ob.x, fx0)) * max(0.0, min(ob.y2, fy1) - max(ob.y, fy0))
+                    center_inside = fx0 <= ocx <= fx1 and fy0 <= ocy <= fy1
+                    if center_inside and (oarea <= 0.0 or inter / oarea >= 0.75):
+                        absorbed = True
+                        changes.append(dict(kind='contents_absorbed_duplicate', text=(other.unicode or '').strip()[:40]))
+                        break
+            if not absorbed:
+                cleaned.append(other)
+        rebuilt = cleaned
+        if getattr(page, 'pdf_character', None):
+            kept_chars = []
+            for ch in page.pdf_character:
+                cb = getattr(ch, 'box', None)
+                ckey = _compact(getattr(ch, 'char_unicode', None) or '')
+                if cb and ckey:
+                    ccx, ccy = (cb.x + cb.x2) / 2, (cb.y + cb.y2) / 2
+                    if any(
+                        getattr(ch, 'xobj_id', None) == getattr(entry, 'xobj_id', None)
+                        and frame.x - 1.5 <= ccx <= frame.x2 + 1.5
+                        and frame.y - 1.5 <= ccy <= frame.y2 + 1.5
+                        and ckey in entry_key
+                        for frame, entry, entry_key in toc_entries
+                    ):
+                        continue
+                kept_chars.append(ch)
+            page.pdf_character[:] = kept_chars
     page.pdf_paragraph[:]=rebuilt
     return changes

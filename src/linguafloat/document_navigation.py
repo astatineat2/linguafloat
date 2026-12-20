@@ -332,9 +332,12 @@ def repair_navigation(source, page, translator):
     records = []
     boundary = translator.job.reference_boundary if translator.job.skip_references else {}
     for group in plan_navigation(source):
-        if boundary and (source.number > boundary['page'] or (source.number == boundary['page']
-                and any(f.Rect(i['box']).intersects(f.Rect(b)) for i in group['items'] for b in boundary['boxes']))):
-            continue
+        if boundary:
+            from linguafloat.document_references import reference_boxes, reference_page_only
+            if reference_page_only(boundary, source.number) or any(
+                    f.Rect(i['box']).intersects(f.Rect(b))
+                    for i in group['items'] for b in reference_boxes(boundary, source.number)):
+                continue
         try:
             texts = {}
             for item in group['items']:

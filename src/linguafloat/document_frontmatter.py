@@ -151,11 +151,13 @@ def repair_frontmatter(source, page, translator):
     records = []
     for plan in plan_frontmatter(source):
         boundary = translator.job.reference_boundary if translator.job.skip_references else {}
-        if boundary and source.number > boundary["page"]:
-            continue
-        if boundary and source.number == boundary["page"] and any(
-                fitz.Rect(plan["box"]).intersects(fitz.Rect(box)) for box in boundary["boxes"]):
-            continue
+        if boundary:
+            from linguafloat.document_references import reference_boxes, reference_page_only
+            if reference_page_only(boundary, source.number):
+                continue
+            if any(fitz.Rect(plan["box"]).intersects(fitz.Rect(box))
+                   for box in reference_boxes(boundary, source.number)):
+                continue
         translator.control.checkpoint()
         rect = fitz.Rect(plan["box"])
         kind = plan["kind"]

@@ -664,6 +664,102 @@ def attach_measurement_nucleus(ti, text):
 
 
 _DECIMAL_PREFIX = re.compile(r'(?<![A-Za-z0-9_.])[-+\u2212]?\d+\.$')
+_DECIMAL_HEAD = re.compile(r'^\.\d+(?:[%％])?(?!\d|\s*[,–\-−])')
+_EMPTY_STYLE_TAG = re.compile(r"<style\b[^>]*></style>")
+
+
+def _collapse_empty_styles(text: str) -> str:
+    while True:
+        updated = _EMPTY_STYLE_TAG.sub('', text)
+        if updated == text:
+            return updated
+        text = updated
+
+
+def _split_styled_at(text: str, visible_index: int, *, return_open: bool = False):
+    """Split text containing <style id='...'> tags at a plain-text index, keeping tags balanced."""
+    open_tags: list[str] = []
+    vis = 0
+    pos = 0
+    n = len(text)
+    while pos < n and vis < visible_index:
+        m = STYLE_TAG.match(text, pos)
+        if m:
+            tag = m[0]
+            if tag.startswith('</'):
+                if open_tags:
+                    open_tags.pop()
+            else:
+                open_tags.append(tag)
+            pos = m.end()
+        else:
+            vis += 1
+            pos += 1
+    # Consume any immediate closing </style> tags so boundaries right after a styled token stay clean.
+    while pos < n and open_tags:
+        m = STYLE_TAG.match(text, pos)
+        if m and m[0].startswith('</'):
+            open_tags.pop()
+            pos = m.end()
+        else:
+            break
+    head = text[:pos]
+    tail = text[pos:]
+    synthetic = list(open_tags)
+    if open_tags:
+        head = head + ('</style>' * len(open_tags))
+        tail = ''.join(open_tags) + tail
+    head = _collapse_empty_styles(head)
+    tail = _collapse_empty_styles(tail)
+    if not head or not tail:
+        synthetic = []
+    if return_open:
+        return head, tail, synthetic
+    return head, tail
+
+
+def _split_decimal_prefix(piece: str, *, return_open: bool = False):
+    """Detach a trailing decimal integer+dot (even across <style> tags) before a numeric formula."""
+    plain = STYLE_TAG.sub('', piece)
+    m = _DECIMAL_PREFIX.search(plain)
+    if not m:
+        return (piece, '', []) if return_open else (piece, '')
+    return _split_styled_at(piece, m.start(), return_open=return_open)
+
+
+def _split_decimal_head(piece: str, *, return_open: bool = False):
+    """Detach a leading '.digits' continuation (even across <style> tags) after a digit-ending formula."""
+    plain = STYLE_TAG.sub('', piece)
+    m = _DECIMAL_HEAD.match(plain)
+    if not m:
+        return ('', piece, []) if return_open else ('', piece)
+    end_vis = m.end()
+    # Advance to raw offset of end_vis to check whether a trailing space is literally adjacent
+    # (not separated by a newly opening <style> tag).
+    vis = 0
+    pos = 0
+    n = len(piece)
+    while pos < n and vis < end_vis:
+        sm = STYLE_TAG.match(piece, pos)
+        if sm:
+            pos = sm.end()
+        else:
+            vis += 1
+            pos += 1
+    if pos < n and piece[pos] == ' ':
+        end_vis += 1
+    return _split_styled_at(piece, end_vis, return_open=return_open)
+
+
+def _merge_synthetic_seam(left: str, right: str, synthetic_tags: list[str]) -> str:
+    """Re-merge synthetic </style><style id='...'> seams created when splitting inside an open style."""
+    if not synthetic_tags or not left or not right:
+        return left + right
+    close_seq = '</style>' * len(synthetic_tags)
+    open_seq = ''.join(synthetic_tags)
+    if left.endswith(close_seq) and right.startswith(open_seq):
+        return left[:-len(close_seq)] + right[len(open_seq):]
+    return left + right
 
 
 def _percentage_continuations(ti):
@@ -979,15 +1075,34 @@ def translate_formula_segments(translate_input, translator):
     tokens = [p.placeholder for p in placeholders]
     pattern = "(" + "|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True)) + ")" if tokens else None
     pieces = re.split(pattern, translate_input.unicode) if pattern else [translate_input.unicode]
-    # Some native formula runs include both the fraction and its unit. Keep
-    # the integer and decimal point out of the model's movable prose.
-    fixed_tails={}
+    # Some native formula runs include both the fraction and its unit, or end
+    # with the integer part while '.digits' starts the following prose run.
+    # Lock both trailing ('8.') and leading ('.113') decimal boundaries out of
+    # the model's movable prose so models cannot turn '.' into '。'.
+    fixed_tails = {}
+    fixed_heads = {}
+    fixed_tail_seams = {}
+    fixed_head_seams = {}
     boundaries = _formula_boundaries(translate_input, placeholders)
-    for i in range(1,len(pieces),2):
-        tail = _DECIMAL_PREFIX.search(pieces[i - 1])
-        if boundaries.get(pieces[i]) in {'decimal', 'unknown'} and tail:
-            fixed_tails[i-1]=tail[0]
-            pieces[i-1]=pieces[i-1][:tail.start()]
+    glyph_map = {
+        p.placeholder: ''.join(c.char_unicode or '' for c in p.formula.pdf_character) if p.formula else ''
+        for p in placeholders
+    }
+    for i in range(1, len(pieces), 2):
+        if boundaries.get(pieces[i]) in {'decimal', 'unknown'}:
+            head_part, tail_part, seam_tags = _split_decimal_prefix(pieces[i - 1], return_open=True)
+            if tail_part:
+                fixed_tails[i - 1] = tail_part
+                if seam_tags:
+                    fixed_tail_seams[i - 1] = seam_tags
+                pieces[i - 1] = head_part
+        if i + 1 < len(pieces) and glyph_map.get(pieces[i], '').rstrip()[-1:].isdigit():
+            lead_part, rest_part, seam_tags = _split_decimal_head(pieces[i + 1], return_open=True)
+            if lead_part:
+                fixed_heads[i + 1] = lead_part
+                if seam_tags:
+                    fixed_head_seams[i + 1] = seam_tags
+                pieces[i + 1] = rest_part
     fragments = [dict(id=i, input=text) for i, text in enumerate(pieces)
                  if i % 2 == 0 and re.search(r"[A-Za-z]{2,}|[\u3400-\u9fff]", STYLE_TAG.sub('', text))]
     if not fragments:
@@ -1257,7 +1372,14 @@ def translate_formula_segments(translate_input, translator):
 
     for identity, text in values.items():
         pieces[identity] = text
-    result = restore_percentage_continuations(translate_input, ''.join(piece+fixed_tails.get(i,'') for i,piece in enumerate(pieces)))
+    def _reassemble_piece(i: int, piece: str) -> str:
+        combined = _merge_synthetic_seam(fixed_heads.get(i, ''), piece, fixed_head_seams.get(i, []))
+        return _merge_synthetic_seam(combined, fixed_tails.get(i, ''), fixed_tail_seams.get(i, []))
+
+    result = restore_percentage_continuations(
+        translate_input,
+        ''.join(_reassemble_piece(i, piece) for i, piece in enumerate(pieces)),
+    )
     if missing_body_translation(translate_input.unicode, result, getattr(getattr(translator,'job',None),'target',None)):
         discard(messages)
         stop("正文整段未得到目标语言译文")

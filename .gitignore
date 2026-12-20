@@ -3,6 +3,8 @@
 !/.gitignore
 !/.gitattributes
 !/AGENTS.md
+!/.agents/
+!/.agents/**
 !/pyproject.toml
 !/README.md
 !/CHANGELOG.md

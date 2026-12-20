@@ -237,6 +237,8 @@ def show_source_region(target, rect, source, index, *, clip=None, rotate=0, actu
                         if (src.rotation or p.get_text().split()!=src.get_text(clip=keep).split()
                                 or src.get_pixmap(**opt).samples!=p.get_pixmap(**opt).samples):
                             continue
+                if target.rotation:
+                    target.remove_rotation()
                 target.show_pdf_page(rect, local, 0, clip=keep, rotate=rotate)
                 if actual_text is not None:
                     # Suppress the form's broken text mapping, not its ink.
@@ -265,6 +267,8 @@ def show_source_region(target, rect, source, index, *, clip=None, rotate=0, actu
             g_all = _glyphs(cp, cp.rect)
             if (_same_glyphs(expected, g_all)
                     and cp.get_text().split() == src_page.get_text(clip=keep).split()):
+                if target.rotation:
+                    target.remove_rotation()
                 target.show_pdf_page(rect, source, index, clip=keep, rotate=rotate)
                 return
     from linguafloat.document_core import DocumentError

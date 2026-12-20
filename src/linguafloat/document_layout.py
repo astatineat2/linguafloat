@@ -176,18 +176,41 @@ class _SpatialObstacles:
         return False
 
 
-def expanded_boxes(box, obstacles, page_box):
+def expanded_boxes(box, obstacles, page_box, *, redaction_boxes=()):
     """Small, bounded steps; reject new intersections, including thin rules."""
     from babeldoc.format.pdf.document_il import Box
     original = bounds(box)
     yield copy.copy(box)
     is_spatial = isinstance(obstacles, _SpatialObstacles)
+    # Keep translated text away from graphic_source redaction rectangles by a font-descent
+    # margin so PyMuPDF apply_redactions + whiteout never clips adjacent caption lines.
+    buffered_redactions = [
+        (r[0] - 1.0, r[1] - 2.5, r[2] + 1.0, r[3] + 3.0) for r in redaction_boxes
+    ] if redaction_boxes else ()
+    # If original sits tightly beneath a redaction rectangle (top edge within 3pt of bottom
+    # of figure/table), offer small downward top-trim candidates so first-line ink can clear it.
+    if redaction_boxes and any(
+        original[2] > r[0] and original[0] < r[2] and 0.0 <= r[1] - original[3] < 3.0
+        for r in redaction_boxes
+    ):
+        for trim in (2, 3):
+            candidate = (original[0], original[1] - trim, original[2], original[3] - trim)
+            if candidate[1] >= page_box[1] + 6 and candidate[3] > candidate[1] + 4:
+                if is_spatial:
+                    if not obstacles.collides(candidate, original, tolerance=.01, use_max_margin=False):
+                        yield Box(*candidate)
+                elif not any(intersection(candidate, other) > intersection(original, other) + .01 for other in obstacles):
+                    yield Box(*candidate)
     for down, right, up in ((2, 0, 0), (4, 0, 0), (6, 0, 0), (10, 0, 0), (16, 0, 0),
                             (0, 2, 0), (0, 4, 0), (0, 8, 0), (0, 16, 0), (2, 4, 0), (4, 8, 0),
                             (0, 0, 2), (0, 0, 3), (0, 4, 2), (0, 8, 3), (0, 16, 3), (0, 24, 3),
                             (1, 0, 1), (1, 16, 1), (1, 24, 2)):
         candidate = (original[0], original[1] - down, original[2] + right, original[3] + up)
         if candidate[1] < page_box[1] + 6 or candidate[2] > page_box[2] - 6 or candidate[3] > page_box[3] - 6:
+            continue
+        if buffered_redactions and any(
+            intersection(candidate, rb) > intersection(original, rb) + .01 for rb in buffered_redactions
+        ):
             continue
         if is_spatial:
             if obstacles.collides(candidate, original, tolerance=.01, use_max_margin=False):
@@ -495,6 +518,24 @@ class LayoutPolicy:
         self._page_static_grids[key] = grid
         return grid
 
+    def _graphic_redaction_boxes(self, page):
+        from linguafloat.document_geometry import protected_pdf_box
+        height = page.cropbox.box.y2 - page.cropbox.box.y
+        seen = set()
+        out = []
+        for area in self.graphic_regions.get(page.page_number, ()):
+            box = protected_pdf_box(area, height)
+            if box not in seen:
+                seen.add(box)
+                out.append(box)
+        for region in self.retained_regions.get(page.page_number, ()):
+            if region.get("kind") == "graphic_source" and region.get("box"):
+                box = tuple(region["box"])
+                if box not in seen:
+                    seen.add(box)
+                    out.append(box)
+        return out
+
     def obstacles(self, page, paragraph):
         dynamic = [tuple(r["box"]) for r in self.retained_regions.get(page.page_number, [])]
         for other in page.pdf_paragraph:
@@ -777,7 +818,8 @@ class LayoutPolicy:
         addresses = keep_email_units_together(units) if '@' in (paragraph.unicode or '') else []
         original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
         obstacles = self.obstacles(page, paragraph)
-        boxes = list(expanded_boxes(original, obstacles, bounds(page.cropbox)))
+        redaction_boxes = self._graphic_redaction_boxes(page)
+        boxes = list(expanded_boxes(original, obstacles, bounds(page.cropbox), redaction_boxes=redaction_boxes))
         size = getattr(paragraph.pdf_style, "font_size", 10) or 10
         if paragraph.layout_label == "title":
             from babeldoc.format.pdf.document_il import Box
@@ -789,7 +831,7 @@ class LayoutPolicy:
             if neighbors:
                 candidate = Box(original.x, original.y, max(b.x2 for b in neighbors), original.y2)
                 if not any(intersection(bounds(candidate), o) > intersection(bounds(original), o)+.01 for o in obstacles):
-                    boxes = list(expanded_boxes(candidate, obstacles, bounds(page.cropbox))) + boxes
+                    boxes = list(expanded_boxes(candidate, obstacles, bounds(page.cropbox), redaction_boxes=redaction_boxes)) + boxes
         # Some publisher columns leave a 30pt slot for three 9pt lines. The
         # previous 1.2 minimum forced these short paragraphs down to 6pt.
         # Try readable native size with a modest 1.1 leading first; the ink
@@ -835,7 +877,8 @@ class LayoutPolicy:
                         continue
                     # The engine tests baselines only; also reject glyphs outside
                     # the page, new collisions, and vertically overlapping lines.
-                    if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox)):
+                    if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox),
+                                               redaction_boxes=redaction_boxes):
                         continue
                     if apply_layout:
                         pid = self.pid(paragraph)
@@ -856,8 +899,13 @@ class LayoutPolicy:
         return paragraph.scale, None
 
     @staticmethod
-    def safe_placement(placed, original, obstacles, page_box):
+    def safe_placement(placed, original, obstacles, page_box, *, redaction_boxes=()):
         lines = defaultdict(list)
+        orig_area = max(0.0, (original[2] - original[0]) * (original[3] - original[1])) if original else 0.0
+        active_redactions = [
+            r for r in redaction_boxes
+            if not (orig_area > 0.0 and intersection(original, r) / orig_area >= 0.5)
+        ] if redaction_boxes else ()
         for unit in placed:
             box = bounds(unit)
             if not box:
@@ -868,6 +916,13 @@ class LayoutPolicy:
                 box = (box[0]-left, box[1]-bottom, box[2]+right, box[3]+top)
             if box[0] < page_box[0] - .5 or box[1] < page_box[1] - .5 or box[2] > page_box[2] + .5 or box[3] > page_box[3] + .5:
                 return False
+            if active_redactions and not getattr(unit, "is_space", False) and getattr(unit, "unicode", None):
+                # Enforce zero overlap between translated glyphs (including PDF font
+                # descent/ascent padding) and graphic_source redaction rectangles so
+                # apply_redactions + whiteout never deletes adjacent caption spans.
+                env = (box[0] - 0.5, box[1] - 2.2, box[2] + 0.5, box[3] + 1.5)
+                if any(intersection(env, r) > 0.0 for r in active_redactions):
+                    return False
             if isinstance(obstacles, _SpatialObstacles):
                 if obstacles.collides(box, original, tolerance=.5, use_max_margin=True):
                     return False
@@ -1246,8 +1301,13 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
                 if page.page_number in policy.contents_pages:
                     from linguafloat.document_contents import split_contents
-                    policy.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in
-                        split_contents(page, policy.source_words.get(page.page_number, ()), policy.contents_numbers))
+                    toc_changes = split_contents(page, policy.source_words.get(page.page_number, ()), policy.contents_numbers)
+                    policy.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in toc_changes)
+                    toc_offset = 0
+                    for p in page.pdf_paragraph:
+                        if isinstance(getattr(p, 'debug_id', None), str) and '-toc' in p.debug_id:
+                            toc_offset += 1000
+                            policy.row_order_offsets[policy.pid(p)] = toc_offset
                 from linguafloat.document_structure import split_structures
                 structure = policy.source_structures.get(page.page_number, dict(headings=[], authors=[], preserve=[]))
                 exclude_graphic_glyphs(page, structure.get('list_envelopes', []))
