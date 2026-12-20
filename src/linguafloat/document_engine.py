@@ -6,7 +6,7 @@ require updating this module rather than scattered call sites.
 """
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 from typing import Any
 
@@ -63,9 +63,28 @@ _REQUIRED_CONTRACT: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+def _highest_installed_version(package_name: str) -> str:
+    """Return the highest installed PEP 440 version if duplicate dist-info dirs coexist."""
+    target = package_name.lower().replace("_", "-")
+    found: list[str] = []
+    for dist in distributions():
+        name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
+        if name == target and dist.version:
+            found.append(dist.version)
+    if not found:
+        return version(package_name)
+    if len(found) == 1:
+        return found[0]
+    try:
+        from packaging.version import Version
+        return max(found, key=Version)
+    except Exception:
+        return max(found)
+
+
 def installed_babeldoc_version() -> str:
     try:
-        return version("babeldoc")
+        return _highest_installed_version("babeldoc")
     except PackageNotFoundError as exc:
         raise DocumentError("缺少版式引擎组件（BabelDOC），请使用完整文档运行环境。") from exc
 
@@ -98,7 +117,7 @@ def verify_babeldoc_contract(*, check_symbols: bool = True) -> str:
 
 def engine_runtime_versions() -> dict[str, str]:
     """Versions that define layout snapshot compatibility (no pdf2zh-next)."""
-    return {name: version(name) for name in ("babeldoc", "pymupdf", "xsdata")}
+    return {name: _highest_installed_version(name) for name in ("babeldoc", "pymupdf", "xsdata")}
 
 
 def _normalize_babel_lang(code: str) -> str:

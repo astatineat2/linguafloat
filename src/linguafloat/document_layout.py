@@ -1079,11 +1079,24 @@ class LayoutPolicy:
 
     def release_chunk_memory(self, chunk_pages):
         """Free per-chunk IL/grid caches after a chunk PDF has been written to disk."""
-        for number in chunk_pages:
+        done = set(chunk_pages)
+        for number in done:
             self._page_static_grids.pop(number, None)
             self.continuations.pop(number, None)
             if isinstance(self.source_characters, dict):
                 self.source_characters.pop(number, None)
+        # Drop live IL Page / PDFCreater references from finished chunks so gc.collect()
+        # reclaims chunk IL trees before the next chunk begins.
+        if hasattr(self, "paragraph_pages") and hasattr(self.paragraph_pages, "items"):
+            stale_pids = [
+                pid for pid, pg in list(self.paragraph_pages.items())
+                if getattr(pg, "page_number", None) in done
+            ]
+            for pid in stale_pids:
+                self.paragraph_pages.pop(pid, None)
+        if hasattr(self, "font_bindings") and isinstance(self.font_bindings, dict):
+            self.font_bindings.clear()
+        self.creator = None
 
     def append_continuations(self, pdf, config):
         pending = [

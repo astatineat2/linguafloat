@@ -90,6 +90,13 @@ ConfirmUninstall=是否卸载 LinguaFloat？%n%n翻译历史、缓存、模板�
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "可选快捷方式"; Flags: unchecked
 
+[InstallDelete]
+; Remove previous embedded runtimes before extracting the new payload so
+; obsolete packages/dist-info (e.g. removed pdf2zh_next or older babeldoc)
+; never linger across in-place upgrades. User config/history live in AppData.
+Type: filesandordirs; Name: "{app}\document-runtime"
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "remove-local-settings.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\*"; Excludes: "\LinguaFloat.exe,\VERSION.txt"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

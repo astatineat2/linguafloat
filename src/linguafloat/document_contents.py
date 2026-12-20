@@ -23,7 +23,9 @@ def _group_rows(words, box):
     for text, rect in sorted(words, key=lambda w: (-(w[1][1] + w[1][3]), w[1][0])):
         x, y, r, t = rect
         mid = (y + t) / 2
-        if x < box.x - 1 or r > box.x2 + 1 or not box.y - 1 <= mid <= box.y2 + 1:
+        if x < box.x - 1 or r > box.x2 + 1:
+            continue
+        if not (box.y - 2.5 <= mid <= box.y2 + 2.5 or _vertical_overlap_ratio(y, t, box.y, box.y2) >= 0.30):
             continue
         placed = False
         for row in rows:
@@ -99,11 +101,36 @@ def split_contents(page, words, page_numbers):
     from linguafloat.document_geometry import union
     from linguafloat.document_scientific import composition_chars
     rebuilt, changes = [], []
+    page_box = getattr(getattr(page, 'cropbox', None) or getattr(page, 'mediabox', None), 'box', None)
+    page_w = (page_box.x2 - page_box.x) if page_box else 0.0
     for paragraph in page.pdf_paragraph:
-        groups = entries(words,paragraph.box,page_numbers) if paragraph.box and not paragraph.vertical else []
+        if not paragraph.box or paragraph.vertical:
+            rebuilt.append(paragraph); continue
+        groups = entries(words, paragraph.box, page_numbers)
+        detached_numbers = False
+        if not groups and page_w > 0:
+            # Handle TOC layouts where BabelDOC placed right-aligned page numbers
+            # in an adjacent box to the right of the titles within the same column.
+            col_limit = page_w * 0.52 if paragraph.box.x2 <= page_w * 0.52 else page_w
+            extended_x2 = min(col_limit, paragraph.box.x2 + 60.0)
+            if extended_x2 > paragraph.box.x2 + 2.0:
+                ext_box = Box(x=paragraph.box.x, y=paragraph.box.y, x2=extended_x2, y2=paragraph.box.y2)
+                groups = entries(words, ext_box, page_numbers)
+                detached_numbers = bool(groups)
         if not groups:
             rebuilt.append(paragraph); continue
-        frames = [union([Box(*w[2]) for _,row in group for w in row]) for group in groups]
+        frames = []
+        for group in groups:
+            if detached_numbers:
+                in_box = [w for _, row in group for w in row if w[2][2] <= paragraph.box.x2 + 2.0]
+                if not in_box:
+                    frames = []
+                    break
+                frames.append(union([Box(*w[2]) for w in in_box]))
+            else:
+                frames.append(union([Box(*w[2]) for _, row in group for w in row]))
+        if len(frames) != len(groups):
+            rebuilt.append(paragraph); continue
         buckets = [[] for _ in groups]; valid = True
         for part in paragraph.pdf_paragraph_composition:
             chars = composition_chars(part)
@@ -136,7 +163,10 @@ def split_contents(page, words, page_numbers):
             rebuilt.append(paragraph); continue
         for i,(parts,frame) in enumerate(zip(buckets,frames)):
             clone=copy(paragraph);clone.pdf_paragraph_composition=parts;clone.box=frame;clone.first_line_indent=False
-            clone.unicode=' '.join(w[1] for _,row in groups[i] for w in row)
+            clone.unicode=' '.join(
+                w[1] for _, row in groups[i] for w in row
+                if not detached_numbers or w[2][2] <= paragraph.box.x2 + 2.0
+            )
             if clone.debug_id is not None: clone.debug_id=f'{clone.debug_id}-toc{i}'
             rebuilt.append(clone)
         changes.append(dict(kind='native_contents_entries',count=len(groups)))
