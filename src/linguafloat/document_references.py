@@ -9,8 +9,12 @@ from linguafloat.document_core import DocumentError
 HEADING = re.compile(r"^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.、)\s]+)?(?:references|bibliography|works cited|参考文献|参考资料|引用文献)\s*[:：]?$", re.I)
 LABEL = re.compile(r"^\s*(?:\[(\d{1,3})\]|(\d{1,3})(?:\.(?!\d)|\)(?!\s*[:;,])|、)|\((\d{1,3})\))\s*")
 NUMBER = re.compile(LABEL.pattern + r"\S")
-AUTHOR = re.compile(r"(?:[^\W\d_][\w'’\-]+(?:\s+[^\W\d_][\w'’\-]+)*,\s*(?:[A-Z]\.))"
-                    r"|(?:(?:[A-Z]\.\s*){1,3}[^\W\d_][\w'’\-]+)")
+AUTHOR = re.compile(r"(?:[^\W\d_][\w'’\-]+(?:\s+[^\W\d_][\w'’\-]+)*,\s*(?:[A-Z]\.(?:[\s\-–])*){1,4})"
+                    r"|(?:(?:[A-Z]\.(?:[\s\-–])*){1,4}[^\W\d_][\w'’\-]+)")
+_CITATION_LEADIN = re.compile(
+    r"^(?:(?:for\s+(?:a\s+)?(?:recent\s+)?reviews?,?\s+)?see(?:\s+also)?(?:,?\s*e\.g\.|,\s*for\s+example)?,?\s+)",
+    re.I,
+)
 
 
 DOI = re.compile(r"\b(?:doi\s*:\s*|(?:dx\.)?doi\.org/)?10\.\d{4,9}/[^\s<>]+", re.I)
@@ -93,9 +97,14 @@ def numbered_evidence(lines):
     return any(a == 1 and b == 2 for a, b in zip(values, values[1:]))
 
 
-def _digital_lines(page):
+def _digital_lines(page, *, textpage=None):
+    import pymupdf as f
     rows = []
-    for block in page.get_text("dict")["blocks"]:
+    if textpage is not None:
+        raw_dict = page.get_text("dict", textpage=textpage)
+    else:
+        raw_dict = page.get_text("dict", flags=f.TEXTFLAGS_DICT & ~f.TEXT_PRESERVE_IMAGES)
+    for block in raw_dict["blocks"]:
         for line in block.get("lines", []):
             spans = [s for s in line["spans"] if s["text"].strip()]
             row = dict(text="".join(s["text"] for s in line["spans"]), box=line["bbox"],
@@ -252,6 +261,7 @@ def _typed_publication(text):
 def _bibliographic_entry(text):
     """Independent author, date and publication evidence, including Unicode names."""
     text = re.sub(r"(?<=[^\W\d_])-\s+(?=[a-z])", "-", text)
+    text = _CITATION_LEADIN.sub("", text.strip(), count=1)
     compact = COMPACT_AUTHORS.match(text)
     personal_author = AUTHOR.match(text) or compact
     institution = _INSTITUTIONAL_AUTHOR.match(text)
@@ -757,7 +767,9 @@ def _is_repeated_margin_line(source, number, row):
         other_height, other_width = other_page.rect.height, other_page.rect.width
         if abs(other_height - height) > 3 or abs(other_width - width) > 3:
             continue
-        for block in other_page.get_text("dict")["blocks"]:
+        import pymupdf as f
+        flags = f.TEXTFLAGS_DICT & ~f.TEXT_PRESERVE_IMAGES
+        for block in other_page.get_text("dict", flags=flags)["blocks"]:
             for line in block.get("lines", []):
                 other_text = re.sub(r"\s+", " ", "".join(span["text"] for span in line["spans"])).strip()
                 box = line["bbox"]
@@ -1173,7 +1185,9 @@ def _pdf_start(source, control, emit):
             from linguafloat.document_source_fidelity import cropped_bibliography
             verified=cropped_bibliography(page)
             if verified:return verified
-        text = page.get_text("text")
+        import pymupdf as _f
+        tp = page.get_textpage(flags=_f.TEXTFLAGS_DICT & ~_f.TEXT_PRESERVE_IMAGES)
+        text = page.get_text("text", textpage=tp)
         has_hidden = has_scanned_text_layer(page)
         scanned = has_hidden or needs_page_ocr(page, text)
         if cropped and scanned:
@@ -1188,7 +1202,7 @@ def _pdf_start(source, control, emit):
                 return None
             lines = _reference_ocr(ocr, page, len(source), emit)
         else:
-            lines = _digital_lines(page)
+            lines = _digital_lines(page, textpage=tp)
         lines.sort(key=lambda line: (line["box"][1], line["box"][0]))
         if any(re.fullmatch(r"(?:table of )?contents|目录|目\s+录", row["text"].strip(), re.I)
                and row["box"][1] < page.rect.height * .25 for row in lines):
@@ -1214,10 +1228,12 @@ def _pdf_start(source, control, emit):
                 for adjacent in (number - 1, number + 1):
                     if not 0 <= adjacent < len(source):
                         continue
+                    import pymupdf as _f
+                    _flags = _f.TEXTFLAGS_DICT & ~_f.TEXT_PRESERVE_IMAGES
                     repeated_header |= any(
                         is_heading("".join(span["text"] for span in other["spans"]))
                         and abs(other["bbox"][1] - top) < 3
-                        for block in source[adjacent].get_text("dict")["blocks"] if "lines" in block
+                        for block in source[adjacent].get_text("dict", flags=_flags)["blocks"] if "lines" in block
                         for other in block["lines"])
                 if repeated_header:
                     continue

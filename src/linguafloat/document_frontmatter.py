@@ -8,7 +8,8 @@ from statistics import median
 def plan_frontmatter(page):
     import pymupdf as fitz
     lines = [dict(text="".join(s["text"] for s in line["spans"]), box=line["bbox"], spans=line["spans"])
-             for block in page.get_text("dict")["blocks"] for line in block.get("lines", [])]
+             for block in page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]
+             for line in block.get("lines", [])]
     if page.rotation or page.cropbox.x0 or page.cropbox.y0:
         return []
     body = [fitz.Rect(l["box"]) for l in lines if page.rect.height*.25 < l["box"][1] < page.rect.height*.85

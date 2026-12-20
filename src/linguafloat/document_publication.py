@@ -81,8 +81,10 @@ def prune_split_identifier_suffixes(page, source_links):
 
 
 def _rows(page):
+    import pymupdf as fitz
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
     return [dict(text=''.join(s['text'] for s in line['spans']), box=line['bbox'], spans=line['spans'])
-            for block in page.get_text('dict')['blocks'] for line in block.get('lines', [])]
+            for block in page.get_text('dict', flags=flags)['blocks'] for line in block.get('lines', [])]
 
 
 def date_rows(source):

@@ -670,7 +670,8 @@ def scientific_tokens(page, context=None):
         repeated = sum(m.group(0) == name.group(0) for m in names) >= 2
         if strain or repeated:
             tokens.add(name[1])
-    for block in page.get_text('dict')['blocks']:
+    import pymupdf as _fitz
+    for block in page.get_text('dict', flags=_fitz.TEXTFLAGS_DICT & ~_fitz.TEXT_PRESERVE_IMAGES)['blocks']:
         for line in block.get('lines',[]):
             spans=line['spans']
             for previous,sub in zip(spans,spans[1:]):
@@ -1113,7 +1114,7 @@ class GraphicAnalyzer:
         captions = []
         pattern = r"^\s*(?:(?:Box|Extended Data|Supplementary)\s+)?(Fig(?:ure)?\.?|Table)\s*\d+"
         caption_delim = r"^\s*(?:(?:Box|Extended Data|Supplementary)\s+)?Fig(?:ure)?\.?\s*\d+\s*[|.:—–-]"
-        for block in page.get_text('dict')['blocks']:
+        for block in page.get_text('dict', flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']:
             for line in block.get('lines', []):
                 line_text = ''.join(s['text'] for s in line['spans'])
                 match = re.match(pattern, line_text, re.I)
