@@ -25,6 +25,8 @@ CORE_POLICY_MODULES = (
     "document_form_clip",
     "document_formula_boundaries",
     "document_formula_index",
+    "document_running_header",
+    "document_rotated_tables",
 )
 
 

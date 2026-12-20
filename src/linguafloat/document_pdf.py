@@ -839,6 +839,36 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                         region['native_vertical_table'] = area
                     policy.retained_regions[number].append(region)
     enhancer.body_areas=policy.graphic_regions
+    rotated_table_pages = {}
+    if enhancer.analyzer and not job.translate_tables:
+        from linguafloat.document_rotated_tables import is_rotated_fullpage_table
+        from linguafloat.document_references import boundary_intersects
+        uncertain_ref_pages = set((job.reference_boundary if job.skip_references else {}).get("uncertain_pages", ()))
+        with open_document(job.source) as document:
+            for number in pages:
+                translator.control.checkpoint()
+                if number in uncertain_ref_pages:
+                    continue
+                pg = document[number]
+                if pg.rotation not in (90, 270):
+                    continue
+                areas = policy.graphic_regions.get(number, [])
+                if not any(a.get("kind") == "table" for a in areas):
+                    # Non-body workflows with translate_tables=False omit table regions from
+                    # protection_regions; query table regions directly for rotated-sheet check.
+                    discovered = enhancer.analyzer.protection_regions(pg, enhancer.digest, translate_tables=True)
+                    areas = [
+                        a for a in discovered
+                        if not boundary_intersects(job.reference_boundary if job.skip_references else {}, number, a["box"])
+                    ]
+                if is_rotated_fullpage_table(
+                    pg,
+                    areas,
+                    translate_tables=bool(job.translate_tables),
+                    translate_figures=bool(job.translate_figures),
+                ):
+                    rotated_table_pages[number] = areas
+    babel_pages = [p for p in pages if p not in rotated_table_pages]
     emit({"type": "measurement", "name": "原文布局保护索引", "seconds": active_clock(translator.control) - started})
     from linguafloat.document_artifacts import LayoutSnapshot, ReviewLayoutCheckpoint
     from linguafloat.document_source_fidelity import operator_maps, apply_operator_maps
@@ -855,12 +885,15 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
             "skip_references": bool(job.skip_references),
             "contents_pages": bool(policy.contents_pages),
             "scientific_affected": bool(policy.scientific.affected),
+            "recurring_footers": bool(policy.recurring_footers),
+            "rotated_table_pages": bool(rotated_table_pages),
+            "orcid_authors": any(p.get("restore_links") for plans in policy.frontmatter.values() for p in plans),
         },
         reference_boundary=job.reference_boundary if job.skip_references else None,
         skip_references=bool(job.skip_references),
         extra_tags=(symbol_key, isolated_refs_key, graphic_key),
     )
-    snapshot = LayoutSnapshot(translator.store.path.parent, job, pages, policy_key=policy_key)
+    snapshot = LayoutSnapshot(translator.store.path.parent, job, babel_pages, policy_key=policy_key)
     # Some engine stages recover from translation errors by retaining source text.
     # Record transport failures so such a document cannot be reported as successful.
     failures = []
@@ -892,7 +925,7 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     translator.request = guarded_request
     emit({"type": "progress", "stage": "解析中", "value": None, "message": "加载 PDF 版式模型和字体（首次可能需要下载）"})
     started = active_clock(translator.control)
-    config = build_babeldoc_config(job=job, translator=translator, policy=policy, output=output, pages=pages)
+    config = build_babeldoc_config(job=job, translator=translator, policy=policy, output=output, pages=babel_pages) if babel_pages else None
     emit({"type": "measurement", "name": "版式引擎配置及资源初始化", "seconds": active_clock(translator.control) - started})
 
     def progress(**event):
@@ -905,8 +938,8 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                      "保存中" if "sav" in name else "排版中" if "typeset" in name or "drawing" in name else "解析中")
             message = "PDF " + stage + " · " + stage_name + "（当前阶段）"
             done, total = event.get("stage_current"), event.get("stage_total")
-            if stage_name == 'Parse Formulas and Styles' and isinstance(done, int) and total == len(pages) and 0 <= done < total:
-                message = f"公式与样式：已完成 {done}/{total} 页，正在处理原稿第 {pages[done]+1} 页"
+            if stage_name == 'Parse Formulas and Styles' and isinstance(done, int) and total == len(babel_pages) and 0 <= done < total:
+                message = f"公式与样式：已完成 {done}/{total} 页，正在处理原稿第 {babel_pages[done]+1} 页"
             emit({"type": "progress", "stage": stage, "stage_key": f"{event.get('part_index', 0)}:{stage_name}",
                   "work_done": event.get("stage_current"), "work_total": event.get("stage_total"),
                   "value": min(99, int(value)) if value is not None else None,
@@ -947,52 +980,55 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
     def run():
         # The pinned engine's async callback can lose its completion signal.
         # A synchronous worker is already off the GUI thread and returns reliably.
-        chunk_size, chunk_threshold = _chunk_size_and_threshold()
-        native_repair = bool(getattr(translator, "_native_plan", None))
-        has_full_snapshot = (not native_repair) and snapshot.path.is_file()
-        chunks = (
-            chunk_page_numbers(pages, chunk_size=chunk_size, threshold=chunk_threshold)
-            if (chunk_size > 0 and not native_repair and not has_full_snapshot)
-            else [list(pages)]
-        )
-        if len(chunks) <= 1:
-            path = _run_single_config(config)
+        if not babel_pages:
+            path = Path(job.source)
         else:
-            nonlocal chunked_execution
-            chunked_execution = True
-            chunk_outputs = []
-            chunk_dirs = []
-            try:
-                for idx, chunk in enumerate(chunks, 1):
-                    translator.control.checkpoint()
-                    emit({
-                        "type": "progress",
-                        "stage": "解析中",
-                        "stage_key": f"chunk-{idx}",
-                        "value": None,
-                        "message": f"长文档分段处理 · 第 {idx}/{len(chunks)} 段（原稿第 {chunk[0] + 1}–{chunk[-1] + 1} 页）",
-                    })
-                    chunk_dir = output / f".chunk-{idx}"
-                    chunk_dir.mkdir(parents=True, exist_ok=True)
-                    chunk_dirs.append(chunk_dir)
-                    chunk_cfg = build_babeldoc_config(
-                        job=job, translator=translator, policy=policy, output=chunk_dir, pages=chunk,
+            chunk_size, chunk_threshold = _chunk_size_and_threshold()
+            native_repair = bool(getattr(translator, "_native_plan", None))
+            has_full_snapshot = (not native_repair) and snapshot.path.is_file()
+            chunks = (
+                chunk_page_numbers(babel_pages, chunk_size=chunk_size, threshold=chunk_threshold)
+                if (chunk_size > 0 and not native_repair and not has_full_snapshot)
+                else [list(babel_pages)]
+            )
+            if len(chunks) <= 1:
+                path = _run_single_config(config)
+            else:
+                nonlocal chunked_execution
+                chunked_execution = True
+                chunk_outputs = []
+                chunk_dirs = []
+                try:
+                    for idx, chunk in enumerate(chunks, 1):
+                        translator.control.checkpoint()
+                        emit({
+                            "type": "progress",
+                            "stage": "解析中",
+                            "stage_key": f"chunk-{idx}",
+                            "value": None,
+                            "message": f"长文档分段处理 · 第 {idx}/{len(chunks)} 段（原稿第 {chunk[0] + 1}–{chunk[-1] + 1} 页）",
+                        })
+                        chunk_dir = output / f".chunk-{idx}"
+                        chunk_dir.mkdir(parents=True, exist_ok=True)
+                        chunk_dirs.append(chunk_dir)
+                        chunk_cfg = build_babeldoc_config(
+                            job=job, translator=translator, policy=policy, output=chunk_dir, pages=chunk,
+                        )
+                        chunk_path = _run_single_config(chunk_cfg, part_label=f"第 {idx}/{len(chunks)} 段")
+                        chunk_outputs.append((chunk, chunk_path))
+                        policy.release_chunk_memory(chunk)
+                        gc.collect()
+                    merged_path = output / "_chunk_merged_mono.pdf"
+                    path = merge_chunk_rendered_pdfs(
+                        Path(job.source),
+                        chunk_outputs,
+                        merged_path,
+                        policy.continuation_indices,
+                        control=translator.control,
                     )
-                    chunk_path = _run_single_config(chunk_cfg, part_label=f"第 {idx}/{len(chunks)} 段")
-                    chunk_outputs.append((chunk, chunk_path))
-                    policy.release_chunk_memory(chunk)
-                    gc.collect()
-                merged_path = output / "_chunk_merged_mono.pdf"
-                path = merge_chunk_rendered_pdfs(
-                    Path(job.source),
-                    chunk_outputs,
-                    merged_path,
-                    policy.continuation_indices,
-                    control=translator.control,
-                )
-            finally:
-                for chunk_dir in chunk_dirs:
-                    shutil.rmtree(chunk_dir, ignore_errors=True)
+                finally:
+                    for chunk_dir in chunk_dirs:
+                        shutil.rmtree(chunk_dir, ignore_errors=True)
         # Release BabelDOC IL trees before PyMuPDF assembles large bilingual PDFs.
         gc.collect()
         emit({"type": "progress", "stage": "保存中", "stage_key": "assemble", "value": None, "message": "逐页恢复原文并生成输出"})
@@ -1000,7 +1036,9 @@ def _translate_layout_pdf(job, translator, output, emit, *, defer_graphics=False
                                    translator.control, policy.margin_references, policy.continuation_layout,
                                    policy.retained_regions,
                                    None if defer_graphics else enhancer.apply, emit=emit,
-                                   body_checkpoint=body_checkpoint if job.workflow == "body" and not defer_graphics else None)
+                                   body_checkpoint=body_checkpoint if job.workflow == "body" and not defer_graphics else None,
+                                   rotated_table_pages=rotated_table_pages, translator=translator,
+                                   running_footers=policy.recurring_footers, warnings=policy.warnings)
     def body_checkpoint(body, page_map):
         from linguafloat.document_postprocess import save_body_artifact
         save_body_artifact(output, job, body, page_map, translator)
@@ -1326,7 +1364,8 @@ def _proven_offpage_text(page, box, region):
 
 
 def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices, control, margin_references=None,
-                        continuation_layout=None, retained_regions=None, enhance=None, emit=None, body_checkpoint=None):
+                        continuation_layout=None, retained_regions=None, enhance=None, emit=None, body_checkpoint=None,
+                        rotated_table_pages=None, translator=None, running_footers=None, warnings=None):
     """Group each translated page and its continuations with the correct original."""
     import pymupdf as fitz
     from linguafloat.document_metrics import active_clock
@@ -1364,14 +1403,23 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
             from linguafloat.document_publication import repair_dates, repair_author_identifiers
             for number in pages:
                 control.checkpoint()
+                if rotated_table_pages and number in rotated_table_pages:
+                    continue
                 details=[]
                 dates=repair_dates(source[number],rendered[number],(job.chinese_font,job.latin_font))
                 if dates:details.extend(dates)
                 contacts=repair_author_identifiers(source[number],rendered[number],(job.chinese_font,job.latin_font))
                 if contacts:details.extend(contacts)
                 if details:publication[number]=dict(dates=dates,contacts=contacts)
-        from linguafloat.document_running_header import recurring_headers, restore_headers
-        running_headers=recurring_headers(source)
+        from linguafloat.document_running_header import (
+            recurring_footers,
+            recurring_headers,
+            restore_footer_links,
+            restore_headers,
+        )
+        running_headers = recurring_headers(source)
+        if running_footers is None:
+            running_footers = recurring_footers(source)
         for ordinal, number in enumerate(pages, 1):
             control.checkpoint()
             page_started = active_clock(control)
@@ -1382,6 +1430,16 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                     from linguafloat.document_running_header import preserve_tagged_hyphens
                     preserve_tagged_hyphens(source[number],fragment[0])
                     page_map.append(dict(source=number, start=len(mono), count=len(fragment), selected=False))
+                    mono.insert_pdf(fragment)
+                    if job.bilingual:
+                        append_dual(number, fragment)
+                measured("输出页面合成", page_started, number)
+                continue
+            if rotated_table_pages and number in rotated_table_pages:
+                from linguafloat.document_rotated_tables import build_rotated_table_page
+                with build_rotated_table_page(source, number, rotated_table_pages[number], translator, job,
+                                              warnings=warnings) as fragment:
+                    page_map.append(dict(source=number, start=len(mono), count=len(fragment), selected=True))
                     mono.insert_pdf(fragment)
                     if job.bilingual:
                         append_dual(number, fragment)
@@ -1523,6 +1581,8 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                 restore_publisher_footer(source[number], fragment[0])
                 if number in running_headers:
                     restore_headers(source,number,fragment[0],running_headers[number])
+                if number in running_footers:
+                    restore_footer_links(source[number], fragment[0], [b for b, _ in running_footers[number]])
                 # Inspect the actual content before adding diagnostic ink near adjacent fields.
                 from linguafloat.document_publisher_footer import restore_printed_urls
                 restore_printed_urls(source[number], fragment[0])

@@ -393,6 +393,105 @@ def repair_split_captions(page, words, regions=()):
     return changes
 
 
+def join_split_single_line_titles(page, source_lines=()):
+    """Rejoin horizontally fragmented title paragraphs that belong to one native source line.
+
+    DocLayout occasionally splits a single-line section heading (e.g.
+    '4. Direct detection of the spin Hall induced spin accumulation') into 2–3
+    adjacent 'title' boxes on the exact same baseline, causing ugly horizontal
+    gaps after translation. Only merges title boxes contained within one verified
+    single source line with small horizontal inter-box gaps (never across column gutters).
+    """
+    if not source_lines:
+        return []
+    changes = []
+    consumed = set()
+    for lx0, ly0, lx1, ly1 in source_lines:
+        line_h = ly1 - ly0
+        if line_h <= 0 or (lx1 - lx0) < 20:
+            continue
+        candidates = []
+        for p in page.pdf_paragraph:
+            if id(p) in consumed or p.layout_label != "title" or not p.box or not p.pdf_style:
+                continue
+            size = p.pdf_style.font_size or 0
+            if size <= 0 or p.vertical:
+                continue
+            b = p.box
+            # Must be a single-line title lying cleanly inside this source line.
+            if (b.y2 - b.y) > size * 1.85:
+                continue
+            if b.x >= lx0 - 1.5 and b.x2 <= lx1 + 1.5 and b.y >= ly0 - 2.5 and b.y2 <= ly1 + 2.5:
+                candidates.append(p)
+        if len(candidates) < 2:
+            continue
+        # Group by xobj_id and matching font size, then check contiguous horizontal gaps.
+        candidates.sort(key=lambda p: p.box.x)
+        base = candidates[0]
+        base_size = base.pdf_style.font_size or 0
+        if any(p.xobj_id != base.xobj_id or abs((p.pdf_style.font_size or 0) - base_size) > 0.6 for p in candidates):
+            continue
+        max_gap = min(base_size * 1.1, 12.0)
+        if any(
+            (b.box.x - a.box.x2) > max_gap or (a.box.x2 - b.box.x) > base_size * 0.5
+            for a, b in zip(candidates, candidates[1:])
+        ):
+            continue
+        from linguafloat.document_scientific import composition_chars
+        translated = any(
+            part.pdf_same_style_unicode_characters is not None
+            for p in candidates for part in p.pdf_paragraph_composition
+        )
+        if not translated:
+            # Verify overlapping title boxes never duplicate the same underlying PdfCharacter.
+            all_chars = [c for p in candidates for part in p.pdf_paragraph_composition for c in composition_chars(part)]
+            if len(all_chars) != len({id(c) for c in all_chars}):
+                continue
+        # Preserve leftmost paragraph as carrier and merge compositions in left-to-right order.
+        carrier = candidates[0]
+        carrier.box = union([p.box for p in candidates])
+        if translated:
+            merged_comp = []
+            for idx, p in enumerate(candidates):
+                parts = list(p.pdf_paragraph_composition)
+                if idx > 0 and merged_comp and parts:
+                    prev_run = merged_comp[-1].pdf_same_style_unicode_characters
+                    cur_run = parts[0].pdf_same_style_unicode_characters
+                    if prev_run and cur_run:
+                        pt, ct = prev_run.unicode or "", cur_run.unicode or ""
+                        gap = p.box.x - candidates[idx - 1].box.x2
+                        if (gap > base_size * 0.15 and pt and ct
+                                and not pt.endswith(" ") and not ct.startswith(" ")
+                                and not (re.search(r"[\u3400-\u9fff]$", pt) and re.search(r"^[\u3400-\u9fff]", ct))):
+                            prev_run.unicode = pt + " "
+                merged_comp.extend(parts)
+            carrier.pdf_paragraph_composition = merged_comp
+            carrier.unicode = "".join(
+                part.pdf_same_style_unicode_characters.unicode
+                if part.pdf_same_style_unicode_characters
+                else "".join(c.char_unicode or "" for c in composition_chars(part))
+                for part in carrier.pdf_paragraph_composition
+            )
+        else:
+            carrier.pdf_paragraph_composition = [part for p in candidates for part in p.pdf_paragraph_composition]
+            joined_parts = []
+            for idx, p in enumerate(candidates):
+                piece = p.unicode or ""
+                if idx > 0 and joined_parts and not joined_parts[-1].endswith(" ") and not piece.startswith(" "):
+                    gap = p.box.x - candidates[idx - 1].box.x2
+                    if gap > base_size * 0.15:
+                        joined_parts.append(" ")
+                joined_parts.append(piece)
+            carrier.unicode = "".join(joined_parts)
+        drop_ids = {id(p) for p in candidates[1:]}
+        page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if id(p) not in drop_ids]
+        consumed.update(drop_ids)
+        consumed.add(id(carrier))
+        changes.append(dict(kind="joined_single_line_title", count=len(candidates),
+                            box=[carrier.box.x, carrier.box.y, carrier.box.x2, carrier.box.y2]))
+    return changes
+
+
 def join_fragmented_paragraphs(page, words=(), source_characters=()):
     """Join a wide body block with fragments of the same detected source line.
 

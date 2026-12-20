@@ -22,6 +22,92 @@ def recurring_headers(source):
     return result
 
 
+def recurring_footers(source):
+    """Detect verbatim recurring bottom-margin journal imprint footers across >= 3 pages.
+
+    Protects publisher footers (e.g. 'Rev. Mod. Phys., Vol. 87, No. 4, October–December 2015'
+    or 'Nature Physics | Volume 21 | May 2025 | 754–759' / 'Nature Physics') from being
+    chopped by DocLayout abandon boxes (e.g. '2015' -> '20' + '15') or losing their
+    journal masthead hyperlinks.
+    """
+    found = defaultdict(list)
+    for pg in source:
+        if pg.rotation or pg.cropbox.x0 or pg.cropbox.y0:
+            continue
+        height = pg.rect.height
+        # Clip to bottom 12% (8% footer band + 4% guard zone above) to avoid full-page dict extraction.
+        scan_clip = pdf.Rect(0, height * 0.88, pg.rect.width, height)
+        uri_links = [
+            (pdf.Rect(l['from']), l.get('uri', ''))
+            for l in pg.get_links()
+            if l.get('kind') == pdf.LINK_URI and l.get('uri', '').startswith(('http://', 'https://'))
+        ]
+        all_lines = []
+        for b in pg.get_text('dict', clip=scan_clip, flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)['blocks']:
+            if b.get('type') != 0:
+                continue
+            for line in b.get('lines', []):
+                all_lines.append((pdf.Rect(line['bbox']), line))
+        for box, line in all_lines:
+            if line['dir'] != (1, 0) or box.y0 < height * 0.92 or box.height > 14.5:
+                continue
+            text = ' '.join(''.join(s['text'] for s in line['spans']).split())
+            if len(text) < 6 or re.fullmatch(r'[\d\s\-–—/]+', text):
+                continue
+            # Never touch a line that sits right against body/footnote text above it.
+            padded = (box + (-1.0, -1.0, 1.0, 1.0)) & pg.rect
+            if any(
+                other is not line and padded.intersects(obox) and obox.y1 < box.y0 + 1.0
+                for obox, other in all_lines
+            ):
+                continue
+            has_year = bool(re.search(r'\b(?:18|19|20)\d{2}\b', text)) and len(text) >= 12
+            uris = tuple(sorted({uri for lbox, uri in uri_links if padded.intersects(lbox)}))
+            if not has_year and not uris:
+                continue
+            key = (text, round(box.x0 / 2), round(box.y0 / 2), round(box.x1 / 2))
+            found[key].append((pg.number, padded, text, has_year, uris))
+    result = defaultdict(list)
+    for rows in found.values():
+        pages = {r[0] for r in rows}
+        if len(pages) < 3:
+            continue
+        has_year = any(r[3] for r in rows)
+        uri_sets = [r[4] for r in rows if r[4]]
+        has_recurring_uri = len(uri_sets) >= 3 and len(set(uri_sets)) == 1
+        if not has_year and not has_recurring_uri:
+            continue
+        for n, box, text, _, _ in rows:
+            result[n].append((box, text))
+    return result
+
+
+def restore_footer_links(source_page, target_page, boxes):
+    """Copy verified URI links that lie inside restored recurring footer regions."""
+    if not boxes or source_page.rotation or target_page.rotation or source_page.rect != target_page.rect:
+        return 0
+    existing = list(target_page.get_links())
+    added = 0
+    for link in source_page.get_links():
+        uri = link.get('uri', '')
+        if link.get('kind') != pdf.LINK_URI or not uri.startswith(('http://', 'https://')):
+            continue
+        lbox = pdf.Rect(link['from']) & source_page.rect
+        if lbox.is_empty:
+            continue
+        if not any((b & lbox).get_area() >= lbox.get_area() * 0.45 for b in boxes):
+            continue
+        if any(e.get('uri') == uri and pdf.Rect(e['from']).intersects(lbox) for e in existing):
+            continue
+        if any(e.get('uri') != uri and pdf.Rect(e['from']).intersects(lbox) for e in existing):
+            continue
+        rec = {'kind': pdf.LINK_URI, 'from': lbox, 'uri': uri}
+        target_page.insert_link(rec)
+        existing.append(rec)
+        added += 1
+    return added
+
+
 def restore_headers(source,n,target,rows):
     from linguafloat.document_clip import show_source_region
     if source[n].rect!=target.rect or target.rotation: return 0

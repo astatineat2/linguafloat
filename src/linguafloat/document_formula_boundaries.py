@@ -8,8 +8,9 @@ def unfold_inline_wrap(unit, paragraph, size):
     from babeldoc.format.pdf.document_il import Box
     from linguafloat.document_geometry import union
     f=unit.formular; frame=paragraph.box
-    if (not f or not f.box or not frame or not size or paragraph.vertical or paragraph.layout_label!='plain text'
-            or f.pdf_curve or f.pdf_form or f.is_corner_mark or f.box.x2-f.box.x < (frame.x2-frame.x)*.85):
+    if (not f or not f.box or not frame or not size or paragraph.vertical
+            or paragraph.layout_label not in {'plain text', 'table_caption', 'figure_caption'}
+            or f.pdf_curve or f.pdf_form or f.box.x2-f.box.x < (frame.x2-frame.x)*.85):
         return unit
     chars=f.pdf_character
     if len(chars)<4 or any(c.vertical or not c.box or not c.visual_bbox or not c.visual_bbox.box for c in chars):
@@ -36,7 +37,7 @@ def unfold_inline_wrap(unit, paragraph, size):
     for c in right:
         clone=copy(c); clone.box=shifted(c.box); clone.visual_bbox=copy(c.visual_bbox); clone.visual_bbox.box=shifted(c.visual_bbox.box); new_chars.append(clone)
     new=copy(f);new.pdf_character=new_chars;new.box=union([v for c in new_chars for v in (c.box,c.visual_bbox.box)])
-    new.y_offset=min(0,min(c.box.y for c in new_chars)-upper); new.x_offset=0; new.x_advance=0
+    new.y_offset=min(0,min(c.box.y for c in new_chars)-upper); new.x_offset=0; new.x_advance=0; new.is_corner_mark=False
     clone=copy(unit); clone.formular=new;clone.box_cache=clone.height_cache=clone.width_cache=None
     return clone
 

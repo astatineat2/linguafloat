@@ -757,8 +757,12 @@ def _merge_synthetic_seam(left: str, right: str, synthetic_tags: list[str]) -> s
         return left + right
     close_seq = '</style>' * len(synthetic_tags)
     open_seq = ''.join(synthetic_tags)
-    if left.endswith(close_seq) and right.startswith(open_seq):
-        return left[:-len(close_seq)] + right[len(open_seq):]
+    l_trim = left.rstrip(' \t')
+    l_ws = left[len(l_trim):]
+    r_trim = right.lstrip(' \t')
+    r_ws = right[:len(right) - len(r_trim)]
+    if l_trim.endswith(close_seq) and r_trim.startswith(open_seq):
+        return l_trim[:-len(close_seq)] + l_ws + r_ws + r_trim[len(open_seq):]
     return left + right
 
 

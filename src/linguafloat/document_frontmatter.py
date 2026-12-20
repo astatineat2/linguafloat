@@ -58,6 +58,61 @@ def plan_frontmatter(page):
         prev_y=max((l['box'][3] for l in lines if l['box'][3]<top),default=top-2)
         plans.append(dict(kind="affiliations", box=[left, max(top-1,(prev_y+top)/2), right, min((next_y+bottom)/2,bottom+5)],
                           lines=sorted(affiliations, key=lambda l:l["box"][1])))
+    if page.number == 0 and not any(p["kind"] == "authors" for p in plans):
+        orcid_boxes = []
+        for l in page.get_links():
+            if l.get("kind") != fitz.LINK_URI or "orcid.org/" not in (l.get("uri") or "").lower():
+                continue
+            b = fitz.Rect(l["from"]) & page.rect
+            if not b.is_empty and b.y1 < page.rect.height * 0.50:
+                orcid_boxes.append(b)
+        if len(orcid_boxes) >= 2:
+            y_lo = min(b.y0 for b in orcid_boxes) - 3.0
+            y_hi = max(b.y1 for b in orcid_boxes) + 3.0
+            band_lines = [
+                l for l in lines
+                if l["box"][3] > y_lo and l["box"][1] < y_hi and l["text"].strip()
+            ]
+            # Symmetrically partition band_lines into horizontal column clusters
+            # separated by >= 18pt horizontal gaps, then keep ONLY the cluster(s)
+            # whose horizontal span overlaps the ORCID icons (prevents swallowing
+            # left-margin dates OR right-column body prose on two-column pages).
+            x_intervals = sorted((l["box"][0], l["box"][2]) for l in band_lines)
+            clusters: list[list[float]] = []
+            for x0, x1 in x_intervals:
+                if clusters and x0 - clusters[-1][1] < 18.0:
+                    clusters[-1][1] = max(clusters[-1][1], x1)
+                else:
+                    clusters.append([x0, x1])
+            active_clusters = [
+                c for c in clusters
+                if any(b.x1 >= c[0] - 2.0 and b.x0 <= c[1] + 2.0 for b in orcid_boxes)
+            ]
+            if len(active_clusters) == 1:
+                c_left, c_right = active_clusters[0]
+                author_lines = [
+                    l for l in band_lines
+                    if l["box"][0] >= c_left - 1.0 and l["box"][2] <= c_right + 1.0
+                ]
+                if author_lines:
+                    ax0 = min(min(l["box"][0] for l in author_lines), min(b.x0 for b in orcid_boxes))
+                    ay0 = min(min(l["box"][1] for l in author_lines), min(b.y0 for b in orcid_boxes))
+                    ax1 = max(max(l["box"][2] for l in author_lines), max(b.x1 for b in orcid_boxes))
+                    ay1 = max(max(l["box"][3] for l in author_lines), max(b.y1 for b in orcid_boxes))
+                    author_sizes = [s["size"] for l in author_lines for s in l["spans"] if s["text"].strip()]
+                    med_size = median(author_sizes) if author_sizes else 9.0
+                    if med_size <= 13.0 and (ay1 - ay0) <= page.rect.height * 0.25:
+                        rect = fitz.Rect(ax0 - 1.5, ay0 - 1.5, ax1 + 1.5, ay1 + 1.5) & page.rect
+                        if not any(
+                            l not in author_lines and rect.intersects(fitz.Rect(l["box"])) and l["text"].strip()
+                            for l in lines
+                        ):
+                            plans.append(dict(
+                                kind="authors",
+                                box=[rect.x0, rect.y0, rect.x1, rect.y1],
+                                lines=sorted(author_lines, key=lambda l: (l["box"][1], l["box"][0])),
+                                restore_links=True,
+                            ))
     copyright_lines = [l for l in lines if l["box"][1] > page.rect.height*.85 and "©" in l["text"]
                        and re.search(r"permission|copyright|reserved", l["text"], re.I)]
     for line in copyright_lines:
@@ -194,7 +249,23 @@ def repair_frontmatter(source, page, translator):
         page.apply_redactions(images=0,graphics=0,text=0)
         if fitted is None:
             from linguafloat.document_clip import show_source_region
+            if plan.get("restore_links"):
+                page.draw_rect(rect, color=None, fill=(1, 1, 1), overlay=True)
             show_source_region(page,rect,source.parent,source.number)
+            if plan.get("restore_links"):
+                existing = list(page.get_links())
+                for link in source.get_links():
+                    uri = link.get("uri", "")
+                    if link.get("kind") != fitz.LINK_URI or not uri:
+                        continue
+                    lbox = fitz.Rect(link["from"]) & source.rect
+                    if lbox.is_empty or not (rect + (-2, -2, 2, 2)).contains(lbox):
+                        continue
+                    if any(e.get("uri") == uri and fitz.Rect(e["from"]).intersects(lbox) for e in existing):
+                        continue
+                    rec = {"kind": fitz.LINK_URI, "from": lbox, "uri": uri}
+                    page.insert_link(rec)
+                    existing.append(rec)
         else:
             with fitz.open(stream=fitted[0],filetype="pdf") as overlay:
                 page.show_pdf_page(page.rect,overlay,0)

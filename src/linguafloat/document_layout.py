@@ -384,6 +384,7 @@ class LayoutPolicy:
         self.source_date_rows = {}
         self.source_page_sizes = {}
         self.frontmatter = {}
+        self.recurring_footers = {}
         self.graphic_regions = {}
         self.before_layout = None
         self.scientific = None
@@ -404,6 +405,8 @@ class LayoutPolicy:
         if source:
             import pymupdf
             with pymupdf.open(source) as document:
+                from linguafloat.document_running_header import recurring_footers
+                self.recurring_footers = recurring_footers(document)
                 field_names = None
                 last_contents = -2
                 for number, page in enumerate(document):
@@ -459,6 +462,8 @@ class LayoutPolicy:
                     from linguafloat.document_publication import date_rows
                     self.source_date_rows[number] = date_rows(page)
                     self.source_page_sizes[number] = (page.rect.width,page.rect.height)
+                    for footer_box, _ in self.recurring_footers.get(number, ()):
+                        self.source_structures[number]['preserve'].append(dict(kind='recurring_footer', box=list(footer_box)))
                     for region in self.source_structures[number]['preserve']:
                         x0,y0,x1,y1=region['box']
                         self.retained_regions[number].append(dict(box=[x0,height-y1,x1,height-y0],
@@ -626,7 +631,15 @@ class LayoutPolicy:
                 self.geometry_repairs.append(dict(page=page.page_number+1,kind='numbered_rows',count=len(replacement)))
         from babeldoc.format.pdf.document_il import Box
         from linguafloat.document_scientific import repair_cached_chemical_scripts
-        from linguafloat.document_geometry import join_fragmented_paragraphs, attach_formula_rules, preserve_symbol_labels, restore_reference_styles
+        from linguafloat.document_geometry import (
+            join_fragmented_paragraphs,
+            join_split_single_line_titles,
+            attach_formula_rules,
+            preserve_symbol_labels,
+            restore_reference_styles,
+        )
+        self.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in
+            join_split_single_line_titles(page, self.source_lines.get(page.page_number, [])))
         self.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in
             join_fragmented_paragraphs(page, self.source_words.get(page.page_number, []),
                                       self.source_characters.get(page.page_number, [])))
@@ -1294,11 +1307,13 @@ class LayoutPolicy:
 
         def translated(engine, docs, method):
             for page in docs.page:
-                from linguafloat.document_geometry import split_source_columns, exclude_graphic_glyphs
+                from linguafloat.document_geometry import split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles
                 from linguafloat.document_native_blocks import repair_linked_rows
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
+                policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in
+                    join_split_single_line_titles(page, policy.source_lines.get(page.page_number, [])))
                 if page.page_number in policy.contents_pages:
                     from linguafloat.document_contents import split_contents
                     toc_changes = split_contents(page, policy.source_words.get(page.page_number, ()), policy.contents_numbers)
@@ -1313,7 +1328,8 @@ class LayoutPolicy:
                 exclude_graphic_glyphs(page, structure.get('list_envelopes', []))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_structures(page, structure))
                 exclude_graphic_glyphs(page, policy.graphic_regions.get(page.page_number, []))
-                exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind']=='identifier'])
+                exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind'] in {'identifier', 'recurring_footer'}])
+                exclude_graphic_glyphs(page, [p for p in policy.frontmatter.get(page.page_number, ()) if p.get('restore_links')])
                 policy.exclude_frontmatter(page)
                 from linguafloat.document_references import filter_layout_paragraphs
                 for paragraph in page.pdf_paragraph:
