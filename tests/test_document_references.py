@@ -456,7 +456,7 @@ def test_actual_scan_flow_preserves_references_and_translates_appendix(tmp_path)
             out = scan.new_page(width=page.rect.width, height=page.rect.height)
             out.insert_image(out.rect, stream=page.get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes("png"))
         scan.save(path)
-    job = job_for(path, pdf_mode="layout", skip_references=True)
+    job = job_for(path, pdf_mode="layout", skip_references=True, scan_mode="inplace")
     translator = FakeTranslator(job)
     sent = []
     original = translator.translate

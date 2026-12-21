@@ -55,13 +55,13 @@ def _verify(block, data):
         return "empty_source"
     text = text.strip()
     source = block.source_text
-    if not .35 * len(source) <= len(text) <= 2.5 * len(source):
-        return "length_drift"
     if not validate_math_placeholders("", _normalized(text), ())[0]:
         return "invalid_placeholder"
-    # Compare against the printed numbers and marks, never the digits in crop IDs.
+    # Compare against the printed numbers and marks, never the digits/length of crop IDs.
     for crop in block.inline_maths:
         source = source.replace(crop.id, crop.raw_ocr)
+    if not .35 * len(source) <= len(text) <= 2.5 * len(source):
+        return "length_drift"
     label = _LABEL.match(source)
     if label:
         candidate = _LABEL.match(text)
@@ -86,12 +86,13 @@ class VlmPerceptionBackend:
     """A document-scoped backend. An injected client follows the httpx.post signature."""
 
     def __init__(self, base: ScanPerceptionBackend | None = None, provider: dict | None = None,
-                 enabled: bool = True, timeout: int = 60, client=None):
+                 enabled: bool = True, timeout: int = 60, client=None, control=None):
         self.base = base if base is not None else LocalOnnxPerception()
         self.provider = provider or {}
         self.enabled = enabled
         self.timeout = timeout
         self.client = client
+        self.control = control
         self._vision_unsupported = False
 
     def _http_failure(self, status, detail):
@@ -140,6 +141,8 @@ class VlmPerceptionBackend:
         for block in ir.blocks:
             if not _eligible(block):
                 continue
+            if self.control is not None:
+                self.control.checkpoint()
             if self._vision_unsupported:
                 reason = "vision_unsupported"
             else:

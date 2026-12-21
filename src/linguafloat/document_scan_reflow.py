@@ -85,6 +85,8 @@ def _translate_block(block, translator):
     fragment = getattr(translator, "translate_fragment", None)
     control = getattr(translator, "control", None)
     checked = review = None
+    if hasattr(translator, "location"):
+        translator.location = f"扫描 PDF 第 {block.page_number + 1} 页，块 {block.id}"
 
     def validate(value):
         nonlocal checked, review
@@ -144,7 +146,7 @@ def translate_scan_ir(page_ir: ScanPageIR, translator, emit=None, *,
                     except Cancelled:
                         raise
                     except Exception as exc:
-                        failures[b.id] = dict(status="untranslated", box=list(b.box), coordinates="top-left",
+                        failures[b.id] = dict(id=b.id, status="untranslated", box=list(b.box), coordinates="top-left",
                                               reason=str(exc) or type(exc).__name__, block_id=b.id)
                     if emit:
                         emit(dict(type="progress", stage="翻译中", stage_key=f"scan-{page_ir.page_number}",
@@ -280,11 +282,15 @@ def _wrap(font, size, maths, width, hanging):
             continue
         crop = crops.get(token)
         if crop:
+            if crop.width_pt <= 0 or crop.height_pt <= 0 or limit <= 2:
+                continue
             # Positive offsets put the bottom *below* the baseline. The same
             # uniform scale applies to the signed offset and both dimensions.
             scale = min(1., max(size*1.9, 16)/crop.height_pt)
             if runs and used + crop.width_pt*scale + 2 > limit:
                 yield finish()
+            if limit <= 2:
+                continue
             # Only an image wider than a whole empty line needs a width cap.
             # After wrapping a TOC title, that line has a hanging indent.
             scale = min(scale, (limit-2)/crop.width_pt)
@@ -395,9 +401,12 @@ class _Panel:
         box = fitz.Rect(b.box)
         if not b.crop_png:
             box &= self.source.rect
-        if box.is_empty and b.source_text:
-            self.warnings.append(f"{b.id} 裁剪框无效，保留原文文字")
-            self.prose(b, b.source_text, False, failed=failed)
+        if box.is_empty or box.width <= 0 or box.height <= 0:
+            if b.source_text:
+                self.warnings.append(f"{b.id} 裁剪框无效，保留原文文字")
+                self.prose(b, b.source_text, False, failed=failed)
+            else:
+                self.warnings.append(f"{b.id} 裁剪框无效且无原文，已跳过")
             return
         png = b.crop_png or render_opaque_crop(self.source, b.box, dpi=250, pad_pt=0)
         available = self.bottom-self.top
@@ -423,7 +432,7 @@ class _Panel:
     def toc_number(self, font, number, size, x, baseline):
         end = self.right - font.width(number, size)
         dot = font.width("·", size)
-        count = int((end - x - 6)/dot)
+        count = int((end - x - 6)/dot) if dot > 0 else 0
         if count > 0:
             font.draw(self.page, x+3, baseline, "·"*count, size, (.64, .64, .64))
         font.draw(self.page, end, baseline, number, size, _INK)
@@ -568,7 +577,11 @@ def translate_scan_page_reflow(source, number, kind, analyzer, digest, translato
     # Rotated / shifted pages are rejected by ScanAnalyzer before build().
     reason = data[0]["reason"] if isinstance(data, list) and data else "扫描页未取得可定位内容，保留整页原图"
     doc = fitz.open()
-    doc.insert_pdf(source, from_page=number, to_page=number)
-    issue = dict(status="untranslated", coordinates="top-left", box=list(page.rect), reason=reason,
+    try:
+        doc.insert_pdf(source, from_page=number, to_page=number)
+    except BaseException:
+        doc.close()
+        raise
+    issue = dict(id=f"P{number+1}", status="untranslated", coordinates="top-left", box=list(page.rect), reason=reason,
                  block_id=f"P{number+1}")
     return doc, [issue], [], dict(page_number=number, page_count=1, columns=columns, warnings=[reason])

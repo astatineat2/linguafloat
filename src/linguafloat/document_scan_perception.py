@@ -62,7 +62,8 @@ def _cx(r):
 
 
 def _covers(a, b):
-    return (a & b).get_area() >= b.get_area() * .5
+    area = b.get_area()
+    return area > 0 and (a & b).get_area() >= area * .5
 
 
 @dataclass
@@ -100,7 +101,7 @@ def _same_row(a, b):
 
 def _pair_equations(items, width):
     for tag in list(items):
-        if tag.kind != "paragraph" or not _NUMBER.fullmatch(tag.text):
+        if tag.kind not in ("paragraph", "caption") or not _NUMBER.fullmatch(tag.text):
             continue
         candidates = [i for i in items if i.box.x1 < tag.box.x0 and _same_row(i.box, tag.box)
                       and (i.kind == "display_equation" or
@@ -166,7 +167,7 @@ def _classify(page, lines, areas, refs):
                 plate.auxiliary.extend(i.lines)
                 plate.auxiliary.extend(i.auxiliary)
                 items.remove(i)
-        if not plate.box.is_empty and not any(_covers(ref, plate.box) for ref in refs):
+        if not (plate.box & page.rect).is_empty and not any(_covers(ref, plate.box) for ref in refs):
             items.append(plate)
     _pair_equations(items, width)
     return items
@@ -313,12 +314,14 @@ def _can_continue(a, b):
     step = _cy(r) - _cy(last)
     h = max(last.height, r.height)
     if _same_row(last, r):
-        return (a.area == b.area and a.kind == b.kind == "paragraph"
+        return (a.area == b.area and a.kind == b.kind and a.kind in ("paragraph", "caption")
                 and -.4*h <= r.x0-last.x1 <= 1.4*h)
-    if a.kind == b.kind == "paragraph" and ((a.area and a.area is b.area)
-                                           or _same_row(fitz.Rect(a.lines[0]["box"]), last)
-                                           and len(a.lines) > 1):
-        return h*.45 < step <= 1.65*h and r.x0 < a.box.x1 and r.x1 > a.box.x0
+    if a.kind == b.kind and a.kind in ("paragraph", "caption") and (
+            (a.area and a.area is b.area)
+            or _same_row(fitz.Rect(a.lines[0]["box"]), last)
+            and len(a.lines) > 1):
+        low = -0.15*h if (a.kind == "caption" and a.area and a.area is b.area) else h*.45
+        return low < step <= 1.65*h and r.x0 < a.box.x1 and r.x1 > a.box.x0
     return (h*.45 < step <= 1.65*h and min(r.x1, last.x1) > max(r.x0, last.x0)
             and abs(r.x0-last.x0) <= max(2.3*h, .18*last.width))
 
@@ -391,13 +394,23 @@ class _Ink:
         self.adv = _advances(self.text)
         margin = .38*r.height
         side = .8*r.height if re.match(r"^[a-zA-Zα-ω]\s*=", self.text) else 1
-        pix = page.get_pixmap(clip=r + (-side, -margin, 1, margin), dpi=300,
+        clip = (r + (-side, -margin, 1, margin)) & page.rect
+        h = self.h = max(r.height, 1.0)*_SCALE
+        if clip.is_empty:
+            self.x, self.y = r.x0*_SCALE, r.y0*_SCALE
+            self.parts, self.gaps = [], []
+            self.base = (_cy(r)*_SCALE - self.y) + .29*h
+            return
+        pix = page.get_pixmap(clip=clip, dpi=300,
                               colorspace=fitz.csGRAY, alpha=False)
         self.x, self.y = pix.x, pix.y
+        if pix.width <= 0 or pix.height <= 0:
+            self.parts, self.gaps = [], []
+            self.base = (_cy(r)*_SCALE - self.y) + .29*h
+            return
         gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
         mask = (gray < min(200, .8*np.percentile(gray, 90))).astype("uint8")
         stats = cv2.connectedComponentsWithStats(mask, 8)[2][1:]
-        h = self.h = r.height*_SCALE
         mid = _cy(r)*_SCALE - self.y
         # Filter on centres, not edges. This keeps scripts outside the OCR band
         # without picking up ascenders from the following line.
@@ -564,9 +577,12 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
                     spans.append((*m.span(), m[0], found[0], "mfd"))
     if caption:
         for idx, marker, box in ink.missing_markers():
-            spans.append((idx, idx, marker, box, "legend_geometry"))
+            if not any(a < idx < b for a, b, *_ in spans):
+                spans.append((idx, idx, marker, box, "legend_geometry"))
     out, pos = [], 0
-    for start, stop, raw, box, origin in sorted(spans, key=lambda s: s[0]):
+    for start, stop, raw, box, origin in sorted(spans, key=lambda s: (s[0], s[1])):
+        if start < pos:
+            continue
         png, w, h = render_transparent_crop(page, tuple(box), pad_pt=.24)
         baseline = (ink.base+ink.y)/_SCALE
         offset = box.y1 + (h-box.height)/2 - baseline

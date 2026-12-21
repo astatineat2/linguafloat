@@ -38,6 +38,7 @@ def save_body_artifact(output, job, body, page_map, translator):
     save_composed_pdf(body, path)
     manifest = dict(schema=SCHEMA, parent_job_id=job.job_id, source_sha256=digest(job.source),
         source=str(Path(job.source).resolve()), body_sha256=digest(path), pages=page_map,
+        reflow_pages=sorted(getattr(translator, "_reflow_pages", ())),
         provider=provider_identity(job.provider), target=job.target, source_language=job.source_language,
         selected_pages=job.pages, trial=job.trial, reference_boundary=job.reference_boundary,
         skip_references=job.skip_references, chinese_font=job.chinese_font, latin_font=job.latin_font,
@@ -241,6 +242,7 @@ def translate_graphics_only(job, translator, output, emit, *, store=None):
     started = active_clock(translator.control)
     with open_document(job.source) as source, fitz.open(Path(job.graphics_source) / "body.pdf") as body, fitz.open() as mono, fitz.open() as dual:
         bilingual_map = []
+        reflow_set = set(data.get("reflow_pages") or ())
         for ordinal, row in enumerate(data["pages"], 1):
             translator.control.checkpoint()
             number = row["source"]
@@ -250,7 +252,7 @@ def translate_graphics_only(job, translator, output, emit, *, store=None):
                 fragment.insert_pdf(body, from_page=row["start"], to_page=row["start"]+row["count"]-1)
                 bibliography_only = (job.skip_references and number in
                                      job.reference_boundary.get('whole_pages', ()))
-                if row.get("selected", True) and not bibliography_only:
+                if row.get("selected", True) and not bibliography_only and number not in reflow_set:
                     local = apply_graphics(source[number], fragment[0], translator, enhancer.analyzer,
                                            enhancer.digest, job.graphic_overrides.get(enhancer.digest, {}))
                     add_side_legend(fragment[0], source[number], local, (job.chinese_font, job.latin_font),

@@ -1050,20 +1050,29 @@ class DocumentPage(QWidget):
             self._apply_columns(tree, widths if valid else self._default_columns(tree, name))
         self._sync_column_button()
         self._column_fit_timer.start(0)
-        for widget,name in ((self.source_language,"document_source_language"),(self.target,"document_target_language"),
-                            (self.pdf_mode,"document_pdf_mode"), (self.scan_mode,"document_scan_mode")):
-            widget.setCurrentIndex(max(0,widget.findData(getattr(settings,name))))
-        self.scan_vlm_assist.setChecked(settings.document_scan_vlm_assist)
-        self.translate_graphics.setChecked(settings.document_translate_graphics)
-        self.chinese_font.setCurrentIndex(max(0, self.chinese_font.findData(settings.document_chinese_font)))
-        self.font_confirmed = settings.document_font_confirmed
-        self.font_ack.setChecked(self.font_confirmed)
-        self.font_ack.setVisible(not self.font_confirmed)
-        self.graphics_figures, self.graphics_tables = settings.document_graphics_figures, settings.document_graphics_tables
-        self.mono.setChecked(settings.document_mono)
-        self.bilingual.setChecked(settings.document_bilingual)
-        self.review.ai.setChecked(settings.document_post_review)
-        (self.side_by_side if settings.document_bilingual_layout=="side_by_side" else self.alternating).setChecked(True)
+        controls = (self.source_language, self.target, self.pdf_mode, self.scan_mode, self.chinese_font, self.latin_font,
+                    self.translate_graphics, self.scan_vlm_assist, self.mono, self.bilingual,
+                    self.side_by_side, self.alternating, self.review.ai)
+        previous_blocked = [w.blockSignals(True) for w in controls]
+        try:
+            for widget,name in ((self.source_language,"document_source_language"),(self.target,"document_target_language"),
+                                (self.pdf_mode,"document_pdf_mode"), (self.scan_mode,"document_scan_mode")):
+                widget.setCurrentIndex(max(0,widget.findData(getattr(settings,name))))
+            self.scan_vlm_assist.setChecked(settings.document_scan_vlm_assist)
+            self.translate_graphics.setChecked(settings.document_translate_graphics)
+            self.chinese_font.setCurrentIndex(max(0, self.chinese_font.findData(settings.document_chinese_font)))
+            self.font_confirmed = settings.document_font_confirmed
+            self.font_ack.setChecked(self.font_confirmed)
+            self.font_ack.setVisible(not self.font_confirmed)
+            self.graphics_figures, self.graphics_tables = settings.document_graphics_figures, settings.document_graphics_tables
+            self.mono.setChecked(settings.document_mono)
+            self.bilingual.setChecked(settings.document_bilingual)
+            self.review.ai.setChecked(settings.document_post_review)
+            (self.side_by_side if settings.document_bilingual_layout=="side_by_side" else self.alternating).setChecked(True)
+        finally:
+            for w, state in zip(controls, previous_blocked):
+                w.blockSignals(state)
+        self.refresh_graphics_controls()
         if getattr(self, "_preferences_connected", False):
             return
         self._preferences_connected = True

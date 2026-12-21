@@ -307,10 +307,12 @@ def _rect_union_area(boxes):
     return area
 
 
-def _audit_untranslated(source, issues, markers, flag, selected):
+def _audit_untranslated(source, issues, markers, flag, selected, report=None):
     metrics = dict(pages_union_ge_5pct=0, pages_union_ge_10pct=0, total_untranslated_union_pages=0,
                    reading_interruptions_total=0, fragmented_pages=0)
     if not issues.is_file():
+        if isinstance(report, dict) and not report.get('untranslated_regions'):
+            return metrics
         # A copied reading edition need not include the worker's issue log.
         return dict.fromkeys(metrics)
     boxes = defaultdict(list)
@@ -459,6 +461,15 @@ def _scan_ink_collisions(original, sheet, panel):
 def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics=None):
     findings = []
     markers = set()
+    report_path = mono.with_name('layout-report.json')
+    layout_report = None
+    if report_path.is_file():
+        try:
+            layout_report = json.loads(report_path.read_text(encoding='utf-8'))
+        except Exception:
+            layout_report = None
+    is_scan_reflow_doc = isinstance(layout_report, dict) and layout_report.get('scan_mode') == 'reflow'
+    page_kinds = layout_report.get('pages', {}) if isinstance(layout_report, dict) else {}
     def flag(rule, page, evidence, severity='fail'):
         findings.append(dict(rule=rule, page=page, evidence=evidence, severity=severity))
 
@@ -532,6 +543,10 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics
             if total != 1:
                 if part == 1: flag('split-page', page,'续页不能按原坐标逐格核对','review')
                 continue
+            if is_scan_reflow_doc and page_kinds.get(str(page), '') != 'digital':
+                if not compact(orig_text) or not compact(target_text):
+                    flag('no-copy-layer',page,'未提取到文字：需区分空页、图片和丢失文字层','review')
+                continue
             if previous_single==(page-1,k-1):
                 for hit in split_prose_review(a[page-2],original,c[k-1],sheet,words_cache=words_cache):
                     findings.append(dict(rule='cross-page-untranslated-word',severity='review',page=page-1,
@@ -557,7 +572,7 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics
         if (expected_page,expected_part) != (None,1):
             flag('page-map',0,'原始页或最后一页的续页未完整覆盖')
         pages = len(a)
-    counts = _audit_untranslated(source, mono.with_name('未翻译问题.jsonl'), markers, flag, selected)
+    counts = _audit_untranslated(source, mono.with_name('未翻译问题.jsonl'), markers, flag, selected, report=layout_report)
     if metrics is not None:
         metrics.update(counts)
     for page, marker in sorted(markers):

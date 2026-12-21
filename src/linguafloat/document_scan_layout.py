@@ -902,7 +902,8 @@ def _scan_perception(analyzer, translator):
             provider = dict(provider, api_key=translator._key)
         analyzer.vlm_backend = VlmPerceptionBackend(
             LocalOnnxPerception(), provider=provider, enabled=True,
-            timeout=min(90, getattr(job, "request_timeout", 180)))
+            timeout=min(90, getattr(job, "request_timeout", 180)),
+            control=getattr(translator, "control", None))
     return analyzer.vlm_backend
 
 
@@ -928,24 +929,30 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
             inputs.build = lambda page, kind, lines, areas, digest: (lines, areas)
             data = inputs.regions(page, kind, digest)
             if isinstance(data, list) and data and all(
-                    isinstance(r, dict) and "text" in r and "lines" in r for r in data):
+                    isinstance(r, dict) and "text" in r and ("lines" in r or "box" in r) for r in data):
                 regions = data
                 if hasattr(analyzer, "inplace_pages"):
                     analyzer.inplace_pages.add(number)
             else:
                 # Reuse the single observation, including a rejected page or an empty result.
                 inputs.regions = lambda *_: data
+        if scan_mode == "reflow" and regions is None:
+            from .document_scan_reflow import translate_scan_page_reflow
+            fragment, retained, placed, _ = translate_scan_page_reflow(
+                source, number, kind, inputs, digest, translator, emit,
+                perception=_scan_perception(analyzer, translator), reference_boxes=references)
+            return fragment, retained, placed
     except Exception as error:
+        if error.__class__.__name__ == "Cancelled":
+            raise
         issue = diagnostic(error, "OCR/版面识别")
         result = fitz.open()
-        result.insert_pdf(source, from_page=number, to_page=number)
+        try:
+            result.insert_pdf(source, from_page=number, to_page=number)
+        except BaseException:
+            result.close()
+            raise
         return result, [dict(issue, box=list(page.rect), coordinates="top-left", status="untranslated")], []
-    if scan_mode == "reflow" and regions is None:
-        from .document_scan_reflow import translate_scan_page_reflow
-        fragment, retained, placed, _ = translate_scan_page_reflow(
-            source, number, kind, inputs, digest, translator, emit,
-            perception=_scan_perception(analyzer, translator), reference_boxes=references)
-        return fragment, retained, placed
     from linguafloat.document_graphics import graphic_font_resolver
     font_pair = (getattr(job, 'chinese_font', ''), getattr(job, 'latin_font', ''))
     cached_font = getattr(translator, '_scan_font_policy', None)
@@ -1292,6 +1299,7 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
         paths = []
         if job.workflow == "body":
             from linguafloat.document_postprocess import save_body_artifact
+            translator._reflow_pages = [span["source"] for span in page_spans if span["is_reflow"]]
             save_body_artifact(output, job, mono, [
                 {key: span[key] for key in ("source", "start", "count", "selected")}
                 for span in page_spans], translator)
