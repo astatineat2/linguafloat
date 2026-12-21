@@ -1,5 +1,5 @@
 """Inspect delivered side-by-side PDFs independently of worker paragraph detection."""
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import re
 
@@ -284,9 +284,192 @@ def _detect_redaction_glyph_loss(target, original, *, white_rects=None):
     return issues
 
 
-def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
+def _rect_union_area(boxes):
+    """Sweep vertical strips, merging active y intervals once per strip."""
+    events = []
+    for x0, y0, x1, y1 in boxes:
+        if x1 > x0 and y1 > y0:
+            events.extend(((x0, 1, (y0, y1)), (x1, -1, (y0, y1))))
+    active = Counter()
+    area = previous = 0.0
+    for x, change, interval in sorted(events):
+        if x > previous and active:
+            end = float('-inf')
+            covered = 0.0
+            for lo, hi in sorted(active):
+                covered += max(0, hi - max(lo, end))
+                end = max(end, hi)
+            area += covered * (x - previous)
+        active[interval] += change
+        if not active[interval]:
+            del active[interval]
+        previous = x
+    return area
+
+
+def _audit_untranslated(source, issues, markers, flag, selected, report=None):
+    metrics = dict(pages_union_ge_5pct=0, pages_union_ge_10pct=0, total_untranslated_union_pages=0,
+                   reading_interruptions_total=0, fragmented_pages=0)
+    if not issues.is_file():
+        if isinstance(report, dict) and not report.get('untranslated_regions'):
+            return metrics
+        # A copied reading edition need not include the worker's issue log.
+        return dict.fromkeys(metrics)
+    boxes = defaultdict(list)
+    with pdf.open(source) as original:
+        for raw in issues.read_text('utf-8-sig').splitlines():
+            if not raw.strip():
+                continue
+            row = json.loads(raw)
+            pno = row.get('page', 0)
+            if row.get('status', 'untranslated') != 'untranslated' or (selected and pno and pno not in selected):
+                continue
+            markers.discard((pno, row.get('id', '')))
+            box = row.get('box')
+            area_pct = 0.0
+            if isinstance(box, list) and len(box) == 4 and 1 <= pno <= len(original):
+                page = original[pno-1]
+                rect = pdf.Rect(box).normalize()
+                if row.get('coordinates') == 'bottom-left':
+                    rect = rect * page.transformation_matrix * page.rotation_matrix
+                rect &= page.rect
+                if not rect.is_empty:
+                    boxes[pno].append(tuple(rect))
+                    area_pct = rect.get_area() / page.rect.get_area() * 100
+            sev = 'fail' if area_pct >= 5.0 else 'hold'
+            flag('large-untranslated-area' if sev == 'fail' else 'worker-retained',
+                 pno, f"{row.get('id','')} (area={area_pct:.1f}%) {row.get('reason','未记录原因')}", sev)
+        for pno, regions in sorted(boxes.items()):
+            pct = 100 * _rect_union_area(regions) / original[pno-1].rect.get_area()
+            metrics['reading_interruptions_total'] += len(regions)
+            metrics['fragmented_pages'] += len(regions) >= 5
+            metrics['total_untranslated_union_pages'] += 1
+            metrics['pages_union_ge_10pct'] += pct >= 10
+            if pct >= 5:
+                metrics['pages_union_ge_5pct'] += 1
+                flag('page-untranslated-union', pno, f'{len(regions)} 处未翻译框，并集占页面 {pct:.2f}%')
+    return metrics
+
+
+_RATIO = re.compile(
+    r'(?<![A-Za-z])([A-Za-z])\s*[/／]\s*\1'
+    r'(\s*_\s*\{?[A-Za-z0-9]+\}?|[A-Za-z0-9₀-₉]+|[&]|[ \t]+[A-Z](?![A-Za-z]))?'
+    r'(?![A-Za-z0-9_₀-₉])')
+_GLUED_EXPONENT = re.compile(r'[A-Za-z]\^[+-]?[0-9]{2,}[A-Za-z](?![A-Za-z])')
+
+
+def _scientific_issues(source, target):
+    """Compare corresponding blocks, keeping legitimate bare ratios in the source."""
+    original = Counter(_RATIO.findall(source))
+    translated = Counter(_RATIO.findall(target))
+    for (letter, suffix), count in translated.items():
+        if suffix or count <= original[letter, '']:
+            continue
+        marked = [s for (v, s) in original if v == letter and s]
+        # Hidden OCR sometimes reads a subscript as '&'. Require a second
+        # occurrence with a legible suffix in this same translated block.
+        if marked and (any(s != '&' for s in marked) or
+                       any(v == letter and s and s != '&' for v, s in translated)):
+            ratio = f'{letter}/{letter}'
+            yield 'translated-formula-corrupted', f'{ratio}{marked[0]} → {ratio}，译文分母疑似丢失下标'
+    for token in (Counter(_GLUED_EXPONENT.findall(target)) - Counter(_GLUED_EXPONENT.findall(source))):
+        yield 'translated-superscript-ambiguous', f'译文指数与下一项数字可能粘连：{token}'
+
+
+def _audit_scientific_blocks(original, sheet, panel):
+    source_blocks = original.get_text('blocks')
+    for block in sheet.get_text('blocks', clip=panel):
+        text = block[4]
+        if block[6] or not ('^' in text or '/' in text or '／' in text):
+            continue
+        box = pdf.Rect(block[:4]) - (panel.x0, panel.y0, panel.x0, panel.y0)
+        nearby = ' '.join(b[4] for b in source_blocks if not b[6] and box.intersects(pdf.Rect(b[:4])))
+        for rule, evidence in _scientific_issues(nearby, text):
+            yield rule, f'{evidence} @ {[round(v, 1) for v in box]}'
+
+
+def _is_scan_page(original):
+    return (any((pdf.Rect(img['bbox']) & original.rect).get_area() >= original.rect.get_area() * .6
+                for img in original.get_image_info())
+            or any(s['type'] == 3 or s.get('opacity', 1) == 0 for s in original.get_texttrace()))
+
+
+def _scan_ink_collisions(original, sheet, panel):
+    """Separate newly drawn text from surviving scan ink in the saved right panel."""
+    if not _is_scan_page(original):
+        return
+    import cv2
+    import numpy as np
+
+    spans = [s for b in sheet.get_text('dict', flags=0, clip=panel)['blocks']
+             for line in b.get('lines', ()) for s in line['spans']
+             if s.get('char_flags', 16) & 24 and s['text'].strip() and '未翻译' not in s['text']]
+    if not spans:
+        return
+
+    offset = (panel.x0, panel.y0) * 2
+
+    def gray(page, clip, scale):
+        pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=clip, colorspace=pdf.csGRAY, annots=False)
+        return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+
+    def masks(probe_page, clip, scale, *, remove_specks=False):
+        source = gray(original, clip - offset, scale)
+        final = gray(sheet, clip, scale)
+        background = gray(probe_page, clip, scale)
+        if source.shape != final.shape:
+            source = cv2.resize(source, (final.shape[1], final.shape[0]))
+        retained = (source < 180) & (background < 180) & (final < 180)
+        if remove_specks:
+            # Ignore isolated scan dust smaller than half a square point.
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(retained.astype(np.uint8))
+            retained &= stats[labels, cv2.CC_STAT_AREA] >= .5 * scale**2
+        new_ink = (final < 180) & (cv2.subtract(background, final) > 55) & (source > 190)
+        # Black strokes hide the exact crossing. Test contact at its edges.
+        neighbors = cv2.dilate(retained.astype(np.uint8), np.ones((3, 3), np.uint8))
+        return new_ink & (neighbors > 0), retained & (background < 96)
+
+    # Remove text only in a disposable copy. This keeps white erasures, image
+    # masks and vector artwork, even when both sets of ink are nearly black.
+    with pdf.open() as probe:
+        probe.insert_pdf(sheet.parent, from_page=sheet.number, to_page=sheet.number, links=False, annots=False)
+        page = probe[0]
+        page.add_redact_annot(panel, fill=False, cross_out=False)
+        page.apply_redactions(images=0, graphics=0, text=0)
+        contact, dark = masks(page, panel, 2)
+        x, y = int(panel.x0 * 2), int(panel.y0 * 2)
+        for span in spans:
+            box = pdf.Rect(span['bbox']) & panel
+            if box.is_empty:
+                continue
+            x0, y0, x1, y1 = (box * pdf.Matrix(2, 2)).irect
+            region = np.s_[y0-y:y1-y, x0-x:x1-x]
+            location = f'{span["text"][:32]} @ {[round(v, 1) for v in box - offset]}'
+            if (all(((span['color'] >> shift) & 255) < 96 for shift in (0, 8, 16))
+                    and dark[region].mean() >= .85):
+                # Black on solid black has no visible difference at the intersection.
+                yield f'深色译文字形落在原图深色实底上：{location}'
+            elif np.count_nonzero(contact[region]) >= 4:
+                # Re-render only suspect spans to distinguish a thin white gap
+                # between neighboring lines from actual ink touching.
+                fine, _ = masks(page, box, 5, remove_specks=True)
+                hits = np.count_nonzero(fine)
+                if hits >= 4:
+                    yield f'译文与原图保留墨迹接触 {hits} 像素：{location}'
+
+
+def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics=None):
     findings = []
     markers = set()
+    report_path = mono.with_name('layout-report.json')
+    layout_report = None
+    if report_path.is_file():
+        try:
+            layout_report = json.loads(report_path.read_text(encoding='utf-8'))
+        except Exception:
+            layout_report = None
+    is_scan_reflow_doc = isinstance(layout_report, dict) and layout_report.get('scan_mode') == 'reflow'
+    page_kinds = layout_report.get('pages', {}) if isinstance(layout_report, dict) else {}
     def flag(rule, page, evidence, severity='fail'):
         findings.append(dict(rule=rule, page=page, evidence=evidence, severity=severity))
 
@@ -343,7 +526,15 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
                     ref = panel.get_pixmap(matrix=pdf.Matrix(.55,.55),colorspace=pdf.csGRAY)
                     if ref.samples.count(255) != ref.width*ref.height:
                         flag('blank-panel',page,f'双语第 {k+1} 页{label}侧渲染为空白')
+            right = pdf.Rect(original.rect.width + gap, header, sheet.rect.width, header + target.rect.height)
+            for rule, evidence in _audit_scientific_blocks(original, sheet, right):
+                flag(rule, page, evidence)
             if total == 1:
+                try:
+                    for evidence in _scan_ink_collisions(original, sheet, right):
+                        flag('scan-ink-collision', page, evidence)
+                except (RuntimeError, ValueError) as error:
+                    flag('scan-ink-unverified', page, f'无法分离扫描页译文墨迹：{error}', 'hold')
                 wrects = _white_rects(target)
                 for ov in _detect_glyph_overlaps(original, target, white_rects=wrects):
                     flag('glyph-overlap', page, f'译文与原文字形强重叠：{ov}')
@@ -351,6 +542,10 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
                     flag(rule_name, page, ev)
             if total != 1:
                 if part == 1: flag('split-page', page,'续页不能按原坐标逐格核对','review')
+                continue
+            if is_scan_reflow_doc and page_kinds.get(str(page), '') != 'digital':
+                if not compact(orig_text) or not compact(target_text):
+                    flag('no-copy-layer',page,'未提取到文字：需区分空页、图片和丢失文字层','review')
                 continue
             if previous_single==(page-1,k-1):
                 for hit in split_prose_review(a[page-2],original,c[k-1],sheet,words_cache=words_cache):
@@ -377,23 +572,9 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
         if (expected_page,expected_part) != (None,1):
             flag('page-map',0,'原始页或最后一页的续页未完整覆盖')
         pages = len(a)
-    # A copied reading edition may not include the job sidecar. Do not invent a zero count.
-    issues = mono.with_name('未翻译问题.jsonl')
-    if issues.is_file():
-        with pdf.open(source) as orig_for_area:
-            page_areas = {p.number + 1: max(1.0, p.rect.get_area()) for p in orig_for_area}
-        for raw in issues.read_text('utf-8-sig').splitlines():
-            if raw.strip():
-                row = json.loads(raw)
-                pno = row.get('page', 0)
-                markers.discard((pno, row.get('id', '')))
-                box = row.get('box')
-                area_pct = 0.0
-                if isinstance(box, (list, tuple)) and len(box) == 4 and pno in page_areas:
-                    area_pct = abs(box[2] - box[0]) * abs(box[3] - box[1]) / page_areas[pno] * 100.0
-                sev = 'fail' if area_pct >= 5.0 else 'hold'
-                flag('large-untranslated-area' if sev == 'fail' else 'worker-retained',
-                     pno, f"{row.get('id','')} (area={area_pct:.1f}%) {row.get('reason','未记录原因')}", sev)
+    counts = _audit_untranslated(source, mono.with_name('未翻译问题.jsonl'), markers, flag, selected, report=layout_report)
+    if metrics is not None:
+        metrics.update(counts)
     for page, marker in sorted(markers):
         flag('visible-retained',page,marker+' 成品标注保留原文；不能据此判定保留原因','hold')
     return pages, findings
@@ -431,8 +612,10 @@ def main(argv=None):
     parser.add_argument('--pages', default=None, help='Selected 1-based pages, e.g. 1-7 or 1,3,5')
     parser.add_argument('--json', type=Path, default=None, help='Optional JSON report output path')
     args = parser.parse_args(argv)
+    metrics = {}
     pages, findings = inspect(
         args.source, args.mono, args.dual,
+        metrics=metrics,
         preserve_tables=args.preserve_tables,
         selected=_parse_pages_arg(args.pages),
     )
@@ -440,6 +623,7 @@ def main(argv=None):
     holds = [f for f in findings if f.get('severity') == 'hold']
     reviews = [f for f in findings if f.get('severity') == 'review']
     summary = {
+        **metrics,
         'pages': pages,
         'fail': len(fails),
         'hold': len(holds),

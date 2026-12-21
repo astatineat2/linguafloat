@@ -96,6 +96,8 @@ class AppSettings:
     document_source_language: str = "en"
     document_target_language: str = "zh-Hans"
     document_pdf_mode: str = "layout"
+    document_scan_mode: str = "reflow"
+    document_scan_vlm_assist: bool = False
     document_mono: bool = True
     document_bilingual: bool = True
     document_post_review: bool = True
@@ -185,6 +187,8 @@ class ConfigStore:
             document_source_language=option("document_source_language",LANGUAGES,"en"),
             document_target_language=option("document_target_language",LANGUAGES,"zh-Hans"),
             document_pdf_mode=option("document_pdf_mode",{"reading","layout"},"layout"),
+            document_scan_mode=option("document_scan_mode", {"reflow", "inplace"}, "reflow"),
+            document_scan_vlm_assist=raw.get("document_scan_vlm_assist", False) is True,
             document_mono=raw.get("document_mono",True) is True,
             document_bilingual=raw.get("document_bilingual",True) is True,
             document_post_review=raw.get("document_post_review",True) is True,
