@@ -1307,8 +1307,18 @@ class LayoutPolicy:
 
         def translated(engine, docs, method):
             for page in docs.page:
-                from linguafloat.document_geometry import split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles
+                from linguafloat.document_geometry import (
+                    split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles,
+                    repair_edge_clipped_words, normalize_spacing_diacritics,
+                )
                 from linguafloat.document_native_blocks import repair_linked_rows
+                policy.geometry_repairs.extend(
+                    dict(page=page.page_number+1, **c)
+                    for c in repair_edge_clipped_words(page, policy.graphic_regions.get(page.page_number, ()))
+                )
+                diacritic_count = normalize_spacing_diacritics(page)
+                if diacritic_count:
+                    policy.geometry_repairs.append(dict(page=page.page_number+1, kind="normalized_spacing_diacritics", count=diacritic_count))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
@@ -1548,10 +1558,13 @@ class LayoutPolicy:
                 del page.pdf_form[forms:]
                 recover(paragraph, error, "排版")
 
-        from linguafloat.document_babeldoc_patch import BabelDocPatchTransaction, add_cmap_range_guards
+        from linguafloat.document_babeldoc_patch import (
+            BabelDocPatchTransaction, add_cmap_range_guards, add_diacritic_formula_guards,
+        )
         from linguafloat.document_richtext import styled_translate_input
         tx = BabelDocPatchTransaction()
         add_cmap_range_guards(tx)
+        add_diacritic_formula_guards(tx)
         tx.add(LazyPassthroughInstruction, "__deepcopy__", _copy_passthrough_instruction, require_existing=False, description="Avoid recursion in deepcopy")
         tx.add(Typesetting, "typesetting_document", document)
         tx.add(Typesetting, "render_paragraph", typeset_paragraph)

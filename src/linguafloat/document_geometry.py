@@ -192,11 +192,75 @@ def protected_pdf_box(area, height):
     return (x0,height-y1,x1,height-y0)
 
 
+def _is_caption_or_footnote_bleed(text):
+    """True only for empty whitespace or clear table caption/footnote prose, not sparse table rows."""
+    if not text:
+        return True
+    if re.match(r'^(?:table|tab\.|note|the\s+table|表|注)\b', text, re.I):
+        return True
+    # Require prose sentence structure (lowercase words + common prose connectors/verbs), not tabular numbers/symbols.
+    words = re.findall(r'[A-Za-z]+', text)
+    if len(words) >= 6 and re.search(r'\b(?:the|is|are|was|were|by|from|and|for|with|that|this|shows?|lists?|indicates?|verified|measured)\b', text, re.I):
+        return True
+    return False
+
+
+def _trim_ruled_table_bleed(page, rect):
+    """Trim bounded DocLayout table box bleed past outer horizontal rules when it clips captions/footnotes."""
+    import pymupdf as f
+    if page.rotation or rect.height < 24 or rect.width < 40:
+        return rect
+    wide_rules = []
+    min_rule_w = min(rect.width * 0.65, page.rect.width * 0.4)
+    for dr in page.get_drawings():
+        r = dr["rect"]
+        if r.height > 2.5 or r.width < min_rule_w:
+            continue
+        x_ov = min(r.x1, rect.x1) - max(r.x0, rect.x0)
+        if x_ov < rect.width * 0.5:
+            continue
+        if rect.y0 - 2.0 <= r.y0 <= rect.y1 + 2.0:
+            wide_rules.append(r)
+    if len(wide_rules) < 2:
+        return rect
+    top_y = min(r.y0 for r in wide_rules)
+    bot_y = max(r.y1 for r in wide_rules)
+    # Only treat top_y..bot_y as outer table rules if they span the bulk of the table box,
+    # never for open-bottom or header-only ruled tables.
+    if bot_y - top_y < max(20.0, rect.height * 0.65):
+        return rect
+    trimmed = f.Rect(rect)
+    max_bleed = 28.0
+    # Trim bounded top bleed into caption above topmost horizontal table rule.
+    if 2.0 < (top_y - trimmed.y0) <= max_bleed:
+        band = f.Rect(trimmed.x0 - 2, max(0.0, trimmed.y0 - 2.0), trimmed.x1 + 2, top_y - 0.5) & page.rect
+        band_text = " ".join(page.get_textbox(band).split())
+        if _is_caption_or_footnote_bleed(band_text):
+            trimmed.y0 = top_y - 1.5
+    # Trim bounded bottom bleed into caption/footnote below bottommost horizontal table rule.
+    if 2.0 < (trimmed.y1 - bot_y) <= max_bleed:
+        # Read native lines overlapping the bleed strip [bot_y + 0.5, trimmed.y1 + 2.0] without peeking far below.
+        band = f.Rect(trimmed.x0 - 2, bot_y + 0.5, trimmed.x1 + 2, trimmed.y1 + 2.0) & page.rect
+        band_text = " ".join(page.get_textbox(band).split())
+        if not band_text:
+            # A bleed edge may graze the top 1-2pt of a footnote line immediately below bot_y.
+            peek = f.Rect(trimmed.x0 - 2, bot_y + 0.5, trimmed.x1 + 2, trimmed.y1 + 6.0) & page.rect
+            peek_text = " ".join(page.get_textbox(peek).split())
+            if _is_caption_or_footnote_bleed(peek_text):
+                trimmed.y1 = bot_y + 1.5
+        elif _is_caption_or_footnote_bleed(band_text):
+            trimmed.y1 = bot_y + 1.5
+    return trimmed if trimmed.y1 > trimmed.y0 + 10.0 else rect
+
+
 def source_graphic_area(page, area):
     """Map displayed detector coordinates back to the native PDF before applying IL masks."""
     import pymupdf as f
-    matrix=page.transformation_matrix * page.rotation_matrix
-    return dict(area,pdf_box=list(f.Rect(area['box']) * ~matrix))
+    rect = f.Rect(area['box'])
+    if area.get('kind') == 'table':
+        rect = _trim_ruled_table_bleed(page, rect)
+    matrix = page.transformation_matrix * page.rotation_matrix
+    return dict(area, box=list(rect), pdf_box=list(rect * ~matrix))
 
 
 def exclude_graphic_glyphs(page, areas):
@@ -644,6 +708,27 @@ def attach_formula_rules(page):
                     and min(abs(f.y-b.y), abs(f.y2-b.y)) < max(1, (f.y2-f.y)*.3)):
                 matches.append(formula)
                 continue
+            # Case 3: Square-root vinculum (horizontal overbar extending right from √ over radicand).
+            # Checked before Case 2 because vinculum can sit up to 2.5pt above √/radicand top or extend slightly right.
+            if f.x - .5 <= b.x and b.x2 <= f.x2 + 2.5 and f.y < b.y <= f.y2 + 2.5:
+                radicals = [
+                    box_of(c) for c in formula.pdf_character
+                    if (c.char_unicode or "") == "\u221a" and box_of(c) is not None
+                ]
+                if radicals and any(
+                    abs(rb.x2 - b.x) <= 2.5
+                    and rb.y < b.y <= rb.y2 + 2.5
+                    for rb in radicals
+                ):
+                    radicand = [
+                        box_of(c) for c in formula.pdf_character
+                        if (c.char_unicode or "").strip() and (c.char_unicode or "") != "\u221a"
+                        and box_of(c) is not None
+                        and b.x - 1.0 <= (box_of(c).x + box_of(c).x2) / 2 <= b.x2 + 1.0
+                    ]
+                    if radicand and all(c.y2 <= b.y + 2.0 for c in radicand):
+                        matches.append(formula)
+                        continue
             if not (f.x-.5 <= b.x and b.x2 <= f.x2+.5 and f.y < b.y < f.y2):
                 continue
             chars = [box_of(c) for c in formula.pdf_character if (c.char_unicode or "").strip()
@@ -727,6 +812,269 @@ def restore_reference_styles(page, source_characters):
             if part.pdf_same_style_unicode_characters:
                 part.pdf_same_style_unicode_characters.pdf_style = copy.deepcopy(style)
         count += 1
+    return count
+
+
+def _rebuild_paragraph_unicode(paragraph):
+    from babeldoc.format.pdf.document_il.utils.layout_helper import get_char_unicode_string
+    from linguafloat.document_scientific import composition_chars
+    chars = [c for pt in paragraph.pdf_paragraph_composition for c in composition_chars(pt)]
+    return get_char_unicode_string(chars)
+
+
+def repair_edge_clipped_words(page, protected_areas=()):
+    """Absorb same-baseline orphan edge letters (from pdf_character or tiny fallback_line siblings)
+    sliced off by tight DocLayout boxes (e.g. In|stitute, Sc|hool, an|d, Kingdo|m)."""
+    if not getattr(page, "pdf_paragraph", None):
+        return []
+    from babeldoc.format.pdf.document_il import Box, PdfParagraphComposition, PdfSameStyleCharacters
+    from linguafloat.document_scientific import composition_chars
+    protected_boxes = []
+    if protected_areas:
+        crop = getattr(page, "cropbox", None) or getattr(page, "mediabox", None)
+        height = (crop.box.y2 - crop.box.y) if (crop and crop.box) else 0.0
+        for area in protected_areas:
+            protected_boxes.append(Box(*protected_pdf_box(area, height)))
+    orphans = list(getattr(page, "pdf_character", None) or ())
+    # Also harvest tiny 1-3 ASCII-letter fallback_line paragraphs that DocLayout clipped off line edges.
+    fallback_paras = {}
+    fallback_chars = []
+    for p in page.pdf_paragraph:
+        if p.layout_label != "fallback_line" or p.vertical or not p.box:
+            continue
+        if any(pt.pdf_formula for pt in p.pdf_paragraph_composition):
+            continue
+        p_chars = [c for pt in p.pdf_paragraph_composition for c in composition_chars(pt)
+                   if (c.char_unicode or "").strip()]
+        if not (1 <= len(p_chars) <= 3):
+            continue
+        if all(c.box is not None and c.pdf_style is not None and re.fullmatch(r"[A-Za-z]", c.char_unicode or "") for c in p_chars):
+            if protected_boxes and any(owns(pb, c) for pb in protected_boxes for c in p_chars):
+                continue
+            fallback_paras[id(p)] = (p, p_chars)
+            for c in p_chars:
+                fallback_chars.append((c, id(p)))
+    para_boxes = [p.box for p in page.pdf_paragraph if p.box is not None and id(p) not in fallback_paras]
+    eligible = [
+        (c, None) for c in orphans
+        if c.box is not None and c.pdf_style is not None
+        and (c.char_unicode or "") and re.fullmatch(r"[A-Za-z]", c.char_unicode)
+        and not (protected_boxes and any(owns(pb, c) for pb in protected_boxes))
+    ] + fallback_chars
+    if not eligible:
+        return []
+    claimed = set()
+    claimed_fb_paras = set()
+    changes = []
+    max_edge_chars = 6
+
+    def _commit_edge(raw_hits):
+        """Commit contiguous edge hits atomically so no fallback_line is ever partially split or double-owned."""
+        hit_ids_by_fb = {}
+        for hit, fb_id in raw_hits:
+            if fb_id is not None:
+                hit_ids_by_fb.setdefault(fb_id, set()).add(id(hit))
+        incomplete_fbs = {
+            fb_id for fb_id, ids in hit_ids_by_fb.items()
+            if not all(id(c) in ids for c in fallback_paras[fb_id][1])
+        }
+        committed = []
+        for hit, fb_id in raw_hits:
+            if fb_id in incomplete_fbs:
+                break
+            committed.append((hit, fb_id))
+        for hit, fb_id in committed:
+            claimed.add(id(hit))
+            if fb_id is not None:
+                claimed_fb_paras.add(fb_id)
+        return [hit for hit, _ in committed]
+    for paragraph in page.pdf_paragraph:
+        if (paragraph.vertical or not paragraph.box
+                or id(paragraph) in fallback_paras
+                or paragraph.layout_label not in {"plain text", "title", "figure_caption", "table_caption"}):
+            continue
+        parts = paragraph.pdf_paragraph_composition
+        if not parts:
+            continue
+        # Group non-formula parts into visual baselines
+        lines = []
+        for part in parts:
+            if part.pdf_formula:
+                continue
+            chars = composition_chars(part)
+            non_ws = [c for c in chars if (c.char_unicode or "").strip() and c.box is not None and c.pdf_style is not None]
+            if not non_ws:
+                continue
+            for c in non_ws:
+                cy = (c.box.y + c.box.y2) / 2
+                for ln in lines:
+                    if abs(ln["cy"] - cy) <= max(2.5, (c.pdf_style.font_size or 9) * 0.35):
+                        ln["chars"].append((part, c))
+                        break
+                else:
+                    lines.append({"cy": cy, "chars": [(part, c)]})
+        if not lines:
+            continue
+        p_changed = False
+        for ln in lines:
+            ln["chars"].sort(key=lambda item: item[1].box.x)
+            left_part, left_c = ln["chars"][0]
+            right_part, right_c = ln["chars"][-1]
+            # Absorb left-clipped intra-word prefix (strict intra-word kerning <= 0.20*fsize, never across spaces)
+            if re.fullmatch(r"[A-Za-z]", left_c.char_unicode or ""):
+                anchor = left_c
+                raw_prefix = []
+                tentative = set()
+                while len(raw_prefix) < max_edge_chars:
+                    fsize = anchor.pdf_style.font_size or 9.0
+                    cands = [
+                        (o, fb_id) for o, fb_id in eligible
+                        if id(o) not in claimed and id(o) not in tentative
+                        and o.xobj_id == anchor.xobj_id
+                        and o.pdf_style.font_id == anchor.pdf_style.font_id
+                        and abs((o.pdf_style.font_size or 0) - fsize) <= 0.25
+                        and abs((o.box.y + o.box.y2) / 2 - (anchor.box.y + anchor.box.y2) / 2) <= fsize * 0.35
+                        and -fsize * 0.25 <= anchor.box.x - o.box.x2 <= fsize * 0.20
+                        and not any(pb is not paragraph.box and owns(pb, o) for pb in para_boxes)
+                    ]
+                    if len(cands) != 1:
+                        break
+                    hit, fb_id = cands[0]
+                    tentative.add(id(hit))
+                    raw_prefix.append((hit, fb_id))
+                    anchor = hit
+                prefix = _commit_edge(raw_prefix)
+                if prefix:
+                    prefix.reverse()
+                    field = "pdf_line" if left_part.pdf_line else ("pdf_same_style_characters" if left_part.pdf_same_style_characters else None)
+                    if field:
+                        run = getattr(left_part, field)
+                        rchars = list(run.pdf_character)
+                        pos = rchars.index(left_c) if left_c in rchars else 0
+                        run.pdf_character = rchars[:pos] + prefix + rchars[pos:]
+                        run.box = union([c.box for c in run.pdf_character])
+                    else:
+                        new_part = PdfParagraphComposition(pdf_same_style_characters=PdfSameStyleCharacters(
+                            box=union([c.box for c in prefix]), pdf_style=copy.copy(prefix[0].pdf_style), pdf_character=prefix))
+                        parts.insert(parts.index(left_part), new_part)
+                    p_changed = True
+                    changes.append(dict(kind="edge_clipped_prefix", text="".join(c.char_unicode for c in prefix)))
+            # Absorb right-clipped intra-word suffix (strict intra-word kerning <= 0.20*fsize, never across spaces)
+            if re.fullmatch(r"[A-Za-z]", right_c.char_unicode or ""):
+                anchor = right_c
+                raw_suffix = []
+                tentative = set()
+                while len(raw_suffix) < max_edge_chars:
+                    fsize = anchor.pdf_style.font_size or 9.0
+                    cands = [
+                        (o, fb_id) for o, fb_id in eligible
+                        if id(o) not in claimed and id(o) not in tentative
+                        and o.xobj_id == anchor.xobj_id
+                        and o.pdf_style.font_id == anchor.pdf_style.font_id
+                        and abs((o.pdf_style.font_size or 0) - fsize) <= 0.25
+                        and abs((o.box.y + o.box.y2) / 2 - (anchor.box.y + anchor.box.y2) / 2) <= fsize * 0.35
+                        and -fsize * 0.25 <= o.box.x - anchor.box.x2 <= fsize * 0.20
+                        and not any(pb is not paragraph.box and owns(pb, o) for pb in para_boxes)
+                    ]
+                    if len(cands) != 1:
+                        break
+                    hit, fb_id = cands[0]
+                    tentative.add(id(hit))
+                    raw_suffix.append((hit, fb_id))
+                    anchor = hit
+                suffix = _commit_edge(raw_suffix)
+                if suffix:
+                    field = "pdf_line" if right_part.pdf_line else ("pdf_same_style_characters" if right_part.pdf_same_style_characters else None)
+                    if field:
+                        run = getattr(right_part, field)
+                        rchars = list(run.pdf_character)
+                        pos = (rchars.index(right_c) + 1) if right_c in rchars else len(rchars)
+                        run.pdf_character = rchars[:pos] + suffix + rchars[pos:]
+                        run.box = union([c.box for c in run.pdf_character])
+                    else:
+                        pos = parts.index(right_part) + 1
+                        new_part = PdfParagraphComposition(pdf_same_style_characters=PdfSameStyleCharacters(
+                            box=union([c.box for c in suffix]), pdf_style=copy.copy(suffix[0].pdf_style), pdf_character=suffix))
+                        parts.insert(pos, new_part)
+                    p_changed = True
+                    changes.append(dict(kind="edge_clipped_suffix", text="".join(c.char_unicode for c in suffix)))
+        if p_changed:
+            all_chars = [c for pt in parts for c in composition_chars(pt) if c.box is not None]
+            if all_chars:
+                paragraph.box = union([paragraph.box, *[c.box for c in all_chars]])
+            paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
+    if claimed:
+        if getattr(page, "pdf_character", None):
+            page.pdf_character[:] = [c for c in page.pdf_character if id(c) not in claimed]
+        if claimed_fb_paras:
+            fully_claimed = {
+                fb_id for fb_id in claimed_fb_paras
+                if all(id(c) in claimed for c in fallback_paras[fb_id][1])
+            }
+            if fully_claimed:
+                page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if id(p) not in fully_claimed]
+    return changes
+
+
+_DIACRITIC_COMBINE = {
+    "\u00a8": {"a": "ä", "e": "ë", "i": "ï", "\u0131": "ï", "o": "ö", "u": "ü", "y": "ÿ",
+               "A": "Ä", "E": "Ë", "I": "Ï", "O": "Ö", "U": "Ü"},
+    "\u00b4": {"a": "á", "e": "é", "i": "í", "\u0131": "í", "o": "ó", "u": "ú", "y": "ý",
+               "c": "ć", "n": "ń", "s": "ś", "z": "ź",
+               "A": "Á", "E": "É", "I": "Í", "O": "Ó", "U": "Ú", "Y": "Ý", "C": "Ć"},
+    "\u00b8": {"c": "ç", "C": "Ç", "s": "ş", "S": "Ş"},
+}
+
+
+def normalize_spacing_diacritics(page):
+    """Compose LaTeX overprinted spacing diacritics (¨u->ü, ´a->á, ´ı->í, ¸c->ç) in prose runs."""
+    count = 0
+    for paragraph in getattr(page, "pdf_paragraph", None) or ():
+        if paragraph.vertical:
+            continue
+        changed = False
+        for part in paragraph.pdf_paragraph_composition:
+            if part.pdf_formula:
+                continue
+            field = "pdf_line" if part.pdf_line else ("pdf_same_style_characters" if part.pdf_same_style_characters else None)
+            if not field:
+                continue
+            run = getattr(part, field)
+            chars = list(run.pdf_character)
+            if not any((c.char_unicode or "") in _DIACRITIC_COMBINE for c in chars):
+                continue
+            out = []
+            i = 0
+            while i < len(chars):
+                ch = chars[i]
+                u = ch.char_unicode or ""
+                if u in _DIACRITIC_COMBINE and i + 1 < len(chars):
+                    nxt = chars[i + 1]
+                    nu = nxt.char_unicode or ""
+                    composed = _DIACRITIC_COMBINE[u].get(nu)
+                    if composed and ch.box and nxt.box:
+                        nw = max(1.0, nxt.box.x2 - nxt.box.x)
+                        fsize = (nxt.pdf_style.font_size if nxt.pdf_style and nxt.pdf_style.font_size else 9.0)
+                        dx = abs((ch.box.x + ch.box.x2) / 2 - (nxt.box.x + nxt.box.x2) / 2)
+                        dy = abs((ch.box.y + ch.box.y2) / 2 - (nxt.box.y + nxt.box.y2) / 2)
+                        # Confirm tight spatial overprint on same baseline.
+                        if dx <= max(2.5, nw * 0.75) and dy <= fsize * 1.2:
+                            merged = copy.copy(nxt)
+                            merged.char_unicode = composed
+                            merged.box = union([ch.box, nxt.box])
+                            out.append(merged)
+                            changed = True
+                            count += 1
+                            i += 2
+                            continue
+                out.append(ch)
+                i += 1
+            if len(out) != len(chars):
+                run.pdf_character = out
+                if out:
+                    run.box = union([c.box for c in out if c.box is not None])
+        if changed:
+            paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
     return count
 
 

@@ -48,7 +48,30 @@ def interrupted_probability(source, target):
             return f'P {op} 0.{dec} 的小数被译文文字隔开'
 
 
-def split_prose_review(before, after, first_sheet, next_sheet):
+def _cached_words(page, cache):
+    key = (id(page.parent), page.number)
+    words = cache.get(key)
+    if words is None:
+        words = page.get_text("words")
+        cache[key] = words
+    return words
+
+
+def _textbox_fast(page, rect, words_cache):
+    r = pdf.Rect(rect)
+    out = []
+    for w in _cached_words(page, words_cache):
+        wr = pdf.Rect(w[:4])
+        inter = wr & r
+        if inter.is_empty:
+            continue
+        cx, cy = (wr.x0 + wr.x1) / 2, (wr.y0 + wr.y1) / 2
+        if r.contains(pdf.Point(cx, cy)) or (wr.get_area() > 0 and inter.get_area() / wr.get_area() >= 0.5):
+            out.append(w[4])
+    return " ".join(out)
+
+
+def split_prose_review(before, after, first_sheet, next_sheet, words_cache=None):
     """Flag, not translate, source word halves retained across consecutive pages."""
     def lines(page):
         for block in page.get_text('dict',flags=0)['blocks']:
@@ -60,7 +83,8 @@ def split_prose_review(before, after, first_sheet, next_sheet):
     def retained(sheet,source,box,term):
         # Inspect the finished translation panel only, near the corresponding source line.
         off=(source.rect.width+20,26)*2
-        text=sheet.get_textbox(((box+(-7,-6,7,6)) & source.rect)+off)
+        rect = ((box+(-7,-6,7,6)) & source.rect)+off
+        text = _textbox_fast(sheet, rect, words_cache) if words_cache is not None else sheet.get_textbox(rect)
         return bool(re.search('[\u3400-\u9fff]',text) and re.search(r'(?<![a-zA-Z])'+re.escape(term)+r'(?![a-zA-Z])',text))
     findings=[]
     for box,text in first:
@@ -86,15 +110,23 @@ def _page_font_names(page):
     }
 
 
-def _detect_glyph_overlaps(original, target):
-    """Detect translated-vs-original and duplicate-glyph strong visible bbox collisions (>=45%)."""
-    orig_fonts = _page_font_names(original)
-    white_rects = [
-        dr['rect'] for dr in target.get_drawings()
+def _white_rects(target, drawings=None):
+    drs = drawings if drawings is not None else target.get_drawings()
+    return [
+        dr['rect'] for dr in drs
         if dr.get('fill') and all(c >= 0.98 for c in dr['fill']) and dr['rect'].get_area() >= 100
     ]
+
+
+def _detect_glyph_overlaps(original, target, *, white_rects=None):
+    """Detect translated-vs-original strong visible bbox collisions (>=45%), excluding clipped layers and inter-line whitespace."""
+    orig_fonts = _page_font_names(original)
+    if white_rects is None:
+        white_rects = _white_rects(target)
+    # Use default dict flags (excluding images) so spans clipped away by PDF clipping paths are not falsely read as visible.
+    visible_flags = pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES
     trans_spans, orig_spans = [], []
-    for b in target.get_text('dict', flags=0)['blocks']:
+    for b in target.get_text('dict', flags=visible_flags)['blocks']:
         if b.get('type') != 0:
             continue
         for ln in b.get('lines', ()):
@@ -118,7 +150,9 @@ def _detect_glyph_overlaps(original, target):
                         continue
                     orig_spans.append((r, font, txt))
     hits = []
+    display = None
     for tr, tf, tt in trans_spans:
+        tcy = (tr.y0 + tr.y1) / 2
         for orr, of, ot in orig_spans:
             inter = tr & orr
             if inter.is_empty:
@@ -131,19 +165,60 @@ def _detect_glyph_overlaps(original, target):
                 # Ignore math superscript/subscript corners grazing a leading Chinese comma/period
                 if len(ot) <= 2 and tt[0] in '，。；、：）' and inter.width < 6.0 and orr.height < tr.height * 0.72:
                     continue
+                # Verify actual rendered ink inside the intersection when the two lines have distinct vertical centers
+                # (catches true vertical ink collisions while ignoring whitespace-only font-bbox grazing on tall math symbols).
+                ocy = (orr.y0 + orr.y1) / 2
+                if abs(tcy - ocy) >= min(tr.height, orr.height) * 0.30:
+                    if display is None:
+                        display = target.get_displaylist(annots=False)
+                    clip = inter & target.rect
+                    if clip.width >= 1.0 and clip.height >= 1.0:
+                        pix = display.get_pixmap(matrix=pdf.Matrix(2, 2), clip=clip, colorspace=pdf.csGRAY, alpha=False)
+                        if pix.samples and pix.height >= 2 and pix.width >= 1:
+                            if min(pix.samples) >= 245:
+                                continue
+                            # For vertically distinct lines (one line above another), ignore empty metric-box grazing
+                            # (e.g. CMSY10 '∼'/'≪' or MTSY '{' oversized ascender/descender boxes) where either edge
+                            # band has no ink or a >=2pt pure-white horizontal strip cleanly separates upper & lower ink.
+                            w, h = pix.width, pix.height
+                            row_dark = [min(pix.samples[y * w : (y + 1) * w]) < 220 for y in range(h)]
+                            if not any(row_dark):
+                                continue
+                            # Apply top/bottom edge-band check only for staggered line grazing (neither box vertically contained in the other).
+                            v_contained = (
+                                (orr.y0 <= tr.y0 + 0.5 and tr.y1 <= orr.y1 + 0.5)
+                                or (tr.y0 <= orr.y0 + 0.5 and orr.y1 <= tr.y1 + 0.5)
+                            )
+                            if not v_contained:
+                                band = max(1, min(3, h // 4))
+                                if not (any(row_dark[:band]) and any(row_dark[h - band :])):
+                                    continue
+                            first_dark = row_dark.index(True)
+                            last_dark = h - 1 - row_dark[::-1].index(True)
+                            max_white_run = 0
+                            cur_white = 0
+                            for d_flag in row_dark[first_dark : last_dark + 1]:
+                                if d_flag:
+                                    cur_white = 0
+                                else:
+                                    cur_white += 1
+                                    if cur_white > max_white_run:
+                                        max_white_run = cur_white
+                            if max_white_run >= 4:
+                                continue
                 hits.append(f'{tf}:{tt[:20]} ∩ {of}:{ot[:20]} @ {[round(v,1) for v in inter]}')
                 if len(hits) >= 5:
                     return hits
     return hits
 
 
-def _detect_redaction_glyph_loss(target, original):
+def _detect_redaction_glyph_loss(target, original, *, white_rects=None):
     """Detect wide-gap CJK-only lines (redacted Latin spans) and white-occluded translated text."""
     orig_fonts = _page_font_names(original)
     all_spans = []
     rows = []
     trans_rects = []
-    for b in target.get_text('dict', flags=0)['blocks']:
+    for b in target.get_text('dict', flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)['blocks']:
         if b.get('type') != 0:
             continue
         for ln in b.get('lines', ()):
@@ -193,12 +268,11 @@ def _detect_redaction_glyph_loss(target, original):
                 sample = ' | '.join(t[2] for t in row[:6])
                 issues.append(('silent-glyph-loss', f'疑似红线削空英文/年份行：{sample}（空洞={empty_gaps[:4]}pt）'))
     # Spot-check actual rendered ink on translated spans near white-fill rectangles (whiteout occlusion)
-    white_rects = [
-        dr['rect'] for dr in target.get_drawings()
-        if dr.get('fill') and all(c >= 0.98 for c in dr['fill']) and dr['rect'].get_area() >= 400
-    ]
-    if white_rects and trans_rects:
-        near = [(r, t) for r, t in trans_rects if any(not (r & wr).is_empty and (r & wr).get_area() / r.get_area() >= 0.35 for wr in white_rects)]
+    if white_rects is None:
+        white_rects = _white_rects(target)
+    large_white_rects = [wr for wr in white_rects if wr.get_area() >= 400]
+    if large_white_rects and trans_rects:
+        near = [(r, t) for r, t in trans_rects if any(not (r & wr).is_empty and (r & wr).get_area() / r.get_area() >= 0.35 for wr in large_white_rects)]
         if near:
             if display is None:
                 display = target.get_displaylist(annots=False)
@@ -223,6 +297,7 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
         next_page=dict(zip(order,order[1:]+[None])); expected_page,expected_part=order[0],1
         expected_total = None
         previous_single=None
+        words_cache = {}
         for k in range(min(len(b), len(c))):
             sheet, target = c[k], b[k]
             match = HEADER.fullmatch(sheet.get_text(clip=pdf.Rect(0, 0, sheet.rect.width, 25)).strip())
@@ -236,22 +311,24 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
             expected_page, expected_part = (next_page.get(page), 1) if part == total else (page, part+1)
             expected_total = total
             original = a[page-1]
-            if total == 1 and (date_issue := acceptance_date_mismatch(original.get_text(), target.get_text())):
+            orig_text = original.get_text()
+            target_text = target.get_text()
+            if total == 1 and (date_issue := acceptance_date_mismatch(orig_text, target_text)):
                 flag('acceptance-date-changed', page, date_issue)
-            if total == 1 and (issue := interrupted_probability(original.get_text(),target.get_text())):
+            if total == 1 and (issue := interrupted_probability(orig_text, target_text)):
                 flag('interrupted-probability',page,issue)
             if total == 1:
                 ambiguous=r'(?<![\d.])[,\.]0\.\d+\s*[%％]'
-                if re.search(ambiguous,original.get_text()) and re.search(ambiguous,target.get_text()):
+                if re.search(ambiguous,orig_text) and re.search(ambiguous,target_text):
                     flag('ambiguous-percent-operator',page,'比较符号可能被复制成点或逗号；须核对原始字形及译文','review')
-            for marker in re.findall(r'未\s*翻\s*译\s*(P\s*\d+\s*-\s*[A-Z]\s*\d+)\b',target.get_text()):
+            for marker in re.findall(r'未\s*翻\s*译\s*(P\s*\d+\s*-\s*[A-Z]\s*\d+)\b',target_text):
                 markers.add((page, re.sub(r'\s+','',marker)))
             gap, header = 20, 26  # side-by-side contract in document_pdf.py
             if abs(sheet.rect.width-original.rect.width-gap-target.rect.width) > .1 or abs(sheet.rect.height-header-max(original.rect.height,target.rect.height)) > .1:
                 flag('panel-geometry', page, '双语页与原文、译文实际尺寸不符'); continue
-            for label, panel, offset in [('原文',original,0), ('译文',target,original.rect.width+gap)]:
+            for label, panel, panel_text, offset in [('原文',original,orig_text,0), ('译文',target,target_text,original.rect.width+gap)]:
                 clip = pdf.Rect(offset,header,offset+panel.rect.width,header+panel.rect.height)
-                if compact(panel.get_text()) != compact(sheet.get_text(clip=clip)):
+                if compact(panel_text) != compact(sheet.get_text(clip=clip)):
                     sev = 'fail' if (original.rotation or panel.rotation) else 'review'
                     flag('rotated-panel-clip' if sev == 'fail' else 'panel-copy',
                          page, f'双语第 {k+1} 页{label}侧与独立 PDF 复制结果不一致（rot={original.rotation}/{panel.rotation}）', sev)
@@ -267,15 +344,16 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
                     if ref.samples.count(255) != ref.width*ref.height:
                         flag('blank-panel',page,f'双语第 {k+1} 页{label}侧渲染为空白')
             if total == 1:
-                for ov in _detect_glyph_overlaps(original, target):
+                wrects = _white_rects(target)
+                for ov in _detect_glyph_overlaps(original, target, white_rects=wrects):
                     flag('glyph-overlap', page, f'译文与原文字形强重叠：{ov}')
-                for rule_name, ev in _detect_redaction_glyph_loss(target, original):
+                for rule_name, ev in _detect_redaction_glyph_loss(target, original, white_rects=wrects):
                     flag(rule_name, page, ev)
             if total != 1:
                 if part == 1: flag('split-page', page,'续页不能按原坐标逐格核对','review')
                 continue
             if previous_single==(page-1,k-1):
-                for hit in split_prose_review(a[page-2],original,c[k-1],sheet):
+                for hit in split_prose_review(a[page-2],original,c[k-1],sheet,words_cache=words_cache):
                     findings.append(dict(rule='cross-page-untranslated-word',severity='review',page=page-1,
                         evidence=f'原文完整词 {hit["word"]} 的两截分别留在相邻两张译文侧的中文行内',**hit))
             previous_single=(page,k)
@@ -284,15 +362,15 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
                 if issue['rule'] == 'missing-link-target' and issue['evidence'] in target_uris:
                     issue.update(rule='link-hotspot-count',severity='review')
                 if issue.get('box') and issue['severity']=='review':
-                    issue['target']=compact(target.get_textbox(pdf.Rect(issue['box'])))[:220]
+                    issue['target']=compact(_textbox_fast(target, pdf.Rect(issue['box']), words_cache))[:220]
                 findings.append(dict(issue,page=page))
             blocks = original.get_text('blocks')
-            if not compact(original.get_text()) or not compact(target.get_text()):
+            if not compact(orig_text) or not compact(target_text):
                 flag('no-copy-layer',page,'未提取到文字：需区分空页、图片和丢失文字层','review')
             for block in blocks:
                 text = compact(block[4])
                 if block[6] or not narrative(text): continue
-                box = pdf.Rect(block[:4]); translated = compact(target.get_textbox(box))
+                box = pdf.Rect(block[:4]); translated = compact(_textbox_fast(target, box, words_cache))
                 if not translated or text in translated:
                     findings.append(dict(rule='prose-needs-review',page=page,box=list(box),evidence=text[:220],
                                          target=translated[:220],severity='review'))
@@ -319,3 +397,69 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None):
     for page, marker in sorted(markers):
         flag('visible-retained',page,marker+' 成品标注保留原文；不能据此判定保留原因','hold')
     return pages, findings
+
+
+def _parse_pages_arg(spec):
+    if not spec:
+        return None
+    out = []
+    for part in str(spec).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if '-' in part:
+            lo, hi = part.split('-', 1)
+            out.extend(range(int(lo), int(hi) + 1))
+        else:
+            out.append(int(part))
+    return out or None
+
+
+def main(argv=None):
+    import argparse
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    for extra in (root / 'src', Path(__file__).resolve().parent):
+        if str(extra) not in sys.path:
+            sys.path.insert(0, str(extra))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path, help='Original source PDF')
+    parser.add_argument('mono', type=Path, help='Translated mono PDF (*.译文.pdf)')
+    parser.add_argument('dual', type=Path, help='Translated bilingual PDF (*.双语.pdf)')
+    parser.add_argument('--preserve-tables', action='store_true', help='Audit with preserve_tables=True')
+    parser.add_argument('--pages', default=None, help='Selected 1-based pages, e.g. 1-7 or 1,3,5')
+    parser.add_argument('--json', type=Path, default=None, help='Optional JSON report output path')
+    args = parser.parse_args(argv)
+    pages, findings = inspect(
+        args.source, args.mono, args.dual,
+        preserve_tables=args.preserve_tables,
+        selected=_parse_pages_arg(args.pages),
+    )
+    fails = [f for f in findings if f.get('severity', 'fail') == 'fail']
+    holds = [f for f in findings if f.get('severity') == 'hold']
+    reviews = [f for f in findings if f.get('severity') == 'review']
+    summary = {
+        'pages': pages,
+        'fail': len(fails),
+        'hold': len(holds),
+        'review': len(reviews),
+        'fail_rules': dict(Counter(f.get('rule') for f in fails)),
+        'hold_rules': dict(Counter(f.get('rule') for f in holds)),
+        'review_rules': dict(Counter(f.get('rule') for f in reviews)),
+        'fails': fails,
+        'holds': holds,
+        'reviews': reviews,
+    }
+    if args.json:
+        args.json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f"pages={pages} fail={len(fails)} {summary['fail_rules']} | hold={len(holds)} {summary['hold_rules']} | review={len(reviews)} {summary['review_rules']}")
+    for f in fails[:25]:
+        print(f"  [FAIL] p{f.get('page')} {f.get('rule')}: {str(f.get('evidence', ''))[:160]}")
+    for h in holds[:15]:
+        print(f"  [HOLD] p{h.get('page')} {h.get('rule')}: {str(h.get('evidence', ''))[:160]}")
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

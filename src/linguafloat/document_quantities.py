@@ -353,6 +353,75 @@ def assess(source, target):
                 return (m[1] or '') + '0'
             return m[0]
         a = zero_pat.sub(_consume_zero, a)
+    # Match spelled-out English cardinal words ("two".."twenty", plus quantifier "one")
+    # ONLY against unmatched positive integer surpluses in the translation (never decimals,
+    # percentages, impersonal pronoun "one can/finds", or wrong values like "three" -> "4").
+    _cardinal_words = {
+        'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+        'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+        'eleven': 11, 'twelve': 12, 'thirteen': 13, 'fourteen': 14,
+        'fifteen': 15, 'sixteen': 16, 'seventeen': 17, 'eighteen': 18,
+        'nineteen': 19, 'twenty': 20,
+    }
+    if any(extra[(Decimal(n), False)] > 0 for n in range(1, 21)):
+        _impersonal_one = re.compile(
+            r'^\s+(?:can|may|might|could|should|would|will|must|has|have|had|is|was|were|'
+            r'finds?|sees?|obtains?|gets?|notes?|observes?|expects?|assumes?|considers?|'
+            r'defines?|uses?|needs?|wants?|another|other|hand)\b', re.I
+        )
+        _cardinal_pat = re.compile(r'\b(' + '|'.join(_cardinal_words) + r')\b', re.I)
+        def _consume_cardinal(m):
+            word_low = m[1].lower()
+            n = _cardinal_words[word_low]
+            k = (Decimal(n), False)
+            if extra[k] <= 0:
+                return m[0]
+            after = a[m.end():m.end() + 24]
+            before = a[max(0, m.start() - 16):m.start()]
+            # Never consume a cardinal word that is part of a scaled magnitude ("two thousand")
+            # or a hyphenated compound number ("twenty-five", "thirty-two").
+            if re.match(r'^\s+(?:hundred|thousand|million|billion|trillion)\b', after, re.I):
+                return m[0]
+            if re.match(r'^[-–‐‑](?:one|two|three|four|five|six|seven|eight|nine)\b', after, re.I):
+                return m[0]
+            if re.search(r'\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-–‐‑]$', before, re.I):
+                return m[0]
+            if n == 1:
+                if _impersonal_one.match(after):
+                    return m[0]
+                if not (re.search(r'\b(?:only|each|any)\s+$', before, re.I)
+                        or re.match(r'\s+(?:of\b|[a-z]{3,}\b)', after, re.I)):
+                    return m[0]
+            extra[k] -= 1
+            return str(n)
+        a = _cardinal_pat.sub(_consume_cardinal, a)
+    if Counter(map(key,NUMBER.finditer(a))) != Counter(map(key,NUMBER.finditer(b))):
+        # Normalize PDF kerning-split digit groups (e.g. "90 0 0 0" -> "90000", "25 591" -> "25591")
+        # and line-wrapped hex commit hashes ONLY when the joined token matches an unmatched surplus
+        # token in the translation (never masking merged unrelated numbers like "1 2" -> "12").
+        surplus = Counter(map(key, NUMBER.finditer(b))) - Counter(map(key, NUMBER.finditer(a)))
+        def _join_spaced_digits(m):
+            parts = m[0].split()
+            joined = "".join(parts)
+            # Require either >=4 total digits with >=3 kerning-split parts or standard thousand grouping
+            # (never join two short unrelated numbers like "1 2" -> "12").
+            is_thousand_group = len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]) and len(parts[0]) <= 3
+            is_kerning_split = len(joined) >= 4 and len(parts) >= 3
+            if not (is_thousand_group or is_kerning_split):
+                return m[0]
+            k = (Decimal(joined), False)
+            if surplus[k] > 0 and re.search(rf'(?<!\d){re.escape(joined)}(?!\d)', b):
+                surplus[k] -= 1
+                return joined
+            return m[0]
+        a = re.sub(r'(?<![\w.])\d{1,3}(?:\s+\d{1,3})+(?![\w]|\.\d)', _join_spaced_digits, a)
+        def _join_hex_hash(m):
+            joined = re.sub(r'\s+', '', m[0])
+            if (len(joined) >= 12 and re.search(r'[a-fA-F]', joined)
+                    and re.search(rf'(?<![A-Za-z0-9]){re.escape(joined)}(?![A-Za-z0-9])', b)):
+                return joined
+            return m[0]
+        a = re.sub(r'(?<![A-Za-z0-9])[0-9a-fA-F]{5,}(?:\s+[0-9a-fA-F]{4,})+(?![A-Za-z0-9])', _join_hex_hash, a)
     if Counter(map(key,NUMBER.finditer(a))) != Counter(map(key,NUMBER.finditer(b))):
         # Try both interpretations for a *specific* comma token, never erase all
         # commas. Even a plausible decimal conversion is not proof of locale.

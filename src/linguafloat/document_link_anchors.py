@@ -3,6 +3,114 @@ import re
 import pymupdf as pdf
 
 
+def _meaningful_overlap(a, b):
+    inter = a & b
+    if inter.is_empty:
+        return False
+    min_h = min(a.height, b.height)
+    min_w = min(a.width, b.width)
+    if min_h <= 0 or min_w <= 0:
+        return False
+    return inter.height > min_h * 0.25 and inter.width > min(2.0, min_w * 0.4)
+
+
+def _pick_closest(candidates, expected, *, max_dx=None):
+    if not candidates:
+        return None
+    ex, ey = (expected.x0 + expected.x1) / 2, (expected.y0 + expected.y1) / 2
+    if max_dx is not None:
+        candidates = [r for r in candidates if abs((r.x0 + r.x1) / 2 - ex) <= max_dx]
+        if not candidates:
+            return None
+    if len(candidates) == 1:
+        best = candidates[0]
+        if abs((best.y0 + best.y1) / 2 - ey) > 140.0:
+            return None
+        return best
+    ranked = sorted(
+        candidates,
+        key=lambda r: (abs((r.y0 + r.y1) / 2 - ey) + 0.5 * abs((r.x0 + r.x1) / 2 - ex)),
+    )
+    best = ranked[0]
+    best_dy = abs((best.y0 + best.y1) / 2 - ey)
+    if best_dy > 140.0:
+        return None
+    second = ranked[1]
+    d1 = abs((best.y0 + best.y1) / 2 - ey) + 0.5 * abs((best.x0 + best.x1) / 2 - ex)
+    d2 = abs((second.y0 + second.y1) / 2 - ey) + 0.5 * abs((second.x0 + second.x1) / 2 - ex)
+    if d2 - d1 < 12.0:
+        return None
+    return best
+
+
+def _translated_anchor_terms(src):
+    """Map standard English academic cross-ref anchor labels to Chinese equivalents.
+
+    Returns list of (term, kind) where kind is 'numbered', 'phrase', or 'acronym'.
+    Longer prefixes ('附图') precede shorter ones ('图') so full labels bind cleanly.
+    """
+    s = src.strip().rstrip('.,;:)')
+    terms = []
+    m = re.fullmatch(r'(?:Fig(?:ure)?s?\.?)\s*(S?\d+[a-zA-Z]?)', s, re.I)
+    if m:
+        num = m[1]
+        terms.extend([
+            (f'附图 {num}', 'numbered'), (f'附图{num}', 'numbered'),
+            (f'图 {num}', 'numbered'), (f'图{num}', 'numbered'),
+            (f'Fig. {num}', 'numbered'),
+        ])
+    m = re.fullmatch(r'Tables?\s*(S?\d+[a-zA-Z]?)', s, re.I)
+    if m:
+        num = m[1]
+        terms.extend([
+            (f'附表 {num}', 'numbered'), (f'附表{num}', 'numbered'),
+            (f'表 {num}', 'numbered'), (f'表{num}', 'numbered'),
+        ])
+    if re.search(r'\b(?:online\s+)?supplementary\s+(?:material|data|information|file)s?\b', s, re.I):
+        terms.extend([
+            ('在线补充材料', 'phrase'), ('补充材料', 'phrase'),
+            ('补充数据', 'phrase'), ('补充信息', 'phrase'),
+        ])
+    if re.fullmatch(r'[A-Z]{3,8}', s):
+        terms.append((s, 'acronym'))
+    return terms
+
+
+def _merge_search_rects(rects):
+    """Merge adjacent same-line rects split across CJK/Latin font runs (e.g. '图' + 'S5' -> single rect)."""
+    if len(rects) <= 1:
+        return list(rects)
+    merged = []
+    for r in sorted(rects, key=lambda rc: (rc.x0, rc.y0)):
+        hit_idx = None
+        for idx, prev in enumerate(merged):
+            same_line = abs(prev.y1 - r.y1) <= 4.0 and abs((prev.y0 + prev.y1) / 2 - (r.y0 + r.y1) / 2) <= 4.0
+            if same_line and -2.0 <= r.x0 - prev.x1 <= 8.0:
+                hit_idx = idx
+                break
+        if hit_idx is not None:
+            merged[hit_idx] = merged[hit_idx] | r
+        else:
+            merged.append(r)
+    return merged
+
+
+def _valid_anchor_match(target, rect, term, kind, panel):
+    """Verify word/number/case boundaries around a PyMuPDF search_for hit."""
+    if kind == 'phrase':
+        return True
+    probe = pdf.Rect(max(panel.x0, rect.x0 - 8), rect.y0 - 1, min(panel.x1, rect.x1 + 8), rect.y1 + 1)
+    around = ' '.join(target.get_textbox(probe).split())
+    if kind == 'numbered':
+        # Prevent '图 1' from matching prefix of '图 10' or '图 1a'.
+        pat = re.escape(term).replace(r'\ ', r'\s*') + r'(?![0-9A-Za-z])'
+        return bool(re.search(pat, around))
+    if kind == 'acronym':
+        # Require exact uppercase case match with ASCII word boundaries (never match 'in' inside 'protein').
+        return bool(re.search(r'(?<![A-Za-z0-9])' + re.escape(term) + r'(?![A-Za-z0-9])', around))
+    return True
+
+
 def restore(source, target, offset=(0,0)):
     if source.rotation or target.rotation or source.cropbox.x0 or source.cropbox.y0:return 0
     dx,dy=offset;panel=source.rect+(dx,dy,dx,dy);existing=target.get_links()
@@ -11,6 +119,7 @@ def restore(source, target, offset=(0,0)):
         uri=link.get('uri','');box=pdf.Rect(link['from']) & source.rect
         if not re.match(r'^(?:https?://\S+|mailto:[^\s@]+@\S+)$',uri,re.I) or box.is_empty:continue
         region=box+(dx,dy,dx,dy);src=' '.join(source.get_textbox(box).split())
+        src_compact=re.sub(r'\s+','',src)
         # Identical native artwork or text at the same position: do not attach
         # links to unrelated translated text merely because a box overlaps it.
         if src and src==' '.join(target.get_textbox(region).split()):
@@ -31,20 +140,75 @@ def restore(source, target, offset=(0,0)):
                 # Prefer the complete visible URL; matching only the host and path
                 # leaves the scheme drawn in the PDF but outside the clickable area.
                 terms=[uri,term] if not uri.lower().startswith('mailto:') else [term]
+                if uri.endswith('/'):
+                    terms.extend([uri.rstrip('/'), term.rstrip('/')])
                 if re.match(r'^doi\.org/10\.\d{4,9}/',term,re.I):terms.append(term.split('/',1)[1])
                 if re.fullmatch(r'www\.[\w.-]+/?',term,re.I):terms.append(term[4:].rstrip('/'))
                 for literal in terms:
-                    if literal.casefold() not in src.casefold():continue
+                    lit_compact=re.sub(r'\s+','',literal)
+                    if lit_compact.casefold() not in src_compact.casefold():continue
                     matches=target.search_for(literal,clip=panel)
-                    unlinked=[m for m in matches if not any(l.get('uri')==uri and l['from'].intersects(m) for l in existing)]
+                    unlinked=[m for m in matches if not any(l.get('uri')==uri and _meaningful_overlap(l['from'],m) for l in existing)]
                     if len(unlinked)==1:
                         found=unlinked;break
+                    if len(unlinked)>1:
+                        picked=_pick_closest(unlinked,region)
+                        if picked is not None:
+                            found=[picked];break
                     if len(matches)==1:
                         found=matches;break
                 if not found and re.match(r'^https?://refhub\.elsevier\.com/[^/]+/sref\d+$',uri,re.I):
                     author=re.match(r'^(.{8,170}?\((?:19|20)\d{2}[a-z]?\))',src)
                     if author and re.match(r'^[A-ZÀ-Ž]',author[1]) and ',' in author[1]:
                         found=target.search_for(author[1],clip=panel)
+            if not found and src:
+                # Localized prose cross-reference anchor (e.g. "Fig. S1" -> "附图 S1" / "图 S1",
+                # "online supplementary material" -> "在线补充材料") within bounded vertical & horizontal range.
+                is_wide_caption = (region.x0 < panel.x0 + panel.width * 0.45 and region.x1 > panel.x0 + panel.width * 0.55)
+                if is_wide_caption or region.width >= panel.width * 0.45:
+                    band_x0, band_x1 = panel.x0, panel.x1
+                    dx_limit = panel.width
+                else:
+                    mid_x = panel.x0 + panel.width * 0.5
+                    # Stay in the same half-page column by default
+                    if (region.x0 + region.x1) / 2 <= mid_x:
+                        band_x0, band_x1 = panel.x0, mid_x + 30.0
+                    else:
+                        band_x0, band_x1 = mid_x - 30.0, panel.x1
+                    dx_limit = panel.width * 0.48
+                local_band = (pdf.Rect(
+                    band_x0,
+                    max(panel.y0, region.y0 - 110),
+                    band_x1,
+                    min(panel.y1, region.y1 + 110),
+                ) & panel)
+                anchor_terms = _translated_anchor_terms(src)
+                # Pass 1: try ALL candidate terms within the column-bounded local_band without mutating dx_limit.
+                for anchor_term, anchor_kind in anchor_terms:
+                    raw_matches = _merge_search_rects(target.search_for(anchor_term, clip=local_band))
+                    valid_matches = [
+                        m for m in raw_matches
+                        if _valid_anchor_match(target, m, anchor_term, anchor_kind, panel)
+                    ]
+                    unlinked = [m for m in valid_matches if not any(_meaningful_overlap(l['from'], m) for l in existing)]
+                    picked = _pick_closest(unlinked, region, max_dx=dx_limit)
+                    if picked is not None:
+                        found = [picked]; break
+                # Pass 2: if no term matched in the same column, symmetrically retry a narrow full-width caption strip
+                # ONLY for numbered anchors (e.g. full-width figure caption where Fig. S1 shifted across the page center).
+                if not found and (band_x0 > panel.x0 or band_x1 < panel.x1):
+                    wide_band = pdf.Rect(panel.x0, max(panel.y0, region.y0 - 45), panel.x1, min(panel.y1, region.y1 + 45)) & panel
+                    for anchor_term, anchor_kind in anchor_terms:
+                        if anchor_kind != 'numbered':
+                            continue
+                        raw_matches = _merge_search_rects(target.search_for(anchor_term, clip=wide_band))
+                        valid_matches = [
+                            m for m in raw_matches
+                            if _valid_anchor_match(target, m, anchor_term, anchor_kind, panel)
+                        ]
+                        unlinked = [m for m in valid_matches if not any(_meaningful_overlap(l['from'], m) for l in existing)]
+                        if len(unlinked) == 1:
+                            found = unlinked; break
             if len(found)==1:
                 region=found[0]
             else:
@@ -70,7 +234,7 @@ def restore(source, target, offset=(0,0)):
                         continue
                 else:
                     continue
-        if any(region.intersects(l['from']) and l.get('uri')!=uri for l in existing):continue
-        if any(l.get('uri')==uri and l['from'].intersects(region) for l in existing):continue
+        if any(_meaningful_overlap(region, l['from']) and l.get('uri')!=uri for l in existing):continue
+        if any(l.get('uri')==uri and _meaningful_overlap(l['from'], region) for l in existing):continue
         record={'kind':pdf.LINK_URI,'from':region,'uri':uri};target.insert_link(record);existing.append(record);added+=1
     return added

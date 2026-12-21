@@ -145,6 +145,59 @@ def separate_verified_rows(regions):
             lower["box"] = [b.x0, cut+.125, b.x1, b.y1]
 
 
+def trim_minor_box_grazes(page, regions):
+    """Trim tiny (<=3pt) padding-only edge grazes off translatable scan boxes after ink_patch verification."""
+    import pymupdf as fitz
+    from linguafloat.document_scan_layout import ink_patch
+    for region in regions:
+        if region.get("reason") or not region.get("lines"):
+            continue
+        box = fitz.Rect(region["box"])
+        if box.is_empty:
+            continue
+        overlaps = [r for r in regions if r is not region and box.intersects(fitz.Rect(r["box"]))]
+        if not overlaps:
+            continue
+        cand = fitz.Rect(box)
+        ok = True
+        for other in overlaps:
+            ob = fitz.Rect(other["box"])
+            hit = cand & ob
+            if hit.is_empty:
+                continue
+            # Prefer trimming a small vertical top/bottom graze (<=3.0pt and <20% of box height)
+            if hit.height <= 3.0 and hit.height < box.height * 0.20:
+                if abs(hit.y0 - cand.y0) <= abs(cand.y1 - hit.y1):
+                    cand.y0 = ob.y1 + 0.125
+                else:
+                    cand.y1 = ob.y0 - 0.125
+            elif hit.width <= 3.0 and hit.width < box.width * 0.15:
+                if abs(hit.x0 - cand.x0) <= abs(cand.x1 - hit.x1):
+                    cand.x0 = ob.x1 + 0.125
+                else:
+                    cand.x1 = ob.x0 - 0.125
+            else:
+                ok = False
+                break
+        if not ok or cand.is_empty or cand.height < 6.0 or cand.width < 6.0:
+            continue
+        # Bound per-edge trim to <=3.2pt so an internal tiny box can never carve deep into the region.
+        if (cand.y0 - box.y0 > 3.2 or box.y1 - cand.y1 > 3.2
+                or cand.x0 - box.x0 > 3.2 or box.x1 - cand.x1 > 3.2):
+            continue
+        if any(r is not region and cand.intersects(fitz.Rect(r["box"])) for r in regions):
+            continue
+        # Ensure all original line centers remain inside the trimmed box and no ink touches the new boundary.
+        if not all(cand.contains(fitz.Point((l["box"][0] + l["box"][2]) / 2, (l["box"][1] + l["box"][3]) / 2))
+                   for l in region["lines"]):
+            continue
+        probe = dict(region, box=list(cand), erase_box=list(cand))
+        _, reason = ink_patch(page, probe)
+        if not reason:
+            region["box"] = list(cand)
+            region["erase_box"] = list(cand)
+
+
 class Recovery:
     def __init__(self, page, analyzer, digest):
         import cv2
@@ -425,6 +478,7 @@ def recover_regions(page, regions, analyzer, digest):
             region["source_row"] = tuple(round(v, 2) for v in nearest)
     result = discard_duplicate_observations(result)
     separate_verified_rows(result)
+    trim_minor_box_grazes(page, result)
     for region in result:
         if not region.get("reason") and any(
                 r is not region and fitz.Rect(region["box"]).intersects(fitz.Rect(r["box"])) for r in result):

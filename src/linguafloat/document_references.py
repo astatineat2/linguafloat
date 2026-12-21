@@ -481,6 +481,8 @@ def _numbered_body_after_citations(rows):
     starts = [i for i, row in enumerate(rows) if _reference_number(row) is not None]
     seen = False
     previous = None
+    prev_row = None
+    prose_endnote_streak = 0
     for start, stop in zip(starts, starts[1:] + [len(rows)]):
         row = rows[start]
         attached = [row]
@@ -499,10 +501,41 @@ def _numbered_body_after_citations(rows):
         if _numbered_entry(clean, number, previous):
             seen = True
             previous = number
+            prev_row = row
+            prose_endnote_streak = 0
             continue
+        prev_number = previous
         previous = None
         if seen and row.get('horizontal', True) and not _bibliographic_publication(text):
             entry = LABEL.sub('', row.get('citation_text', row['text']), count=1).strip()
+            # APS/PRL bibliographies often end with a prose endnote (e.g. "[20] Alternatively, ...").
+            # Require strict consecutive numbering, matching font size & column alignment, and a
+            # bounded streak (<=3) so a numbered body section after References can never be swallowed.
+            prev_box = prev_row.get("box") if prev_row else None
+            prev_size = (prev_row.get("size") or ((prev_box[3] - prev_box[1]) if prev_box else 0)) if prev_row else 0
+            geom_aligned = (
+                bool(box and prev_box)
+                and (not size or not prev_size or abs(size - prev_size) <= 1.0)
+                and (abs(box[0] - prev_box[0]) <= 8.0 or (box[0] > prev_box[2] - 10 and (box[2] - box[0]) <= (prev_box[2] - prev_box[0]) * 1.25))
+            )
+            is_trailing_endnote = (
+                prev_number is not None
+                and number == prev_number + 1
+                and prose_endnote_streak < 3
+                and geom_aligned
+                and bool(re.match(r'^\[\d+\]\s+\S', row.get('citation_text', row['text']).strip()))
+                and not is_heading(clean)
+                and not re.match(r'^(?:appendix|acknowledg|supplement|table\s+\d|fig(?:ure)?\.?\s+\d)\b', clean, re.I)
+                and (
+                    stop >= len(rows)
+                    or (_reference_number(rows[stop]) == number + 1)
+                )
+            )
+            if is_trailing_endnote:
+                previous = number
+                prev_row = row
+                prose_endnote_streak += 1
+                continue
             # A book without a locator can sit between confirmed references.
             # Require the independently confirmed next item before bridging it.
             title = COMPACT_AUTHORS.sub('', clean, count=1)
@@ -892,7 +925,12 @@ def filter_layout_paragraphs(page, boundary, retain=None):
                 pub_raw = boundary.get("publisher_boxes", {}).get(str(page.page_number), [])
                 pub_pdf = [(x0, height - y1, x1, height - y0) for x0, y0, x1, y1 in pub_raw]
                 is_margin_line = (box.y2 - box.y <= 14 and (box.y2 <= 50 or box.y >= height - 50))
-                if is_margin_line and any(box.x < a[2] and box.x2 > a[0] and box.y < a[3] and box.y2 > a[1] for a in pub_pdf):
+                is_folio_line = (
+                    box.y2 - box.y <= 14
+                    and (box.y2 <= 68 or box.y >= height - 68)
+                    and bool(re.fullmatch(r'(?:page\s*)?\d+(?:[-–]\d+)?(?:\s+of\s+\d+)?', (paragraph.unicode or '').strip(), re.I))
+                )
+                if is_folio_line or (is_margin_line and any(box.x < a[2] and box.x2 > a[0] and box.y < a[3] and box.y2 > a[1] for a in pub_pdf)):
                     continue
                 error = DocumentError(f"第 {page.page_number + 1} 页参考文献边界穿过正文段落；该段保留原文，需核对。")
                 if retain is None:

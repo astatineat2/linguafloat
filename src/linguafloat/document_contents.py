@@ -82,18 +82,30 @@ def entries(words, box, page_numbers):
 
 
 def printed_page_numbers(document):
-    # Corroborate printed pagination at two distant page margins. A year in a
+    # Corroborate printed pagination at distant page margins. A year in a
     # running masthead does not advance with the reader page number.
-    offsets = []
-    for i in (0, len(document)-1):
-        page=document[i]; h=page.rect.height
-        offsets.append({int(w[4])-i for w in page.get_text('words') if
-                        re.fullmatch(r'[1-9]\d{0,4}',w[4]) and (w[3]<h*.08 or w[1]>h*.92)})
-    indices={int(label):i for i in range(len(document)) if (label:=document[i].get_label()).isdigit()}
-    for first in offsets[0] & offsets[1]:
-        for i in range(len(document)):
-            indices.setdefault(first+i, i)
-    return {n:_compact(document[i].get_text()) for n,i in indices.items()}
+    # Probe multiple pages because LaTeX preprints often suppress page 1's folio.
+    from collections import Counter
+    n_pages = len(document)
+    probe_indices = sorted({i for i in (0, 1, 2, n_pages - 2, n_pages - 1) if 0 <= i < n_pages})
+    offset_votes = Counter()
+    for i in probe_indices:
+        page = document[i]; h = page.rect.height
+        page_offsets = {int(w[4]) - i for w in page.get_text('words') if
+                        re.fullmatch(r'[1-9]\d{0,4}', w[4]) and (w[3] < h * .08 or w[1] > h * .92)}
+        for first in page_offsets:
+            offset_votes[first] += 1
+    indices = {int(label): i for i in range(n_pages) if (label := document[i].get_label()).isdigit()}
+    min_votes = 2 if len(probe_indices) >= 2 else 1
+    best_votes = offset_votes.most_common(1)[0][1] if offset_votes else 0
+    if best_votes >= min_votes:
+        for first, votes in offset_votes.most_common():
+            if votes < best_votes:
+                break
+            for i in range(n_pages):
+                if first + i >= 1:
+                    indices.setdefault(first + i, i)
+    return {n: _compact(document[i].get_text()) for n, i in indices.items()}
 
 
 def split_contents(page, words, page_numbers):
@@ -112,9 +124,10 @@ def split_contents(page, words, page_numbers):
         detached_numbers = False
         if not groups and page_w > 0:
             # Handle TOC layouts where BabelDOC placed right-aligned page numbers
-            # in an adjacent box to the right of the titles within the same column.
+            # in an adjacent box to the right of the titles within the same column
+            # (extend to col_limit so short-titled sections like "1. Intrinsic mechanism" reach the page numbers).
             col_limit = page_w * 0.52 if paragraph.box.x2 <= page_w * 0.52 else page_w
-            extended_x2 = min(col_limit, paragraph.box.x2 + 60.0)
+            extended_x2 = col_limit
             if extended_x2 > paragraph.box.x2 + 2.0:
                 ext_box = Box(x=paragraph.box.x, y=paragraph.box.y, x2=extended_x2, y2=paragraph.box.y2)
                 groups = entries(words, ext_box, page_numbers)

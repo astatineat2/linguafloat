@@ -1,5 +1,26 @@
 # 更新日志
 
+## v0.35.5 · 2026-12-21
+
+- **数字版 PDF 7 类共性缺陷根治（D1–D7）**：
+  - **D1 旧版 LaTeX 重音与边缘裁切词修复**：`document_babeldoc_patch.py` 新增上下文感知重音护栏（仅叠加于非公式拉丁字母时归为正文，保留数学 `\ddot{x}`）；`document_geometry.py` 补充无点 `ı` 归一化与原子级边缘裁切词回收（`<= 0.20*fsize` 紧字距、排除公式/图表区、通过 BabelDOC `get_char_unicode_string` 保留隐式空格并禁止 `fallback_line` 半拆双归属）。
+  - **D2 根号横杠（vinculum）防漂移**：`document_geometry.py` 解耦 Case 3 根号横杠吸附逻辑，兼容公式框上沿微高及斜体被开方数右侧微延横杠（如 `λ_{sd} = √(Dτ_s)`）。
+  - **D3 首页无页码与短标题目录拆分**：`document_contents.py` 多页探测最高票页码偏移并放宽同栏页码探测至 `col_limit`，消除预印本首页与次页目录折叠。
+  - **D4 有界横线表格溢出裁切**：`document_geometry.py` 新增 `_trim_ruled_table_bleed` 保护表格上下题注/脚注免被误吞或漏墨，同时严格保护无底线开放式表格不被截断。
+  - **D5 无标题参考文献尾栏尾注与页脚豁免**：`document_references.py` 兼容参考文献末尾连续编号的文字尾注，并豁免页眉/页脚居中页码（如 `246601-4`）免触发未翻译红框。
+  - **D6 字距拆散数字、折行哈希与英文基数词**：`document_quantities.py` 新增余量受控的字距拆散数字合并（如 `90 0 0 0`→`90000`）、跨行 commit hash 归一化及英文基数词 `one–twenty` 匹配（严格拦截虚主语 `one can`、倍词 `two thousand`→`2` 与复合数 `twenty-five`→`20`）。
+  - **D7 外部超链接与混排锚点恢复**：`document_link_anchors.py` 支持同 URI 多实例消歧、紧排邮箱精准重叠判据、含空格断行 URL 匹配、两阶段同栏本地化锚点（含双语右栏 `offset` 坐标对齐）及 `search_for` 中西文拆框合并（`_merge_search_rects`），并阻断 `图 1`→`图 10`、`IN`→`protein` 误绑。
+- **扫描版 OCR 提速、覆盖率提升与 P0 底图保护（S1–S6）**：
+  - **S1–S2**：`document_scan_layout.py` Stage 2 引入 `ThreadPoolExecutor` 并发翻译（对齐 `translator.gate.maximum`，每线程隔离恢复 `translator.location`，Stage 3 确定性顺序回填）；75 页 1988 扫描专著提速约 42%；放宽均匀亮底老化纸张阈值与正文主导扫描图注，纯页码/节号标为保留。
+  - **S3–S5**：内置 `china-s` 缺失等价字形归一化（`∆`→`Δ`、`−`→`-`、`µ`→`μ`、`≃`→`≈` 及连续上标 `10⁻⁵`→`10^-5`、`Cr³⁺`→`Cr^3+`）；扫描正文数值冲突自动触发并行 `translate_fragment` 纠错重试；`document_scan_recovery.py` 新增 `trim_minor_box_grazes`（单边 `<= 3.2pt` 且经 `ink_patch` 光栅无断墨验证），75 页扫描专著大面积未翻译区由 `36` 处压降至 `13` 处（-64%）。
+  - **S6（P0 修复）**：`document_scan_layout.py` Stage 3B 将逐区域交替调用 `apply_redactions` 与 `show_pdf_page` 改为先批量单次 `apply_redactions`、再统一绘入遮罩与译文层，根治高密扫描页（如 50 区域页）触发 PyMuPDF `cannot find XObject resource 'Fm1'` 丢失扫描底图的问题。
+- **盲审工具加固（A1–A3）**：`scripts/pdf_blind_audit.py` 改用可见文本层标记 + `>= 2pt` 纯白水平分隔带与非包含错行边带墨迹校验，缓存 `get_drawings()` 与 `words` 消除高密度矢量页卡死，并补齐 CLI 入口。
+- **验证**：18 页 `nwaf066.pdf` 与 48 页 `1411.3249v1(1).pdf` 全量实测盲审双双 `fail = 0`（`EXIT = 0`），4 页 PRL 全本 `fail = 0 / hold = 0`，75 页扫描专著全量实测通过（第 69 页复测零 MuPDF 警告、底图完好），新增 11 项回归测试及 148+ 项核心测试全绿，通过 6 轮独立冷眼代码复审（0 P0 / 0 P1 / 0 P2）。
+
+## v0.35.4 · 2026-12-20
+
+- 修复横版旋转表格坐标、图注行内绕排、ORCID 作者行、重复页脚、链接锚点与拆分标题 6 类共性问题。
+
 ## v0.35.3 · 2026-12-20
 
 - **7 类通用根因批量修复（按版式与机制大类治理）**：

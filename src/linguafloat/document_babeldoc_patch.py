@@ -156,3 +156,61 @@ def add_cmap_range_guards(tx: BabelDocPatchTransaction, max_span: int = MAX_CMAP
     tx.add(tup, "_apply_bfrange", _safe_bfrange, description="Bound bfrange span (GHSA-m8gf-v64p-gfmg)")
     tx.add(bcmap, "propagation", _safe_propagation, description="Bound legacy CMap range span (GHSA-m8gf-v64p-gfmg)")
     return tx
+
+
+_LATIN_DIACRITIC_BASES = {
+    "\u00a8": frozenset("aeiouyAEIOUY\u0131"),
+    "\u00b4": frozenset("aeiouycnszAEIOUYC\u0131"),
+    "\u00b8": frozenset("cCsS"),
+}
+
+
+def add_diacritic_formula_guards(tx: BabelDocPatchTransaction) -> BabelDocPatchTransaction:
+    """Keep LaTeX overprinted Latin spacing diacritics (¨ ´ ¸) in prose ONLY when overprinting a prose letter.
+
+    Preserves math accents such as \\ddot{x} where the following base character is classified as formula.
+    """
+    from babeldoc.format.pdf.document_il.midend import styles_and_formulas as saf
+
+    orig_classify = saf.StylesAndFormulas._classify_characters_in_composition
+
+    def _safe_classify(self, composition, formula_font_ids, first_is_bullet_so_far, line_index):
+        tagged_chars, first_is_bullet = orig_classify(
+            self, composition, formula_font_ids, first_is_bullet_so_far, line_index
+        )
+        if not tagged_chars:
+            return tagged_chars, first_is_bullet
+        for i in range(len(tagged_chars) - 1):
+            ch, is_formula, is_corner_mark = tagged_chars[i]
+            if not is_formula or is_corner_mark:
+                continue
+            u = ch.char_unicode or ""
+            bases = _LATIN_DIACRITIC_BASES.get(u)
+            if not bases:
+                continue
+            if getattr(ch, "formula_layout_id", None):
+                continue
+            style = getattr(ch, "pdf_style", None)
+            if style is not None and style.font_id in formula_font_ids:
+                continue
+            nxt, nxt_is_formula, _nxt_corner = tagged_chars[i + 1]
+            if nxt_is_formula or (nxt.char_unicode or "") not in bases:
+                continue
+            cb, nb = getattr(ch, "box", None), getattr(nxt, "box", None)
+            if cb is None or nb is None:
+                continue
+            nw = max(1.0, nb.x2 - nb.x)
+            cx, nx = (cb.x + cb.x2) / 2, (nb.x + nb.x2) / 2
+            cy, ny = (cb.y + cb.y2) / 2, (nb.y + nb.y2) / 2
+            fsize = (style.font_size if style and style.font_size else 9.0)
+            if abs(cx - nx) <= max(2.5, nw * 0.75) and abs(cy - ny) <= fsize * 1.2:
+                tagged_chars[i] = (ch, False, False)
+        return tagged_chars, first_is_bullet
+
+    tx.add(
+        saf.StylesAndFormulas,
+        "_classify_characters_in_composition",
+        _safe_classify,
+        description="Keep Latin spacing diacritics in prose when paired with a non-formula letter",
+    )
+    return tx

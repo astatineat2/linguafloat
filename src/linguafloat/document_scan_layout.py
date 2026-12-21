@@ -403,9 +403,35 @@ def build_regions(page, kind, lines, areas, *, analyzer=None):
             add(group, area['label'], '')
             region = regions[-1]
             region['atomic'] = True
-            if (area['confidence'] < .8 or any(l['confidence'] < .95 or not l['horizontal']
-                    or risky_math(l['text']) for l in group)):
+            min_conf = min(l['confidence'] for l in group)
+            avg_conf = sum(l['confidence'] for l in group) / len(group)
+            all_horiz = all(l['horizontal'] for l in group)
+            has_risky = any(risky_math(l['text']) for l in group)
+            joined_cap = region['text']
+            non_ws_cap = re.sub(r'\s+', '', joined_cap)
+            alpha_ratio = (sum(ch.isalpha() for ch in non_ws_cap) / len(non_ws_cap)) if non_ws_cap else 0.0
+            prose_dominant_cap = (
+                kind == 'scan_ocr'
+                and len(re.findall(r'[A-Za-z]{2,}', joined_cap)) >= 10
+                and alpha_ratio >= 0.60
+                and not re.search(r'[∑∫∮∏√≤≥]', joined_cap)
+            )
+            strict_ok = (area['confidence'] >= .8 and min_conf >= .95 and all_horiz and not has_risky)
+            relaxed_ok = (
+                prose_dominant_cap
+                and area['confidence'] >= .72
+                and min_conf >= .85
+                and avg_conf >= .92
+                and all_horiz
+            )
+            if not (strict_ok or relaxed_ok):
                 region['reason'] = '图表说明含未核实的文字或公式，整组保留原文'
+            elif relaxed_ok and not strict_ok:
+                region['context'] = (
+                    'Scientific figure or table caption from a scanned paper. Translate all prose '
+                    'faithfully into Chinese while preserving every variable, symbol, Greek letter, '
+                    'subscript/superscript, chemical formula, citation, and numeric value verbatim.'
+                )
             continue
         group, previous = [], None
         for _, line in members:
@@ -475,6 +501,8 @@ def build_regions(page, kind, lines, areas, *, analyzer=None):
                 regions[-1].update(preserved=True, reason='页眉、页脚或期刊标识，保留原文')
             elif lbox.width < 6 and lbox.height < 6 and not has_prose(line['text']):
                 regions[-1].update(preserved=True, reason='非正文微小标记，保留原图')
+            elif re.fullmatch(r'(?:[IVXLCDM]{1,5}\.|[A-Z]\.|\d{1,4})', line['text'].strip()):
+                regions[-1].update(preserved=True, reason='编号或页码，保留原文')
     if not regions:
         regions.append(dict(box=list(page.rect), text="", reason="本地 OCR 未识别到可验证文字，整页保持原样"))
     separate_regions(page, regions)
@@ -579,10 +607,13 @@ def ink_patch(page, region):
     image = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
     light = (np.min(image, axis=2) > 210).astype(np.uint8)
     background = image[cv2.erode(light, np.ones((3, 3), np.uint8)).astype(bool)]
-    if len(background) < image.shape[0] * image.shape[1] * .25:
+    total_px = image.shape[0] * image.shape[1]
+    if total_px == 0 or len(background) < total_px * .10:
         return None, "背景不是可验证的浅色底，未使用白色矩形遮盖"
     color = np.median(background, axis=0)
     if np.max(color) - np.min(color) > 8 or np.min(color) < 240 or np.max(np.std(background, axis=0)) > 8:
+        if len(background) < total_px * .25:
+            return None, "背景不是可验证的浅色底，未使用白色矩形遮盖"
         return None, "背景存在颜色或纹理变化，局部清除可能破坏底图"
     ink = (np.min(image, axis=2) < 200).astype(np.uint8)
     if (np.any(np.max(image, axis=2).astype(int) - np.min(image, axis=2).astype(int) > 24)
@@ -634,6 +665,47 @@ def ink_patch(page, region):
             mask_buffer.getvalue()), ""
 
 
+_SCAN_SUPERSCRIPT_RUN = re.compile(r"[\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u207a\u207b]+")
+_SCAN_SUPERSCRIPT_ASCII = str.maketrans("\u00b9\u00b2\u00b3\u2070\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b", "1230456789+-")
+_SCAN_COMPAT_GLYPHS = {
+    "\u2206": "\u0394",  # ∆ (increment) -> Δ (Greek Delta)
+    "\u2212": "-",       # − (math minus) -> ASCII hyphen-minus
+    "\u00b5": "\u03bc",  # µ (micro sign) -> μ (Greek mu)
+    "\u2243": "\u2248",  # ≃ -> ≈
+    "\u2010": "-",
+    "\u2011": "-",
+    "\u200b": "",
+    "\ufeff": "",
+    "\u27e8": "\u3008",  # ⟨ -> 〈
+    "\u27e9": "\u3009",  # ⟩ -> 〉
+    "\u2080": "0", "\u2081": "1", "\u2082": "2", "\u2083": "3", "\u2084": "4",
+    "\u2085": "5", "\u2086": "6", "\u2087": "7", "\u2088": "8", "\u2089": "9",
+}
+
+
+def _normalize_scan_glyphs(text, font):
+    """Replace only glyphs missing from the built-in scan font with visually equivalent ones it supports."""
+    def _fix_sup_run(m):
+        run = m[0]
+        if all(font.has_glyph(ord(c)) for c in run):
+            return run
+        rep = "^" + run.translate(_SCAN_SUPERSCRIPT_ASCII)
+        return rep if all(font.has_glyph(ord(r)) for r in rep) else run
+
+    text = _SCAN_SUPERSCRIPT_RUN.sub(_fix_sup_run, text)
+    out = []
+    for ch in text:
+        if ch.isspace() or font.has_glyph(ord(ch)):
+            out.append(ch)
+            continue
+        rep = _SCAN_COMPAT_GLYPHS.get(ch)
+        if rep is not None and all(font.has_glyph(ord(r)) for r in rep):
+            out.append(rep)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def fit_translation(page, region, text, target, control):
     """Probe on disposable pages; no failed fit can leak partial glyphs."""
     import pymupdf as fitz
@@ -655,6 +727,7 @@ def fit_translation(page, region, text, target, control):
     else:
         fontname = {"ja": "japan", "ko": "korea"}.get(target, "china-s")
         font = fitz.Font(fontname)
+        text = _normalize_scan_glyphs(text, font)
         if any(not font.has_glyph(ord(c)) for c in text if not c.isspace()):
             return None
     lines = region["lines"]
@@ -675,7 +748,7 @@ def fit_translation(page, region, text, target, control):
                 if resolver is not None:
                     metadata['font_policy'] = resolver.report()
                 return fitted, metadata
-        for spacing in (1.3, 1.2):
+        for spacing in (1.3, 1.2, 1.1):
             control.checkpoint()
             if resolver is not None:
                 fitted = fit_policy_paragraph(page, region, text, font, size * scale, spacing)
@@ -827,12 +900,17 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
     result = fitz.open()
     result.insert_pdf(source, from_page=number, to_page=number)
     try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        # Stage 1 (main thread): validate ink patches & filter pure marker/number boxes before API calls.
+        prepared = []
+        pending_indices = []
         for i, region in enumerate(regions):
             translator.control.checkpoint()
             reason = region.get("reason", "")
-            emit({"type": "progress", "stage": "排版中" if reason else "翻译中", "stage_key": f"scan-{number}",
-                  "work_done": i, "work_total": len(regions), "value": None,
-                  "message": f"保留版式：第 {number + 1} 页，区域 {i + 1}/{len(regions)}"})
+            raw_stripped = region.get("text", "").strip()
+            if not reason and re.fullmatch(r'(?:[IVXLCDM]{1,5}\.|[A-Z]\.|\d{1,4})', raw_stripped):
+                region["preserved"] = True
+                reason = "编号或页码，保留原文"
             patch = None
             details = {}
             if not reason:
@@ -841,32 +919,115 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
                 except Exception as error:
                     details = diagnostic(error, "原图区域分析")
                     reason = details.pop("reason")
-            translation = None
+            prepared.append([reason, patch, details, None, None])
             if not reason:
-                translator.location = f"扫描 PDF 第 {number + 1} 页，区域 {i + 1}"
+                pending_indices.append(i)
+
+        # Stage 2 (parallel I/O): translate all verified regions concurrently, respecting translator.gate.maximum.
+        def _translate_region(idx):
+            region = regions[idx]
+            translator.control.checkpoint()
+            translator.location = f"扫描 PDF 第 {number + 1} 页，区域 {idx + 1}"
+            if region.get('atomic') and hasattr(translator, 'translate_fragment'):
+                from linguafloat.document_scan_consensus import validate_block, validate_inline_notation
+                check = validate_block if region.get('raster_consensus') or region.get('confirmed_row') else validate_scan_values
+                consensus = region.get('raster_consensus')
+                context = region.get('context', '') if not consensus else (
+                    'Retain all sample identifiers, letter labels, units, superscripts, numeric ranges and '
+                    'value/error pairs exactly as printed, including significant zeros. Translate complete prose; '
+                    'hyphens at OCR line breaks may interrupt a word. Keep label and value associations.')
+                if region.get('inline_notation'):
+                    check = validate_inline_notation
+                    context = 'Translate the complete prose. Keep each Greek linkage (letter and locants), D-/L- configurations and source quantities exactly. Preserve paragraph boundaries.'
+                return translator.translate_fragment(
+                    region['text'], context,
+                    part='扫描整块交叉核对' if consensus else '扫描图注或字段',
+                    validate=lambda value: check(region['text'], value),
+                )
+            elif region.get("context") and hasattr(translator, "translate_fragment"):
+                return translator.translate_fragment(
+                    region["text"],
+                    region["context"],
+                    part="扫描图注或上下文正文",
+                    validate=lambda value: validate_scan_values(region["text"], value),
+                )
+            value = translator.translate(region["text"])
+            if hasattr(translator, "translate_fragment"):
+                try:
+                    validate_scan_values(region["text"], value)
+                except DocumentError:
+                    return translator.translate_fragment(
+                        region["text"],
+                        "Translate the scanned academic prose faithfully into Chinese while keeping "
+                        "every printed number, year, citation, and symbol exactly matching the source text.",
+                        part="扫描正文数值校正",
+                        validate=lambda v: validate_scan_values(region["text"], v),
+                    )
+            return value
+
+        if pending_indices:
+            saved_location = getattr(translator, "location", "")
+            done_count = len(regions) - len(pending_indices)
+            gate_cap = getattr(getattr(translator, "gate", None), "maximum", 8) or 8
+            workers = max(1, min(8, int(gate_cap), len(pending_indices)))
+            try:
+                if workers <= 1:
+                    for idx in pending_indices:
+                        translator.control.checkpoint()
+                        done_count += 1
+                        emit({"type": "progress", "stage": "翻译中", "stage_key": f"scan-{number}",
+                              "work_done": done_count, "work_total": len(regions), "value": None,
+                              "message": f"保留版式：第 {number + 1} 页，区域 {idx + 1}/{len(regions)}"})
+                        try:
+                            prepared[idx][3] = _translate_region(idx)
+                        except Exception as error:
+                            if error.__class__.__name__ == "Cancelled":
+                                raise
+                            details = diagnostic(error, "翻译")
+                            prepared[idx][0] = details.pop("reason")
+                            prepared[idx][2] = details
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        future_map = {pool.submit(_translate_region, idx): idx for idx in pending_indices}
+                        try:
+                            for fut in as_completed(future_map):
+                                translator.control.checkpoint()
+                                idx = future_map[fut]
+                                done_count += 1
+                                emit({"type": "progress", "stage": "翻译中", "stage_key": f"scan-{number}",
+                                      "work_done": done_count, "work_total": len(regions), "value": None,
+                                      "message": f"保留版式：第 {number + 1} 页，并发翻译 {done_count}/{len(regions)}"})
+                                try:
+                                    prepared[idx][3] = fut.result()
+                                except Exception as error:
+                                    if error.__class__.__name__ == "Cancelled":
+                                        raise
+                                    details = diagnostic(error, "翻译")
+                                    prepared[idx][0] = details.pop("reason")
+                                    prepared[idx][2] = details
+                        except BaseException:
+                            for f in future_map:
+                                f.cancel()
+                            raise
+            finally:
+                translator.location = saved_location
+
+        # Stage 3A (main thread, deterministic order): validate and fit all regions before mutating the PDF page.
+        ready_to_paint = []
+        for i, region in enumerate(regions):
+            translator.control.checkpoint()
+            reason, patch, details, translation, _ = prepared[i]
+            emit({"type": "progress", "stage": "排版中", "stage_key": f"scan-{number}",
+                  "work_done": i, "work_total": len(regions), "value": None,
+                  "message": f"保留版式：第 {number + 1} 页，排版 {i + 1}/{len(regions)}"})
+            numeric_review = None
+            fitted = None
+            if not reason:
                 stage = "翻译"
                 try:
-                    if region.get('atomic') and hasattr(translator, 'translate_fragment'):
-                        from linguafloat.document_scan_consensus import validate_block, validate_inline_notation
-                        check=validate_block if region.get('raster_consensus') or region.get('confirmed_row') else validate_scan_values
-                        consensus=region.get('raster_consensus')
-                        context=region.get('context','') if not consensus else (
-                            'Retain all sample identifiers, letter labels, units, superscripts, numeric ranges and '
-                            'value/error pairs exactly as printed, including significant zeros. Translate complete prose; '
-                            'hyphens at OCR line breaks may interrupt a word. Keep label and value associations.')
-                        if region.get('inline_notation'):
-                            check=validate_inline_notation
-                            context='Translate the complete prose. Keep each Greek linkage (letter and locants), D-/L- configurations and source quantities exactly. Preserve paragraph boundaries.'
-                        translation = translator.translate_fragment(region['text'], context,
-                            part='扫描整块交叉核对' if consensus else '扫描图注或字段', validate=lambda value: check(region['text'], value))
-                    elif region.get("context") and hasattr(translator, "translate_fragment"):
-                        translation = translator.translate_fragment(region["text"], region["context"])
-                    else:
-                        translation = translator.translate(region["text"])
-                    translator.control.checkpoint()
                     if region.get('raster_consensus'):
                         from linguafloat.document_scan_consensus import validate_block
-                        validate_block(region['text'],translation)
+                        validate_block(region['text'], translation)
                     numeric_review = validate_scan_values(region['text'], translation)
                     if hasattr(translator, "graphic_context"):
                         translator.graphic_context.remember(number, region["text"], translation,
@@ -891,18 +1052,24 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
                                      reason=reason, status="preserved" if region.get("preserved") else "untranslated",
                                      coordinates="top-left"))
                 continue
+            ready_to_paint.append((region, patch, translation, fitted, numeric_review))
+
+        # Stage 3B: batch ALL hidden-text redactions in a SINGLE apply_redactions() pass BEFORE inserting
+        # any ink-mask images or Form XObject overlays (prevents PyMuPDF from corrupting/dropping XObjects
+        # or the scanned background image when apply_redactions runs interleaved with show_pdf_page).
+        if ready_to_paint:
             translated = result[0]
-            # Remove only the hidden text beneath this patch. The image and all
-            # vector artwork survive; glyph erasure is supplied by the ink mask.
-            translated.add_redact_annot(fitz.Rect(region.get("erase_box", region["box"])), fill=False, cross_out=False)
+            for region, _, _, _, _ in ready_to_paint:
+                translated.add_redact_annot(fitz.Rect(region.get("erase_box", region["box"])), fill=False, cross_out=False)
             translated.apply_redactions(images=0, graphics=0, text=0)
-            translated.insert_image(fitz.Rect(patch[1]), stream=patch[0], mask=patch[2])
-            with fitz.open(stream=fitted[0], filetype="pdf") as overlay:
-                translated.show_pdf_page(translated.rect, overlay, 0)
-            placed.append(dict(page=number + 1, box=region["box"], text=translation, **fitted[1],
-                               **({'quantity_review':numeric_review} if numeric_review else {}),
-                               **({'source_ocr_sha256':hashlib.sha256(region['text'].encode()).hexdigest(),
-                                   'ocr_method':'raster_consensus'} if region.get('raster_consensus') else {})))
+            for region, patch, translation, fitted, numeric_review in ready_to_paint:
+                translated.insert_image(fitz.Rect(patch[1]), stream=patch[0], mask=patch[2])
+                with fitz.open(stream=fitted[0], filetype="pdf") as overlay:
+                    translated.show_pdf_page(translated.rect, overlay, 0)
+                placed.append(dict(page=number + 1, box=region["box"], text=translation, **fitted[1],
+                                   **({'quantity_review':numeric_review} if numeric_review else {}),
+                                   **({'source_ocr_sha256':hashlib.sha256(region['text'].encode()).hexdigest(),
+                                       'ocr_method':'raster_consensus'} if region.get('raster_consensus') else {})))
         return result, retained, placed
     except BaseException:
         result.close()
