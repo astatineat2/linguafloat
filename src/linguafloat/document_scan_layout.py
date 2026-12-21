@@ -87,6 +87,14 @@ def risky_math(text):
     return bool(re.search(r"[=∑∫√±×÷≤≥≡∂∇µα-ωΑ-Ω]|\b[A-Za-z]\s*[_^]|[₀-₉⁰-⁹]", text))
 
 
+_CAPTION_SCIENCE = re.compile(
+    r'[=＝○●□■△▲▽▼◇◆×]'
+    r'|(?<![A-Za-z])[A-Za-zΑ-Ωα-ω](?:_?[A-Za-z0-9₀-₉])?\s*[/／]\s*'
+    r'[A-Za-zΑ-Ωα-ω](?:_?[A-Za-z0-9₀-₉])?(?![A-Za-z0-9])'
+    r'|[0-9][spdfgh]\s*(?:[\^_]\s*[0-9]|[⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉])'
+)
+
+
 class ScanAnalyzer:
     def __init__(self, translator, emit):
         from linguafloat.document_pdf import DocumentOcr
@@ -126,7 +134,10 @@ class ScanAnalyzer:
         from copy import deepcopy
         from linguafloat.document_scan_consensus import corroborate,replace_held
         old=recover_regions(page,deepcopy(regions),self,digest)
-        return replace_held(old,corroborate(page,regions,areas,self,held=old))
+        candidates = corroborate(page,regions,areas,self,held=old)
+        # Agreement on OCR characters cannot certify a plain-text formula translation.
+        return replace_held(old, [r for r in candidates if not r.get('unsafe_caption') and not (
+            r.get('label') in ('figure_caption', 'table_caption') and _CAPTION_SCIENCE.search(r['text']))])
 
     def regions(self, page, kind, digest):
         import numpy as np
@@ -408,6 +419,9 @@ def build_regions(page, kind, lines, areas, *, analyzer=None):
             all_horiz = all(l['horizontal'] for l in group)
             has_risky = any(risky_math(l['text']) for l in group)
             joined_cap = region['text']
+            if _CAPTION_SCIENCE.search(joined_cap):
+                region.update(unsafe_caption=True, reason='图表说明含公式、图例或电子组态，纯文本翻译无法保证保真，整组保留原文')
+                continue
             non_ws_cap = re.sub(r'\s+', '', joined_cap)
             alpha_ratio = (sum(ch.isalpha() for ch in non_ws_cap) / len(non_ws_cap)) if non_ws_cap else 0.0
             prose_dominant_cap = (
@@ -690,7 +704,11 @@ def _normalize_scan_glyphs(text, font):
         if all(font.has_glyph(ord(c)) for c in run):
             return run
         rep = "^" + run.translate(_SCAN_SUPERSCRIPT_ASCII)
-        return rep if all(font.has_glyph(ord(r)) for r in rep) else run
+        if not all(font.has_glyph(ord(r)) for r in rep):
+            return run
+        if m.end() < len(m.string) and '0' <= m.string[m.end()] <= '9':
+            return rep + " "
+        return rep
 
     text = _SCAN_SUPERSCRIPT_RUN.sub(_fix_sup_run, text)
     out = []
@@ -844,6 +862,19 @@ def fit_single_line(page, region, text, font, size):
         return probe.tobytes()
 
 
+def _describe_numeric_mismatch(source, translation):
+    """Explain printed number counts only. Acceptance always belongs to assess()."""
+    from linguafloat.document_quantities import numbers
+    before, after = numbers(source), numbers(translation)
+    differences = []
+    for label, delta in (('多出', after - before), ('缺失', before - after)):
+        for key in sorted(delta):
+            value, percent = key
+            token = f"{value}{'%' if percent else ''}"
+            differences.append(f'{label} {token}（原文 {before[key]} 次，译文 {after[key]} 次）')
+    return '，'.join(differences)
+
+
 def validate_scan_values(source, translation):
     from linguafloat.document_quantities import assess
     error,review = assess(source,translation)
@@ -928,41 +959,64 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
             region = regions[idx]
             translator.control.checkpoint()
             translator.location = f"扫描 PDF 第 {number + 1} 页，区域 {idx + 1}"
-            if region.get('atomic') and hasattr(translator, 'translate_fragment'):
+            text = region['text']
+            if not hasattr(translator, 'translate_fragment'):
+                return translator.translate(text)
+            check = validate_scan_values
+            context = region.get('context') or ''
+            part = '扫描图注或上下文正文'
+            if region.get('atomic'):
                 from linguafloat.document_scan_consensus import validate_block, validate_inline_notation
-                check = validate_block if region.get('raster_consensus') or region.get('confirmed_row') else validate_scan_values
                 consensus = region.get('raster_consensus')
-                context = region.get('context', '') if not consensus else (
-                    'Retain all sample identifiers, letter labels, units, superscripts, numeric ranges and '
-                    'value/error pairs exactly as printed, including significant zeros. Translate complete prose; '
-                    'hyphens at OCR line breaks may interrupt a word. Keep label and value associations.')
+                part = '扫描整块交叉核对' if consensus else '扫描图注或字段'
+                if consensus or region.get('confirmed_row'):
+                    check = validate_block
+                if consensus:
+                    context = (
+                        'Retain all sample identifiers, letter labels, units, superscripts, numeric ranges and '
+                        'value/error pairs exactly as printed, including significant zeros. Translate complete prose; '
+                        'hyphens at OCR line breaks may interrupt a word. Keep label and value associations.')
                 if region.get('inline_notation'):
                     check = validate_inline_notation
                     context = 'Translate the complete prose. Keep each Greek linkage (letter and locants), D-/L- configurations and source quantities exactly. Preserve paragraph boundaries.'
-                return translator.translate_fragment(
-                    region['text'], context,
-                    part='扫描整块交叉核对' if consensus else '扫描图注或字段',
-                    validate=lambda value: check(region['text'], value),
-                )
-            elif region.get("context") and hasattr(translator, "translate_fragment"):
-                return translator.translate_fragment(
-                    region["text"],
-                    region["context"],
-                    part="扫描图注或上下文正文",
-                    validate=lambda value: validate_scan_values(region["text"], value),
-                )
-            value = translator.translate(region["text"])
-            if hasattr(translator, "translate_fragment"):
+
+            # Validated fragment requests reject bad values before returning them.
+            # Shared in-flight replies, on the other hand, can skip the callback.
+            rejected = checked = None
+
+            def validate(value):
+                nonlocal rejected, checked
                 try:
-                    validate_scan_values(region["text"], value)
+                    check(text, value)
                 except DocumentError:
-                    return translator.translate_fragment(
-                        region["text"],
-                        "Translate the scanned academic prose faithfully into Chinese while keeping "
-                        "every printed number, year, citation, and symbol exactly matching the source text.",
-                        part="扫描正文数值校正",
-                        validate=lambda v: validate_scan_values(region["text"], v),
-                    )
+                    rejected = value
+                    raise
+                checked = value
+
+            try:
+                if region.get('atomic') or context:
+                    value = translator.translate_fragment(text, context, part=part, validate=validate)
+                else:
+                    value = translator.translate(text)
+                if checked != value:
+                    validate(value)
+                return value
+            except DocumentError:
+                if rejected is None:
+                    raise
+                # A specialized validator can reject a scientific label even when
+                # quantities match. Never retry that as a numeric failure.
+                from linguafloat.document_quantities import assess
+                error, _ = assess(text, rejected)
+                if not error:
+                    raise
+                detail = _describe_numeric_mismatch(text, rejected) or error
+            retry_context = (
+                f'上一版数值校验失败。{detail}。重新忠实翻译原文，逐项保留数值、单位、对应对象、年份和引文，'
+                '不要增删数字或重复展开数值。必要时用“该、此、前者、后者”指代。' + context)
+            value = translator.translate_fragment(text, retry_context, part='扫描正文数值校正', validate=validate)
+            if checked != value:
+                validate(value)
             return value
 
         if pending_indices:
