@@ -421,9 +421,19 @@ class DocumentPage(QWidget):
         self.pdf_mode = QComboBox()
         self.pdf_mode.addItem("阅读版 / 本地 OCR", "reading")
         self.pdf_mode.addItem("保留版式", "layout")
-        self.pdf_mode.setToolTip("阅读版：重新排版并支持长译文续页。保留版式：保持原页尺寸；扫描件仅替换可验证区域，未处理处保留原文并报告。")
+        self.pdf_mode.setToolTip("阅读版重新排版并支持长译文续页。保留版式保持原页尺寸，可单独选择扫描件的排版方式。")
         self.pdf_mode.setCurrentIndex(self.pdf_mode.findData("layout"))
         form.add_field("译文排版", self.pdf_mode)
+        self.scan_mode = QComboBox()
+        self.scan_mode.addItem("学术阅读版（右栏重排，推荐）", "reflow")
+        self.scan_mode.addItem("原版式原位替换（表单/勾选框）", "inplace")
+        self.scan_mode.setToolTip("论文和书籍可选学术阅读版，译文按阅读顺序重排，长文自动续页。"
+                                  "表单和勾选框可选原位替换，仅在原图上替换可验证的文字。")
+        form.add_field("扫描件排版", self.scan_mode)
+        self.scan_vlm_assist = QCheckBox("扫描公式视觉增强（可选，需多模态模型）")
+        self.scan_vlm_assist.setToolTip("默认使用全本地 ONNX 识别和原图公式裁剪，无额外 API 费用。"
+                                        "开启后会将公式密集或识别置信度低的段落和题注截图发送给当前模型，可能产生额外费用。")
+        form.add_field("", self.scan_vlm_assist, wide=True)
         fonts = QHBoxLayout()
         self.chinese_font = QComboBox()
         self.chinese_font.addItem("宋体", "simsun")
@@ -460,6 +470,8 @@ class DocumentPage(QWidget):
         graphics_hint.setObjectName("muted")
         form.add_field("图表处理", graphics_hint, wide=True)
         self.pdf_mode.currentIndexChanged.connect(self.refresh_graphics_controls)
+        self.scan_mode.currentIndexChanged.connect(self.refresh_graphics_controls)
+        self.relayout_only.toggled.connect(self.refresh_graphics_controls)
         self.refresh_graphics_controls()
         arrangements = QHBoxLayout()
         self.arrangement_group = QButtonGroup(self)
@@ -1013,6 +1025,7 @@ class DocumentPage(QWidget):
     def preferences(self):
         return dict(document_source_language=self.source_language.currentData(),
             document_target_language=self.target.currentData(),document_pdf_mode=self.pdf_mode.currentData(),
+            document_scan_mode=self.scan_mode.currentData(), document_scan_vlm_assist=self.scan_vlm_assist.isChecked(),
             document_translate_graphics=self.translate_graphics.isChecked(),
             document_chinese_font=self.chinese_font.currentData(), document_latin_font=self.latin_font.currentData(),
             document_font_confirmed=self.font_confirmed,
@@ -1025,6 +1038,9 @@ class DocumentPage(QWidget):
                                     for name in ("files", "history") if not self._auto_columns[name]})
 
     def restore_preferences(self,settings):
+        self.apply_settings(settings)
+
+    def apply_settings(self, settings):
         # Missing entries mean adaptive sizing; existing width lists stay manual.
         for name, tree in self._column_trees.items():
             widths = settings.document_column_widths.get(name)
@@ -1035,8 +1051,9 @@ class DocumentPage(QWidget):
         self._sync_column_button()
         self._column_fit_timer.start(0)
         for widget,name in ((self.source_language,"document_source_language"),(self.target,"document_target_language"),
-                            (self.pdf_mode,"document_pdf_mode")):
+                            (self.pdf_mode,"document_pdf_mode"), (self.scan_mode,"document_scan_mode")):
             widget.setCurrentIndex(max(0,widget.findData(getattr(settings,name))))
+        self.scan_vlm_assist.setChecked(settings.document_scan_vlm_assist)
         self.translate_graphics.setChecked(settings.document_translate_graphics)
         self.chinese_font.setCurrentIndex(max(0, self.chinese_font.findData(settings.document_chinese_font)))
         self.font_confirmed = settings.document_font_confirmed
@@ -1047,9 +1064,12 @@ class DocumentPage(QWidget):
         self.bilingual.setChecked(settings.document_bilingual)
         self.review.ai.setChecked(settings.document_post_review)
         (self.side_by_side if settings.document_bilingual_layout=="side_by_side" else self.alternating).setChecked(True)
-        for widget in (self.source_language,self.target,self.pdf_mode,self.chinese_font,self.latin_font):
+        if getattr(self, "_preferences_connected", False):
+            return
+        self._preferences_connected = True
+        for widget in (self.source_language,self.target,self.pdf_mode,self.scan_mode,self.chinese_font,self.latin_font):
             widget.currentIndexChanged.connect(lambda: self.preferences_changed.emit(self.preferences()))
-        for widget in (self.translate_graphics,self.mono,self.bilingual,self.side_by_side,self.alternating,self.review.ai):
+        for widget in (self.translate_graphics,self.scan_vlm_assist,self.mono,self.bilingual,self.side_by_side,self.alternating,self.review.ai):
             widget.toggled.connect(lambda: self.preferences_changed.emit(self.preferences()))
 
     def choose_files(self):
@@ -1204,6 +1224,9 @@ class DocumentPage(QWidget):
 
     def refresh_graphics_controls(self):
         enabled=not self.busy and self.pdf_mode.currentData()=="layout"
+        self.scan_mode.setEnabled(enabled)
+        self.scan_vlm_assist.setEnabled(enabled and self.scan_mode.currentData() == "reflow"
+                                        and not self.relayout_only.isChecked())
         self.translate_graphics.setEnabled(enabled)
         self.graphics_button.setEnabled(not self.busy and any(
             self.history.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole + 3)
@@ -1234,6 +1257,8 @@ class DocumentController(QObject):
         self.total_requests = self.total_hits = 0
         self.job_requests = self.job_hits = 0
         page.restore_preferences(settings)
+        # Update the shared settings before the app's preference handler saves them.
+        page.preferences_changed.connect(self._save_scan_preferences)
         if settings.document_output_dir:
             page.output_dir.setText(settings.document_output_dir)
         page.start_requested.connect(self.start)
@@ -1261,6 +1286,10 @@ class DocumentController(QObject):
             finally:
                 store.close()
         self.refresh_history()
+
+    def _save_scan_preferences(self, values):
+        self.settings.document_scan_mode = values["document_scan_mode"]
+        self.settings.document_scan_vlm_assist = values["document_scan_vlm_assist"]
 
     def _tab_changed(self, index):
         if index == 1:
@@ -1324,6 +1353,7 @@ class DocumentController(QObject):
                     provider=asdict(profile), target=self.page.target.currentData(), source_language=self.page.source_language.currentData(),
                     pages=self.page.pages.text(), trial=trial, mono=self.page.mono.isChecked(), bilingual=self.page.bilingual.isChecked(),
                     pdf_mode=self.page.pdf_mode.currentData(), job_id=uuid.uuid4().hex,
+                    scan_mode=self.page.scan_mode.currentData(), scan_vlm_assist=self.page.scan_vlm_assist.isChecked(),
                     bilingual_layout="side_by_side" if self.page.side_by_side.isChecked() else "alternating",
                     request_timeout=profile.document_timeout,
                     relayout_only=self.page.relayout_only.isChecked(),

@@ -189,8 +189,14 @@ class DocumentJob:
     graphics_source: str = ""
     post_review: bool = True
     review_images: bool = False
+    scan_mode: str = "reflow"
+    scan_vlm_assist: bool = False
 
     def validate(self):
+        if self.scan_mode not in ("reflow", "inplace"):
+            raise DocumentError("扫描件排版模式无效。")
+        if type(self.scan_vlm_assist) is not bool:
+            raise DocumentError("扫描公式视觉增强设置无效。")
         if self.workflow not in {"legacy", "body", "graphics"}:
             raise DocumentError("文档处理流程无效。")
         if self.workflow == "body" and (self.translate_figures or self.translate_tables):
@@ -290,6 +296,7 @@ class JobStore:
                     endpoint_sha256=hashlib.sha256(job.provider.get("base_url", "").encode()).hexdigest(),
                     pages=job.pages, target=job.target, source_language=job.source_language,
                     pdf_mode=job.pdf_mode, relayout_only=job.relayout_only,
+                    scan_mode=job.scan_mode, scan_vlm_assist=job.scan_vlm_assist,
                     skip_references=job.skip_references, post_review=job.post_review, review_images=job.review_images,
                     reference_policy="bibliography-only-v3" if job.skip_references else "disabled",
                     app_version=__version__, mono=job.mono, bilingual=job.bilingual,

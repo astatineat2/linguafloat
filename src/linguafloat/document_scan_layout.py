@@ -1,6 +1,6 @@
-"""Conservative, coordinate-preserving scan translation using installed models.
+"""Academic scan reflow and coordinate-preserving in-place translation.
 
-Only verified plain text on a near-white background is replaced. Image text
+In place, only verified plain text on a near-white background is replaced. Image text
 removal uses a transparent ink mask, never a paragraph-sized white rectangle.
 All ambiguous regions remain original and are included in the output report.
 """
@@ -104,6 +104,8 @@ class ScanAnalyzer:
         self.model = None
         self.table_analyzer = None
         self.form_owned_tables = {}
+        self.inplace_pages = set()
+        self.vlm_backend = None
 
     def build(self,page,kind,lines,areas,digest):
         import pymupdf as f
@@ -177,6 +179,9 @@ class ScanAnalyzer:
         if store and lines:
             store.put(key, json.dumps(dict(lines=lines, areas=areas), ensure_ascii=False))
         return self.build(page, kind, lines, areas,digest)
+
+
+_STANDARD_REGIONS = ScanAnalyzer.regions
 
 
 def separate_regions(page, regions):
@@ -883,32 +888,77 @@ def validate_scan_values(source, translation):
     return review
 
 
+def _scan_perception(analyzer, translator):
+    from .document_scan_perception import LocalOnnxPerception
+    job = getattr(translator, "job", None)
+    if not getattr(job, "scan_vlm_assist", False) or getattr(job, "relayout_only", False):
+        return LocalOnnxPerception()
+    # One analyzer owns a document. Remember unsupported vision across its pages.
+    if getattr(analyzer, "vlm_backend", None) is None:
+        from .document_scan_vlm import VlmPerceptionBackend
+        provider = job.provider
+        # Desktop worker credentials travel separately from the serializable job.
+        if getattr(translator, "_key", ""):
+            provider = dict(provider, api_key=translator._key)
+        analyzer.vlm_backend = VlmPerceptionBackend(
+            LocalOnnxPerception(), provider=provider, enabled=True,
+            timeout=min(90, getattr(job, "request_timeout", 180)))
+    return analyzer.vlm_backend
+
+
 def translate_scan_page(source, number, kind, analyzer, digest, translator, emit):
     import pymupdf as fitz
     from linguafloat.document_failures import diagnostic
-    from linguafloat.document_graphics import graphic_font_resolver
-    font_pair = (getattr(translator.job, 'chinese_font', ''), getattr(translator.job, 'latin_font', ''))
-    cached_font = getattr(translator, '_scan_font_policy', None)
-    if cached_font is None or cached_font[:2] != font_pair:
-        cached_font = (*font_pair, graphic_font_resolver(*font_pair))
-        translator._scan_font_policy = cached_font
+    from linguafloat.document_references import reference_boxes
+    job = getattr(translator, "job", None)
+    scan_mode = getattr(job, "scan_mode", "reflow")
+    boundary = getattr(job, "reference_boundary", {}) if getattr(job, "skip_references", False) else {}
+    references = reference_boxes(boundary, number)
     page = source[number]
+    regions = None
+    inputs = analyzer
     try:
-        regions = analyzer.regions(page, kind, digest)
+        if scan_mode == "inplace":
+            regions = analyzer.regions(page, kind, digest)
+        elif getattr(analyzer.regions, "__func__", None) is not _STANDARD_REGIONS:
+            # Custom analyzers may supply already grouped, coordinate-bound regions.
+            # Intercept build just like Batch 3 so a delegating override still sees raw OCR.
+            from copy import copy
+            inputs = copy(analyzer)
+            inputs.build = lambda page, kind, lines, areas, digest: (lines, areas)
+            data = inputs.regions(page, kind, digest)
+            if isinstance(data, list) and data and all(
+                    isinstance(r, dict) and "text" in r and "lines" in r for r in data):
+                regions = data
+                if hasattr(analyzer, "inplace_pages"):
+                    analyzer.inplace_pages.add(number)
+            else:
+                # Reuse the single observation, including a rejected page or an empty result.
+                inputs.regions = lambda *_: data
     except Exception as error:
         issue = diagnostic(error, "OCR/版面识别")
         result = fitz.open()
         result.insert_pdf(source, from_page=number, to_page=number)
         return result, [dict(issue, box=list(page.rect), coordinates="top-left", status="untranslated")], []
+    if scan_mode == "reflow" and regions is None:
+        from .document_scan_reflow import translate_scan_page_reflow
+        fragment, retained, placed, _ = translate_scan_page_reflow(
+            source, number, kind, inputs, digest, translator, emit,
+            perception=_scan_perception(analyzer, translator), reference_boxes=references)
+        return fragment, retained, placed
+    from linguafloat.document_graphics import graphic_font_resolver
+    font_pair = (getattr(job, 'chinese_font', ''), getattr(job, 'latin_font', ''))
+    cached_font = getattr(translator, '_scan_font_policy', None)
+    if cached_font is None or cached_font[:2] != font_pair:
+        cached_font = (*font_pair, graphic_font_resolver(*font_pair))
+        translator._scan_font_policy = cached_font
     if not regions:
         result = fitz.open()
         result.insert_pdf(source, from_page=number, to_page=number)
         return result, [dict(box=list(page.rect), coordinates="top-left", status="untranslated",
                             stage="OCR", reason="扫描页未取得可定位文字，保留整页原图；无法判断全部漏识别位置")], []
-    boundary = getattr(translator.job, "reference_boundary", {}) if getattr(translator.job, "skip_references", False) else {}
-    from linguafloat.document_references import reference_boxes
-    if reference_boxes(boundary, number):
-        boxes = [fitz.Rect(box) for box in reference_boxes(boundary, number)]
+    if references:
+        boxes = [fitz.Rect(box) for box in references]
         for region in regions:
             if any(fitz.Rect(region["box"]).intersects(box) and not box.contains(fitz.Rect(region["box"])) for box in boxes):
                 region["reason"] = "扫描区域跨越参考文献边界；保留该区域原图，其他区域继续翻译"
@@ -1145,6 +1195,7 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
     digital = [p for p in pages if p not in reviewed and kinds[p] == "digital" and not reference_page_only(boundary, p)]
     digital_path = None
     report = dict(mode="strict_layout", minimum_body_pt=6, pages={str(p + 1): kinds[p] for p in pages},
+                  scan_mode=job.scan_mode, scan_vlm_assist=job.scan_vlm_assist,
                   untranslated_regions={}, preserved_regions={}, paragraphs=[], warnings=[], continuations={}, margin_references={})
     if digital:
         folder = output / "digital"
@@ -1167,16 +1218,18 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
             enhancer.analyzer.form_owned_tables = analyzer.form_owned_tables
     with open_document(job.source) as source, fitz.open() as mono, fitz.open() as dual:
         bilingual_map = []
+        page_spans = []
         for number in pages:
             translator.control.checkpoint()
-            if reference_page_only(boundary, number):
-                with fitz.open() as fragment:
-                    fragment.insert_pdf(source, from_page=number, to_page=number)
-                    mono.insert_pdf(fragment)
-                continue
-            emit({"type": "progress", "stage": "OCR 中", "value": None,
-                  "message": f"保留版式预检：第 {number + 1} 页（{kinds[number]}）"})
-            if number in reviewed:
+            selected = not reference_page_only(boundary, number)
+            is_reflow = False
+            if selected:
+                emit({"type": "progress", "stage": "OCR 中", "value": None,
+                      "message": f"保留版式预检：第 {number + 1} 页（{kinds[number]}）"})
+            if not selected:
+                fragment = fitz.open()
+                fragment.insert_pdf(source, from_page=number, to_page=number)
+            elif number in reviewed:
                 fragment=fitz.open(reviewed[number]);report.setdefault('reviewed_pages',[]).append(number+1)
                 emit(dict(type='progress',stage='排版中',value=None,message=f'第 {number+1} 页采用已核对的本机校对页'))
             elif number in digital:
@@ -1190,6 +1243,8 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
             else:
                 fragment, retained, placed = translate_scan_page(source, number, kinds[number], analyzer,
                                                                   digest, translator, emit)
+                is_reflow = job.scan_mode == "reflow" and (
+                    len(fragment) > 1 or (analyzer is not None and number not in analyzer.inplace_pages))
                 report["paragraphs"].extend(placed)
                 report['warnings'].extend(f"原始第 {number+1} 页，区域 {p['box']}：{p['quantity_review']}"
                                           for p in placed if p.get('quantity_review'))
@@ -1204,23 +1259,30 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
                     report["warnings"].append(f"原始第 {number + 1} 页：{len(placed)} 个区域已替换，"
                                               f"{len(retained)} 个区域保留原文。{reasons}。坐标及译文见“排版说明.txt”。")
             with fragment:
-                if len(fragment) != 1 or fragment[0].rect != source[number].rect:
+                count = len(fragment)
+                rect = source[number].rect
+                if not count or (not is_reflow and count != 1) or any(p.rect != rect for p in fragment):
                     raise DocumentError(f"[保留版式尺寸校验失败] 原始第 {number + 1} 页，已停止发布。")
-                if number not in digital:
+                if count > 1:
+                    report["continuations"][str(number + 1)] = count
+                if selected and not is_reflow and number not in digital:
                     from linguafloat.document_failures import mark_pdf
                     mark_pdf(fragment[0], report["untranslated_regions"].get(str(number), []), number,
                              text_boxes=[p['box'] for p in report['paragraphs'] if p.get('ocr_method')=='raster_consensus' and p['page']==number+1])
+                page_spans.append(dict(source=number, start=len(mono), count=count,
+                                       selected=selected, is_reflow=is_reflow))
                 mono.insert_pdf(fragment)
         # Every selected page's body is now available as bounded label context.
-        for index, number in enumerate(pages):
+        for span in page_spans:
             translator.control.checkpoint()
-            if number not in reviewed and not reference_page_only(boundary, number):
+            number, index = span["source"], span["start"]
+            if span["selected"] and not span["is_reflow"] and number not in reviewed:
                 enhancer.apply(source[number], mono[index])
                 from linguafloat.document_publisher_footer import restore_printed_urls
                 restore_printed_urls(source[number], mono[index])
             if job.bilingual:
                 with fitz.open() as fragment:
-                    fragment.insert_pdf(mono, from_page=index, to_page=index)
+                    fragment.insert_pdf(mono, from_page=index, to_page=index + span["count"] - 1)
                     start = len(dual)
                     append_bilingual(dual, source, number, fragment, job.bilingual_layout)
                     bilingual_map.append(dict(source=number, start=start, count=len(dual)-start))
@@ -1230,9 +1292,9 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
         paths = []
         if job.workflow == "body":
             from linguafloat.document_postprocess import save_body_artifact
-            save_body_artifact(output, job, mono,
-                [dict(source=p, start=i, count=1, selected=not reference_page_only(boundary, p))
-                 for i, p in enumerate(pages)], translator)
+            save_body_artifact(output, job, mono, [
+                {key: span[key] for key in ("source", "start", "count", "selected")}
+                for span in page_spans], translator)
         for enabled, label, document in ((job.mono, "译文", mono), (job.bilingual, "双语", dual)):
             if enabled:
                 translator.control.checkpoint()
