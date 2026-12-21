@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.36.0 · 2026-12-22
+
+- **扫描版学术 PDF 引擎大重构（双前端统一 `ScanDocumentIR` + 右栏学术重排）**：
+  - **可序列化感知 IR 与本地 ONNX 前端（默认零额外视觉费用）**：新增 `document_scan_ir.py` 与 `document_scan_perception.py`，纯 CPU/ONNX（零 PyTorch/CUDA 依赖）完成分栏阅读排序、多级目录拆分（含罗马数字与挂行）、罗马数字图表题注（如 `TABLE VII`/`TABLE XIII`）、整段重组，并对行内公式与图例符号（`T_N`、`3d⁴4s²`、`○`/`●` 等）提取 300 DPI 透明 Alpha 原生裁片（`[MATH_NNN]`），支持公式随中文语序自然移动且不失真。
+  - **右栏学术阅读重排引擎**：新增 `document_scan_reflow.py`，并发整段翻译并严格校验 `[MATH_NNN]` 多重集守恒与 `document_quantities.assess()`（新增带被拒译文摘录的定向纠错重试，不放宽任何数值/公式门禁）；白底学术右栏支持行内透明公式裁片基线精确合成与动态行距防碰撞、多级目录点状引导线、高清图表/独立公式原图保留及联动续页（`Original N | Translation 1/2, 2/2`）。
+  - **可选云端 Vision VLM 增强前端**：新增 `document_scan_vlm.py`（默认关闭），仅对公式密集或低置信度块按需发起 OpenAI 兼容视觉转写，严格 fail-closed 校验并支持取消检查点，遇到不支持视觉的接口自动记住并安全回退本地 ONNX 原生裁片，绝不泄露 `api_key`。
+  - **扫描件双模式与桌面端 UI 开关**：`DocumentJob`、`AppSettings`、`document_scan_layout.py`、`document_ui.py` 与 `app.py` 全面接入 `scan_mode`（`学术阅读版（右栏重排，推荐）` vs `原版式原位替换（表单/勾选框）`）及 `scan_vlm_assist` 开关；`document_postprocess.py` 自动记录重排页防止后续图表补译按原坐标错位覆写；单页异常严格隔离并显式重抛 `Cancelled`。
+  - **四维真相盲审与图注公式防线**：升级 `scripts/pdf_blind_audit.py` 新增页面未翻译并集面积（扫描线精确并集）、阅读中断碎片统计、双尺度渲染后扫描墨迹碰撞检测与逆向科学保真审计；收紧原位图注门禁并修复 `3d⁴4s²` 上标粘连。
+- **全本真机验收与回归**：
+  - 75 页 1988 扫描物理综述 `Spin-density-wave Cr`（`gpt-6.2-sol`）全本实测通过：**未翻译区从 `v0.35.5` 的 614 处（27 页并集 ≥5%、6 页 ≥10%）降至 `0` 处**，四维盲审 **`fail = 0 / hold = 0`**，P11 `FIG. 11`（`T/T_N`、`○`/`●`、`3d⁴4s²`）、P34 `FIG. 52/53`、P39 `TABLE VII`、P50 `TABLE XIII`、P61 Eq. `(91)` 等全部视觉目检还原；
+  - 自动化回归 **460 passed, 0 failed**（`.document-runtime` 337 项 + `.venv` 桌面 UI/配置 123 项），通过独立只读 Diff 审查（0 P0，全部 6 项 P1 已修复复验）。
+
 ## v0.35.5 · 2026-12-21
 
 - **数字版 PDF 7 类共性缺陷根治（D1–D7）**：

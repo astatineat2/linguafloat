@@ -84,13 +84,17 @@ def _translate_block(block, translator):
                     "按中文语法将各标记放在自然且对应的位置。")
     fragment = getattr(translator, "translate_fragment", None)
     control = getattr(translator, "control", None)
-    checked = review = None
+    checked = review = rejected_draft = None
     if hasattr(translator, "location"):
         translator.location = f"扫描 PDF 第 {block.page_number + 1} 页，块 {block.id}"
 
     def validate(value):
-        nonlocal checked, review
-        review = _validate(block, value)
+        nonlocal checked, review, rejected_draft
+        try:
+            review = _validate(block, value)
+        except _Rejected:
+            rejected_draft = value if isinstance(value, str) else ""
+            raise
         checked = value
 
     correction = ""
@@ -113,7 +117,15 @@ def _translate_block(block, translator):
         except _Rejected as exc:
             if attempt == 2:
                 raise
-            correction = f"上一版{exc} 重新翻译原文。"
+            draft_note = f" 上一版被拒译文：「{rejected_draft.strip()[:260]}」" if rejected_draft else ""
+            correction = (
+                f"【第 {attempt + 1} 次强制纠错】校验失败：{exc}{draft_note} "
+                "请直接修正上述问题并重新输出完整中文译文，严禁复犯："
+                "(1) 禁止重复出现任何 [MATH_NNN] 占位符，再次提及同一变量请改用“该量/前者/后者”；"
+                "(2) 禁止将英文词（如 unity、one、first、factor of N）改写为原文未出现的阿拉伯数字 1 或分数 1/N（请译为“单位值/一/首次/缩小 N 倍”）；"
+                "(3) 章节编号（如 Sec. II.B.2）原样保留点号与数字，不拆改；"
+                "(4) 严禁擅自补全残缺符号中的阿拉伯数字（如把 S3/S, 补成 S3/S1）。"
+            )
 
 
 def translate_scan_ir(page_ir: ScanPageIR, translator, emit=None, *,
