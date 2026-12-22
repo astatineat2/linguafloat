@@ -203,8 +203,10 @@ class VlmPerceptionBackend:
             ir.diagnostics["vlm_status"] = "disabled"
             return ir
 
-        line_confidence = {tuple(line["box"]): float(line.get("confidence", 1.))
-                           for line in ocr_lines if isinstance(line, dict) and line.get("box")}
+        line_confidence = {
+            tuple(line["box"]): (1. if line.get("confidence") is None else float(line.get("confidence", 1.)))
+            for line in ocr_lines if isinstance(line, dict) and line.get("box")
+        }
         enhanced = failed = 0
         for block in ir.blocks:
             review = block

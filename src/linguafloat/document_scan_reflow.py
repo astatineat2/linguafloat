@@ -422,7 +422,7 @@ class _Panel:
         scale = min(max_scale, (self.width-2*padding)/box.width,
                     min(max_height, available-label-2*padding)/box.height)
         w, h = box.width*scale, box.height*scale
-        height = h + label + 2*padding
+        height = min(h + label + 2*padding, available)
         if self.y + height > self.bottom:
             self.advance(height)
         x = self.left + (self.width-w)/2
