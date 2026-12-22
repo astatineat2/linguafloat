@@ -13,7 +13,7 @@ import pymupdf as fitz
 
 BBox = tuple[float, float, float, float]
 BLOCK_KINDS = frozenset({
-    "title", "heading", "paragraph", "toc_entry", "figure", "table",
+    "title", "heading", "paragraph", "toc_entry", "figure", "table", "table_plate",
     "display_equation", "caption", "footnote", "header_footer", "reference_block",
 })
 

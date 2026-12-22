@@ -1,11 +1,10 @@
 """Translate the scan IR and flow it into independent, paper-sized reading panels."""
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import copy
 from dataclasses import dataclass, replace
+from itertools import groupby
 import re
 from types import SimpleNamespace
 import unicodedata
@@ -17,35 +16,16 @@ from .document_fonts import FontPolicyError
 from .document_graphic_layout import GraphicFontMetrics
 from .document_graphics import graphic_font_resolver
 from .document_scan_ir import InlineMathCrop, ScanBlock, ScanPageIR, render_opaque_crop
-from .document_scan_layout import _describe_numeric_mismatch, _normalize_scan_glyphs, validate_scan_values
+from .document_scan_validation import (
+    MATH_TOKEN_RE, normalize_scan_glyphs, validate_math_placeholders_text as validate_math_placeholders,
+    validate_scan_translation as _validate_translation, validate_scan_values,
+)
 
 
-_MATH_TOKEN_RE = re.compile(r"\[MATH_\d{3,}\]")
-_BROKEN_MATH = re.compile(
-    r"(?:[\[［【]\s*math(?=[\s_＿\d\-\]］】])\s*[_＿\- ]?\s*|math[_＿])[\w.]*[\]］】]?", re.I | re.ASCII)
-_PLATES = {"figure", "table", "display_equation"}
+_PLATES = {"figure", "table", "table_plate", "display_equation"}
 _PROTECTED = _PLATES | {"reference_block", "header_footer"}
 _NUMBER = re.compile(
     r"(?:\d+(?:\.\d+)?|(?=[MDCLXVI])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))", re.I)
-_ROMAN_CAPTION = re.compile(r"^\s*(?:fig(?:ure)?\.?|table)\s+([IVXLCDM]+)\b", re.I)
-
-
-def validate_math_placeholders(source_text: str, translated_text: str,
-                               inline_maths: Sequence[InlineMathCrop]) -> tuple[bool, str]:
-    """IDs may move, but every occurrence must still have exactly one source crop."""
-    expected = Counter(_MATH_TOKEN_RE.findall(source_text))
-    registered = Counter(m.id for m in inline_maths)
-    actual = Counter(_MATH_TOKEN_RE.findall(translated_text))
-    errors = []
-    for label, diff in (("原文未注册", expected - registered), ("原文缺失", registered - expected),
-                        ("译文缺失", expected - actual), ("译文多出或重复", actual - expected)):
-        if diff:
-            errors.append(label + " " + "、".join(diff.elements()))
-    for label, text in (("原文", source_text), ("译文", translated_text)):
-        broken = _BROKEN_MATH.findall(_MATH_TOKEN_RE.sub(" ", text))
-        if broken:
-            errors.append(label + "占位符格式错误 " + "、".join(broken))
-    return not errors, "；".join(errors)
 
 
 class _Rejected(DocumentError):
@@ -53,24 +33,10 @@ class _Rejected(DocumentError):
 
 
 def _validate(block, value):
-    if not isinstance(value, str) or not value.strip():
-        raise _Rejected("译文为空，请完整翻译。")
-    ok, diff = validate_math_placeholders(block.source_text, value, block.inline_maths)
-    if not ok:
-        raise _Rejected(f"公式占位符校验失败，{diff}。仅使用原有标记，每个按原文次数保留。")
-    # IDs are opaque. In particular, 001 must never count as a measurement of 1.
-    before = _MATH_TOKEN_RE.sub(" ", block.source_text)
-    after = _MATH_TOKEN_RE.sub(" ", value)
-    try:
-        review = validate_scan_values(before, after)
-    except DocumentError as exc:
-        detail = _describe_numeric_mismatch(before, after) or str(exc)
-        raise _Rejected(f"数值校验失败，{detail}。请逐项保留数值、单位、界限及对应对象。") from exc
-    # Roman caption numbers are invisible to the decimal quantity checker.
-    if block.kind == "caption" and (match := _ROMAN_CAPTION.match(before)):
-        if not re.search(rf"(?<![A-Za-z]){match[1]}(?![A-Za-z])", after, re.I):
-            raise _Rejected(f"请保留图表编号 {match[1]}。")
-    return review
+    valid, detail = _validate_translation(block, value)
+    if not valid:
+        raise _Rejected(detail)
+    return detail
 
 
 def _translate_block(block, translator):
@@ -193,6 +159,14 @@ _STYLES = {
     "reference_block": _Style(8.2, 1.35, 0, 3, _MUTED),
 }
 
+_COMPACT_STYLES = {
+    **_STYLES,
+    "heading": _Style(9.8, 1.30, 6, 3),
+    "caption": _Style(7.8, 1.30, 3.5, 4),
+    "footnote": _Style(7.5, 1.28, 0, 2, (.22, .22, .22)),
+    "toc_entry": _Style(8, 1.24, 0, 1.8),
+}
+
 
 class _Font:
     """Use the same advances for wrapping and painting, including mixed selected faces."""
@@ -208,7 +182,7 @@ class _Font:
                 warnings.append(f"改用内置字体排版本段，{exc}")
                 self.resolver = None
         if self.resolver is None:
-            text = _normalize_scan_glyphs(text, builtin)
+            text = normalize_scan_glyphs(text, builtin)
             for char in sorted(set(text)):
                 if not char.isspace() and not builtin.has_glyph(ord(char), fallback=True):
                     code = f"U+{ord(char):04X}"
@@ -240,7 +214,7 @@ class _Font:
 
 
 # Keep a decimal, exponent, identifier or hyphenated word together whenever it fits.
-_TOKENS = re.compile(_MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_]+(?:[.,'/+-][A-Za-z0-9_]+)*|.")
+_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_]+(?:[.,'/+-][A-Za-z0-9_]+)*|.")
 
 
 @dataclass
@@ -278,7 +252,8 @@ def _wrap(font, size, maths, width, hanging):
 
     def finish():
         nonlocal runs, used, limit
-        ascent, descent = .82*size, .24*size
+        ascent = max(.82, font.metrics.ascender)*size
+        descent = max(.24, -font.metrics.descender)*size
         for run in runs:
             ascent = max(ascent, run.height - run.offset)
             descent = max(descent, run.offset)
@@ -331,22 +306,29 @@ def _wrap(font, size, maths, width, hanging):
 
 class _Panel:
     top = 34.
-    gutter = 18.
 
     def __init__(self, doc, source, ir, columns, target, resolver, control):
         self.doc, self.source, self.ir = doc, source, ir
-        self.columns, self.control = columns, control
-        self.margin = max(28., ir.width*.055)
+        self.control = control
+        self.margin, self.gutter = max(24., ir.width*.045), 16.
+        if columns is None:
+            enough_space = ir.width - 2*self.margin - self.gutter >= 240
+            mapped = any(block.kind != "header_footer" and block.column_index in (0, 1) for block in ir.blocks)
+            columns = 2 if len(ir.columns) >= 2 and enough_space and mapped else 1
+        self.columns = columns
+        self.source_columns = columns == 2 and len(ir.columns) >= 2
+        if not self.source_columns:
+            self.margin, self.gutter = max(28., ir.width*.055), 18.
         self.bottom = ir.height - 30
-        self.width = (ir.width - 2*self.margin - (columns-1)*self.gutter)/columns
-        if self.width < 40 or self.bottom-self.top < 32:
+        self.full_width = ir.width - 2*self.margin
+        self.column_width = (self.full_width - (columns-1)*self.gutter)/columns
+        if self.column_width < 40 or self.bottom-self.top < 32:
             raise ValueError("扫描页需要足够的可打印空间和一栏或两栏布局")
         self.builtin = fitz.Font({"ja": "japan", "ko": "korea"}.get(target, "china-s"))
         self.resolver = resolver
-        self.placed, self.warnings = [], []
+        self.placed, self.warnings, self.bands = [], [], []
         self.headers = [b for b in ir.blocks if b.kind == "header_footer"]
-        self.column = columns-1
-        self.advance()
+        self.position(0, -1, self.top)
 
     def font(self, text):
         return _Font(self.builtin, self.resolver, text, self.warnings)
@@ -355,16 +337,28 @@ class _Panel:
         if self.control is not None:
             self.control.checkpoint()
 
-    def advance(self):
+    def position(self, page_index, column, cursor):
         self.checkpoint()
-        self.column = (self.column+1) % self.columns
-        self.left = self.margin + self.column*(self.width+self.gutter)
+        self.column = column
+        self.width = self.full_width if column == -1 else self.column_width
+        self.left = self.margin + (self.column_width+self.gutter if column == 1 else 0)
         self.right = self.left + self.width
-        self.y = self.top
-        if not self.column:
+        self.y = cursor
+        if page_index == len(self.doc):
             self.page = self.doc.new_page(width=self.ir.width, height=self.ir.height)
-            self.page.draw_rect(self.page.rect, color=None, fill=(1, 1, 1))
             self.header()
+        elif page_index != self.page.number:
+            self.page = self.doc[page_index]
+
+    def advance(self, required):
+        if required > self.bottom-self.top:
+            raise ValueError("扫描页可打印高度不足以容纳单行内容")
+        if self.continuous and self.column == 0 and self.band_top + required <= self.bottom:
+            self.left_end = self.y
+            self.position(self.page.number, 1, self.band_top)
+        else:
+            self.band_top = self.left_end = self.top
+            self.position(self.page.number+1, 0 if self.continuous else self.column, self.top)
 
     def record(self, b, box, text="", size=None):
         item = dict(block_id=b.id, kind=b.kind, page=self.ir.page_number+1, box=list(b.box),
@@ -423,12 +417,14 @@ class _Panel:
         png = b.crop_png or render_opaque_crop(self.source, b.box, dpi=250, pad_pt=0)
         available = self.bottom-self.top
         padding, label = (4, 12) if failed else (0, 0)
-        scale = min(1.15, (self.width-2*padding)/box.width,
-                    min(available*.78, available-label-2*padding)/box.height)
+        max_scale = 1.05 if self.columns == 2 else 1.15
+        max_height = available * (.85 if self.source_columns else .78)
+        scale = min(max_scale, (self.width-2*padding)/box.width,
+                    min(max_height, available-label-2*padding)/box.height)
         w, h = box.width*scale, box.height*scale
-        height = h + label + 2*padding
+        height = min(h + label + 2*padding, available)
         if self.y + height > self.bottom:
-            self.advance()
+            self.advance(height)
         x = self.left + (self.width-w)/2
         y = self.y + padding + label
         rect = fitz.Rect(x, y, x+w, y+h)
@@ -450,7 +446,11 @@ class _Panel:
         font.draw(self.page, end, baseline, number, size, _INK)
 
     def prose(self, b, text, divider, *, failed=False):
-        style = _STYLES.get(b.kind) or _Style(max(8.5, min(11., b.font_size_pt)), 1.45, 0, 6)
+        if self.columns == 2:
+            size = max(8., min(9.5, round(b.font_size_pt*.91, 1)))
+            style = _COMPACT_STYLES.get(b.kind) or _Style(size, 1.36, 0, 4.5)
+        else:
+            style = _STYLES.get(b.kind) or _Style(max(8.5, min(11., b.font_size_pt)), 1.45, 0, 6)
         size = style.size
         number = str(b.toc_page_num) if b.kind == "toc_entry" and b.toc_page_num else ""
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
@@ -459,7 +459,8 @@ class _Panel:
         hanging = reserved = 0.
         if b.kind == "toc_entry":
             reserved = font.width(number, size) + 12 if number else 0
-            indent = min(max(b.toc_indent_level, 0), 4)*14.
+            levels, step = (3, 10.) if self.columns == 2 else (4, 14.)
+            indent = min(max(b.toc_indent_level, 0), levels)*step
             indent = min(indent, max(0., self.width-reserved-3*size))
             hanging = min(12., max(0., self.width-reserved-indent-2*size))
         padding = 4 if failed else 0
@@ -469,8 +470,9 @@ class _Panel:
             return
 
         gap = 7 if divider else style.before
-        if b.kind == "heading" and self.y > self.top and self.bottom-self.y < gap + 3*size*style.leading:
-            self.advance()
+        keep = min(self.bottom-self.top, gap + 3*size*style.leading)
+        if b.kind == "heading" and self.y > self.top and self.bottom-self.y < keep:
+            self.advance(keep)
 
         # Track one rectangle per physical segment, never a union spanning a
         # gutter or a page boundary. Keep space for the font's actual ink too.
@@ -486,13 +488,12 @@ class _Panel:
             self.record(b, (self.left, start, self.right, self.y), "".join(segment), size)
 
         for i, line in enumerate(lines):
-            advance = max(size*style.leading, line.ascent+line.descent + .26*size)
-            label = 15 if failed and start is None else 0
-            if self.y+gap+label+advance > self.bottom:
+            advance = max(size*style.leading, line.ascent+line.descent+.05)
+            if self.y+gap+(15 if failed and start is None else 0)+advance > self.bottom:
                 if start is not None:
                     finish()
                     start, segment = None, []
-                self.advance()
+                self.advance(gap + (15 if failed else 0) + advance)
             if start is None:
                 if divider and i == 0:
                     self.page.draw_line((self.left, self.y+2), (self.left+self.width*.32, self.y+2),
@@ -512,12 +513,10 @@ class _Panel:
         finish()
         self.y += style.after
 
-    def compose(self):
+    def flow(self, blocks):
         previous = ""
-        for b in self.ir.blocks:
+        for b in blocks:
             self.checkpoint()
-            if b.kind == "header_footer":
-                continue
             if (b.kind in _PLATES or b.evidence.get("preservation_reason") == "non_horizontal"
                     or (b.preserved and not b.source_text.strip())
                     or (b.kind == "reference_block" and (b.crop_png or not b.source_text))):
@@ -530,19 +529,50 @@ class _Panel:
                 self.prose(b, b.translated_text, b.kind == "footnote" and previous != "footnote")
             previous = b.kind
 
+    def band_type(self, block):
+        if self.columns == 1 or block.column_index not in (0, 1):
+            return "spanning"
+        if block.kind in _PLATES and fitz.Rect(block.box).width > self.ir.width*.56:
+            return "spanning"
+        return "two_col"
+
+    def compose(self):
+        body = (block for block in self.ir.blocks if block.kind != "header_footer")
+        for kind, group in groupby(body, self.band_type):
+            blocks = list(group)
+            self.bands.append(kind)
+            start_page, start_y = self.page.number, self.y
+            self.band_top = self.left_end = start_y
+            toc = blocks[1:] if blocks[0].kind == "heading" else blocks
+            self.continuous = kind == "two_col" and (
+                not self.source_columns or all(block.column_index == 0 for block in blocks)
+                or (bool(toc) and all(block.kind == "toc_entry" for block in toc)))
+            if kind == "spanning" or self.continuous:
+                self.position(start_page, 0 if self.continuous else -1, start_y)
+                self.flow(blocks)
+                self.y = max(self.y, self.left_end)
+            else:
+                ends = []
+                for column in (0, 1):
+                    self.position(start_page, column, start_y)
+                    self.flow(block for block in blocks if block.column_index == column)
+                    ends.append((self.page.number, self.y))
+                last_page, bottom = max(ends)
+                self.position(last_page, -1, bottom)
+
 
 def render_scan_page_reflow(source_page, page_ir: ScanPageIR, *, target: str = "zh",
                             chinese_font: str = "", latin_font: str = "", font_resolver=None,
-                            columns: int = 1, control=None) -> tuple[fitz.Document, list[dict], dict]:
+                            columns: int | None = None, control=None) -> tuple[fitz.Document, list[dict], dict]:
     """Return an owned, open fragment ready for document_pdf.append_bilingual."""
-    if columns not in (1, 2):
+    if columns not in (None, 1, 2):
         raise ValueError("columns must be 1 or 2")
     resolver = font_resolver or graphic_font_resolver(chinese_font, latin_font)
     doc = fitz.open()
     try:
         panel = _Panel(doc, source_page, page_ir, columns, target, resolver, control)
         panel.compose()
-        meta = dict(page_number=page_ir.page_number, page_count=len(doc), columns=columns,
+        meta = dict(page_number=page_ir.page_number, page_count=len(doc), columns=panel.columns, bands=panel.bands,
                     warnings=panel.warnings, diagnostics=page_ir.diagnostics)
         return doc, panel.placed, meta
     except BaseException:
@@ -551,7 +581,7 @@ def render_scan_page_reflow(source_page, page_ir: ScanPageIR, *, target: str = "
 
 
 def translate_and_render_scan_ir(source_page, page_ir, translator, emit=None, *, target="zh",
-                                 chinese_font="", latin_font="", font_resolver=None, columns=1):
+                                 chinese_font="", latin_font="", font_resolver=None, columns: int | None = None):
     translated, retained = translate_scan_ir(page_ir, translator, emit)
     doc, placed, meta = render_scan_page_reflow(
         source_page, translated, target=target, chinese_font=chinese_font, latin_font=latin_font,
@@ -560,7 +590,7 @@ def translate_and_render_scan_ir(source_page, page_ir, translator, emit=None, *,
 
 
 def translate_scan_page_reflow(source, number, kind, analyzer, digest, translator, emit, *,
-                               perception=None, reference_boxes=(), columns=1):
+                               perception=None, reference_boxes=(), columns: int | None = None):
     """Use ScanAnalyzer's exact versioned cache and cold OCR path, before legacy grouping."""
     from .document_scan_perception import LocalOnnxPerception
 
@@ -596,4 +626,4 @@ def translate_scan_page_reflow(source, number, kind, analyzer, digest, translato
         raise
     issue = dict(id=f"P{number+1}", status="untranslated", coordinates="top-left", box=list(page.rect), reason=reason,
                  block_id=f"P{number+1}")
-    return doc, [issue], [], dict(page_number=number, page_count=1, columns=columns, warnings=[reason])
+    return doc, [issue], [], dict(page_number=number, page_count=1, columns=columns or 1, bands=[], warnings=[reason])

@@ -1,5 +1,15 @@
 # 更新日志
 
+## v0.36.1 · 2026-12-22
+
+- **扫描版学术 PDF 引擎第一期结构性升级（双栏版面 1:1 还原 + 多模态 VLM 闭环 + 校验收敛）**：
+  - **多栏与跨栏带版面还原**：`document_scan_reflow.py` 支持自动识别单/双栏结构，实现「跨栏带（标题/摘要/通栏图表）+ 原生双栏流」混排、双栏连续目录与紧凑学术字号排版；75 页 1988 扫描物理综述 `Spin-density-wave Cr` 双语成品由 `v0.36.0` 的 136 页（56 页续页）压缩至 **75/75 = 100.0% 严格 1:1 单页双栏对照（0 续页、0 未翻译区）**。
+  - **旋转竖排表空间聚类合并**：`document_scan_perception.py` 新增 `_coalesce_non_horizontal_blocks` 与 `table_plate` 块类型（`document_scan_ir.py`），将旋转竖排表格（如 `Cr` 第 44 页 `TABLE IX` 的 49 个竖排 OCR 碎块）在严格保护水平正文的前提下合并为 1 块完整原生高清图版，彻底消除 6 页溢出。
+  - **多模态 VLM 纠错闭环与 JSON 防护**：`document_scan_vlm.py` 放开低置信度单行与 OCR 乱码碎片（如 `§`、`potd`、`198S`）触发资格，修复 `_verify` 门禁支持有证据支撑的受损数字/分数恢复（`§ → 3/2`）同时拦截意外中文翻译，并引入借鉴 `dots.ocr` 的 `_parse_vlm_json` 转义清洗器（防止 `\frac` 被静默解析为换页符 `\f`）；实测 `gpt-6.2-sol` 真机多模态恢复 P2「Cr 金属粉末」与 P61「自旋为 3/2 的 ⁵³Cr 同位素的自旋-晶格弛豫时间 T₁」。
+  - **扫描校验层统一与零反向耦合**：新增 `document_scan_validation.py` 收敛 7 个扫描数值/占位符/科学标识校验接口，`document_scan_reflow.py` 彻底消除对 `document_scan_layout.py` 的反向私有导入（AST 回归守护），同时在 `document_scan_layout.py` 与 `document_scan_consensus.py` 保留完整向后兼容导出，零改动 `document_review*`。
+- **验收与回归**：
+  - `.document-runtime` 811 passed（含新增 64 项 v0.36.1 专项测试）+ `.venv` 111 passed；通过独立只读 Diff 审查（0 P0, 0 P1），并补齐自定义后端 `confidence=None` 与极矮页面 1 ULP 浮点保护。
+
 ## v0.36.0 · 2026-12-22
 
 - **扫描版学术 PDF 引擎大重构（双前端统一 `ScanDocumentIR` + 右栏学术重排）**：

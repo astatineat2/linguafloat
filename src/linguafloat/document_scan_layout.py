@@ -17,6 +17,11 @@ from collections import Counter
 
 from linguafloat.document_core import DocumentError
 from linguafloat.document_metrics import active_clock
+from .document_scan_validation import (
+    describe_numeric_mismatch as _describe_numeric_mismatch,
+    normalize_scan_glyphs as _normalize_scan_glyphs,
+    validate_scan_values,
+)
 
 
 def classify_page(page):
@@ -684,51 +689,6 @@ def ink_patch(page, region):
             mask_buffer.getvalue()), ""
 
 
-_SCAN_SUPERSCRIPT_RUN = re.compile(r"[\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u207a\u207b]+")
-_SCAN_SUPERSCRIPT_ASCII = str.maketrans("\u00b9\u00b2\u00b3\u2070\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b", "1230456789+-")
-_SCAN_COMPAT_GLYPHS = {
-    "\u2206": "\u0394",  # ∆ (increment) -> Δ (Greek Delta)
-    "\u2212": "-",       # − (math minus) -> ASCII hyphen-minus
-    "\u00b5": "\u03bc",  # µ (micro sign) -> μ (Greek mu)
-    "\u2243": "\u2248",  # ≃ -> ≈
-    "\u2010": "-",
-    "\u2011": "-",
-    "\u200b": "",
-    "\ufeff": "",
-    "\u27e8": "\u3008",  # ⟨ -> 〈
-    "\u27e9": "\u3009",  # ⟩ -> 〉
-    "\u2080": "0", "\u2081": "1", "\u2082": "2", "\u2083": "3", "\u2084": "4",
-    "\u2085": "5", "\u2086": "6", "\u2087": "7", "\u2088": "8", "\u2089": "9",
-}
-
-
-def _normalize_scan_glyphs(text, font):
-    """Replace only glyphs missing from the built-in scan font with visually equivalent ones it supports."""
-    def _fix_sup_run(m):
-        run = m[0]
-        if all(font.has_glyph(ord(c)) for c in run):
-            return run
-        rep = "^" + run.translate(_SCAN_SUPERSCRIPT_ASCII)
-        if not all(font.has_glyph(ord(r)) for r in rep):
-            return run
-        if m.end() < len(m.string) and '0' <= m.string[m.end()] <= '9':
-            return rep + " "
-        return rep
-
-    text = _SCAN_SUPERSCRIPT_RUN.sub(_fix_sup_run, text)
-    out = []
-    for ch in text:
-        if ch.isspace() or font.has_glyph(ord(ch)):
-            out.append(ch)
-            continue
-        rep = _SCAN_COMPAT_GLYPHS.get(ch)
-        if rep is not None and all(font.has_glyph(ord(r)) for r in rep):
-            out.append(rep)
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
 def fit_translation(page, region, text, target, control):
     """Probe on disposable pages; no failed fit can leak partial glyphs."""
     import pymupdf as fitz
@@ -865,27 +825,6 @@ def fit_single_line(page, region, text, font, size):
         probe.delete_page(0)
         probe.subset_fonts()
         return probe.tobytes()
-
-
-def _describe_numeric_mismatch(source, translation):
-    """Explain printed number counts only. Acceptance always belongs to assess()."""
-    from linguafloat.document_quantities import numbers
-    before, after = numbers(source), numbers(translation)
-    differences = []
-    for label, delta in (('多出', after - before), ('缺失', before - after)):
-        for key in sorted(delta):
-            value, percent = key
-            token = f"{value}{'%' if percent else ''}"
-            differences.append(f'{label} {token}（原文 {before[key]} 次，译文 {after[key]} 次）')
-    return '，'.join(differences)
-
-
-def validate_scan_values(source, translation):
-    from linguafloat.document_quantities import assess
-    error,review = assess(source,translation)
-    if error:
-        raise DocumentError(f'图表说明或字段的数值校验失败：{error}，整组保留原文')
-    return review
 
 
 def _scan_perception(analyzer, translator):
