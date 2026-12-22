@@ -364,7 +364,19 @@ _EXPR = re.compile(
     rf"(?:{_VAR}|[A-Z]\d)\([A-Za-zα-ω0-9,]+\)|"
     rf"[A-Za-zα-ωΑ-Ωµ]{_SCRIPT}+|[α-ωΑ-Ωµ]|\d*TN|T"
     rf")(?!\w)|[≤≥±∓≈≡∑∫√×÷∂∇∞=]"
+    # 后面没有编号的 § 不是章节号，而是 OCR 认错的字形（例如竖排小分数）。
+    r"|(?<!§)§(?!§|\s*\d)"
 )
+# OCR 整个漏掉一个字形时，会留下孤立的逗号、句点或两个连续空格。
+_OMITTED = re.compile(r"(?:^|(?<=\s))(?=,(?:\s|$))|(?<=\s)(?=\.(?:\s|$))|(?<=\S\s)(?=\s\S)")
+# 括号里的图例标记被漏掉后，会剩下空括号或左括号后的空格。
+_EMPTY_PAREN = re.compile(r"\((?=\s*\)|\s+\S)")
+# 可能带下标的短词；是否真是下标只由墨迹的高低位置决定。
+_SCRIPTED = re.compile(r"(?<!\S)(?:([A-Za-z][A-Za-z0-9]{1,4})(?=\s*=)"
+                       r"|([µμα-ωΑ-Ω][A-Za-z0-9]{1,4}|[A-Za-z][A-Z0-9])(?=[.,;:)]*(?:\s|$)|\s*=))")
+# 单独成词的大写字母，上方可能有被漏掉的波浪线或横线。
+_LETTER = re.compile(r"(?<!\S)([A-Z])(?=[.,;:)]*(?:\s|$)|\s*=)")
+_UNKNOWN_GLYPH = "\N{REPLACEMENT CHARACTER}"
 
 
 def _word_spans(line):
@@ -391,6 +403,9 @@ class _Ink:
         self.rect = r = fitz.Rect(line["box"])
         self.text = line["text"]
         self.words = list(_word_spans(line))
+        self._words = None
+        self._scale = 0.
+        self.mask = None
         self.adv = _advances(self.text)
         margin = .38*r.height
         side = .8*r.height if re.match(r"^[a-zA-Zα-ω]\s*=", self.text) else 1
@@ -410,6 +425,7 @@ class _Ink:
             return
         gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
         mask = (gray < min(200, .8*np.percentile(gray, 90))).astype("uint8")
+        self.mask = mask
         stats = cv2.connectedComponentsWithStats(mask, 8)[2][1:]
         mid = _cy(r)*_SCALE - self.y
         # Filter on centres, not edges. This keeps scripts outside the OCR band
@@ -430,8 +446,9 @@ class _Ink:
     def estimate(self, idx):
         return (self.rect.x0 + self.rect.width*self.adv[idx]/self.adv[-1])*_SCALE-self.x
 
-    def _edge(self, idx, left):
-        target = self.estimate(idx)
+    def _edge(self, idx, left, target=None):
+        if target is None:
+            target = self.estimate(idx)
         # At word boundaries prefer an actual word space over a glyph side bearing.
         space = (idx > 0 and self.text[idx-1].isspace() if left
                  else idx < len(self.text) and self.text[idx].isspace())
@@ -443,6 +460,19 @@ class _Ink:
             if cost((a, b)) < .45*self.h:
                 return (a+b)/2
         return target
+
+    def _span(self, start, stop):
+        """先锁定所在单词的墨迹范围，再在单词内部找边界；对不齐时沿用整行估算。"""
+        word = next((w for w in self._aligned() if w[0] <= start and stop <= w[1] and w[2]), None)
+        if word is None:
+            return self._edge(start, True), self._edge(stop, False)
+        a, b, parts = word
+        x0, x1 = min(p[0] for p in parts), max(p[2] for p in parts)
+        scale = (x1-x0)/max(self.adv[b]-self.adv[a], .01)
+
+        def edge(idx, left):
+            return self._edge(idx, left, x0+(self.adv[idx]-self.adv[a])*scale)
+        return x0-1 if start == a else edge(start, True), x1+1 if stop == b else edge(stop, False)
 
     def locate(self, start, stop, detector_box=None):
         matched = [(a, b, r) for a, b, r in self.words if b > start and a < stop]
@@ -457,17 +487,19 @@ class _Ink:
             left, right = detector_box.x0*_SCALE-self.x, detector_box.x1*_SCALE-self.x
             origin = "mfd"
         else:
-            left, right = self._edge(start, True), self._edge(stop, False)
+            left, right = self._span(start, stop)
             origin = "ink"
         # Two horizontal strokes give a much stronger anchor than estimated
         # advances, especially when OCR omitted a subscript just before '='.
         raw = self.text[start:stop]
-        if raw == "×":
-            crosses = [p for p in self.parts if .8 < (p[2]-p[0])/(p[3]-p[1]) < 1.25
-                       and .35*self.h < p[2]-p[0] < .85*self.h
-                       and left <= (p[0]+p[2])/2 <= right]
-            if len(crosses) == 1:
-                return self.bounds(crosses), origin
+        if raw in ("×", "±") and origin == "ink":
+            # 邻近的数字与运算符宽度相近，必须看形状；认不出就保留 OCR 文字。
+            shaped = [ps for ps in (self._cross(p) if raw == "×" else self._plus_minus(p) for p in self.parts) if ps]
+            middle = (left+right)/2
+            found = min(shaped, key=lambda ps: abs((ps[0][0]+ps[0][2])/2-middle), default=None)
+            if found is None or abs((found[0][0]+found[0][2])/2-middle) > 1.1*self.h:
+                return None
+            return self.bounds(found), origin
         if "=" in raw or raw == "≡" or self.text[stop:].lstrip().startswith("="):
             anchor = self.estimate(start + raw.index("=") if "=" in raw else stop)
             bars = [p for p in self.parts if p[2]-p[0] > .32*self.h
@@ -487,12 +519,21 @@ class _Ink:
                     if before:
                         left = max(before, key=lambda p: p[2])[0]
         parts = [p for p in self.parts if left <= (p[0]+p[2])/2 < right]
+        body = [p for p in parts if self._on_line(p)]
+        if body:
+            parts = [p for p in parts if p in body or self._accent(p, body)]
         if start and self.text[start-1] in "')]”" and len(parts) > 1 and parts[0][2]-parts[0][0] < .2*self.h:
             parts.pop(0)
         if self.text[stop:stop+1] in (".", ",", ";", ":"):
             while len(parts) > 1 and parts[-1][2]-parts[-1][0] < .2*self.h and (
                     parts[-1][3]-parts[-1][1] < .29*self.h and parts[-1][1] > self.base-.25*self.h):
                 parts.pop()
+        if origin == "ink" and parts:
+            if raw[-1].isdigit() and re.match(r"\.\d", self.text[stop:]):
+                return None  # 数字还没结束，截断后会变成另一个数。
+            parts = self._complete(raw, self._brackets(raw, parts))
+            if parts and self._scale and len(raw) > 1 and not self._plausible(start, stop, parts):
+                return None
         if not parts:
             return None
         # A small, lowered component can be missing from both OCR text and word box.
@@ -504,11 +545,317 @@ class _Ink:
                     parts.append(p)
         return self.bounds(parts), origin
 
+    def _cross(self, part):
+        """×：四角有墨，四边中点没有。"""
+        x, y, x1, y1, _ = part
+        w, h = x1-x, y1-y
+        if not (.8 < w/h < 1.25 and .28*self.h < w < .85*self.h):
+            return None
+        g = self.mask[y:y1, x:x1]
+        a, b = max(1, round(h*.3)), max(1, round(w*.3))
+        corners = all(c.any() for c in (g[:a, :b], g[:a, -b:], g[-a:, :b], g[-a:, -b:]))
+        a, b = max(1, round(h*.2)), max(1, round(w*.2))
+        m, n = h//2, w//2
+        edges = any(e.any() for e in (g[:a, n-b//2:n+b//2+1], g[-a:, n-b//2:n+b//2+1],
+                                      g[m-a//2:m+a//2+1, :b], g[m-a//2:m+a//2+1, -b:]))
+        return [part] if corners and not edges else None
+
+    def _plus_minus(self, part):
+        """±：上方是十字，正下方有一条等宽短横；两者可能相连。"""
+        x, y, x1, y1, _ = part
+        w, h = x1-x, y1-y
+        if not .3*self.h < w < .85*self.h or not .3*self.h < h < 1.1*self.h:
+            return None
+        g = self.mask[y:y1, x:x1]
+        wide = [i for i, row in enumerate(g) if row.mean() > .85]
+        thin = max(3, round(.14*self.h))
+        groups = [i for k, i in enumerate(wide) if k == 0 or i-wide[k-1] > 1]
+        corner = g[:max(1, h//5), :max(1, w//4)].any() or g[:max(1, h//5), -max(1, w//4):].any()
+        if corner or not wide or len(wide) > 2*thin:
+            return None
+        if len(groups) == 2 and groups[1] > .7*h:
+            return [part]
+        bars = [q for q in self.parts if q[3]-q[1] <= thin and abs(q[0]-x)+abs(q[2]-x1) < .25*self.h
+                and -.05*self.h <= q[1]-y1 < .25*self.h]
+        return [part, bars[0]] if len(groups) == 1 and bars else None
+
+    def _brackets(self, raw, parts):
+        """公式两端的括号按原文取舍：不带进多余的，也不丢掉应有的。"""
+        def narrow(p):
+            return p[2]-p[0] < .24*self.h and p[3]-p[1] > .5*self.h
+        parts = sorted(parts)
+        if raw[0] not in "([⟨|/√∂1lIi" and len(parts) > 1 and narrow(parts[0]):
+            parts = parts[1:]
+        if raw[-1] in ")⟩" and not narrow(parts[-1]):
+            close = [p for p in self.parts if narrow(p) and -2 <= p[0]-parts[-1][2] < .15*self.h]
+            parts += close[:1]
+        return parts
+
+    def _main(self, part):
+        """正文大小、落在基线上的字符；上下标、标点和运算符都不算。"""
+        return (part[3]-part[1] > .27*self.h and part[1] < self.base-.31*self.h
+                and part[3] > self.base-.12*self.h)
+
+    def _complete(self, raw, parts):
+        """首字母和数字位数必须与文字一致；补不齐就返回空表，保留 OCR 文字。"""
+        parts = sorted(parts)
+        rest = sorted(p for p in self.parts if self._on_line(p) and p not in parts)
+        if raw[0].isalpha() or raw[0] == "∂":
+            while parts and not self._main(parts[0]):
+                before = [p for p in rest if p[0] < parts[0][0] and parts[0][0]-p[2] < .12*self.h]
+                if not before:
+                    return []
+                parts.insert(0, before[-1])
+                rest.remove(before[-1])
+        if len(raw) == 1 and (raw.isalpha() or raw == "∂"):
+            return parts if sum(map(self._main, parts)) == 1 else []
+        if raw[0].isalpha() and raw[1:2] == "(":
+            opening = next((i for i, p in enumerate(parts) if i and p[2]-p[0] < .24*self.h
+                            and p[3]-p[1] > .5*self.h), None)
+            if opening is None:
+                return []
+            heads = [i for i in range(opening) if self._main(parts[i])]
+            return parts[heads[-1]:] if heads else []
+        number = re.search(r"[=≈≡≤≥]\s*(\d+(?:\.\d+)?)$", raw)
+        if number:
+            bars = [p for p in parts if p[2]-p[0] > .32*self.h and p[3] < self.base+.06*self.h
+                    and not self._main(p)]
+            if not bars:
+                return []
+            edge = max(p[2] for p in bars)
+            digits = [p for p in parts if p[0] >= edge-1 and self._main(p)]
+            wanted = sum(c.isdigit() for c in number[1])
+            for p in rest:
+                if len(digits) < wanted and digits and p[0] >= digits[-1][2]-1 and p[0]-parts[-1][2] < .2*self.h:
+                    parts.append(p)
+                    digits += [p] if self._main(p) else []
+            if len(digits) != wanted:
+                return []
+            # 等式里没有上标：悬在上方的墨迹来自上一行。
+            parts = [p for p in parts if p[0] < digits[-1][2]
+                     and (p[3] > self.base-.42*self.h or self._accent(p, digits+parts[:1]))]
+        return parts
+
+    def _plausible(self, start, stop, parts):
+        """裁片宽度应与文字相符；明显缺字或多字时宁可保留 OCR 文字。"""
+        expected = (self.adv[stop]-self.adv[start])*self._scale
+        parts = sorted(parts)
+        # OCR 常漏掉末尾的下标（T/T_N 读成 T/T），下标本身不算多裁。
+        while len(parts) > 1 and self.text[stop-1].isalpha() and parts[-1][1] > self.base-.31*self.h:
+            parts.pop()
+        width = max(p[2] for p in parts)-min(p[0] for p in parts)
+        return -.13*self.h-.17*expected <= width-expected <= .2*self.h+.2*expected
+
     def bounds(self, parts):
         return fitz.Rect((self.x+min(p[0] for p in parts))/_SCALE,
                          (self.y+min(p[1] for p in parts))/_SCALE,
                          (self.x+max(p[2] for p in parts))/_SCALE,
                          (self.y+max(p[3] for p in parts))/_SCALE)
+
+    def _on_line(self, part):
+        """上一行的下伸笔画和下标整体位于本行大写字母顶部以上。"""
+        return part[1] > 1 and part[3] > self.base-.55*self.h
+
+    def _accent(self, part, body):
+        """变音符号（Å、Q̃）紧贴在正下方的字母上，上一行的残墨则不会。"""
+        return part[1] > 0 and part[3]-part[1] < .3*self.h and any(
+            q[0]-.1*self.h <= (part[0]+part[2])/2 <= q[2]+.1*self.h
+            and -.1*self.h <= q[1]-part[3] <= .14*self.h for q in body)
+
+    def _aligned(self):
+        """按宽度把 OCR 单词与墨迹块一一对位；对不齐时返回空表，不猜测。
+
+        空字符串代表两个连续空格之间漏掉的字形，单独的 "," 或 "." 代表标点前漏掉的字形。
+        """
+        if self._words is not None:
+            return self._words
+        self._words = []
+        tokens = [(m.start(), m.end()) for m in re.finditer(r"\S+|(?<=\S\s)(?=\s\S)", self.text)]
+        body = [p for p in self.parts if self._on_line(p)]
+        segments = []
+        for p in body:
+            if segments and p[0]-segments[-1][1] <= .08*self.h:
+                segments[-1][1] = max(segments[-1][1], p[2])
+                segments[-1][2].append(p)
+            else:
+                segments.append([p[0], p[2], [p]])
+        # 过长的行、连续丢失多个字形的行都不可靠。
+        if not segments or not 2 < len(tokens) <= 40 or len(segments) > 110 or re.search(r"\s{3,}", self.text):
+            return self._words
+        solid = [self.adv[b]-self.adv[a] for a, b in tokens]
+        ink = sum(b-a for a, b, _ in segments)
+        scale = ink/max(sum(solid), .1)
+        for _ in range(3):
+            best = self._match(tokens, solid, segments, scale)
+            if best is None:
+                return self._words
+            pairs = [(solid[i], segments[b-1][1]-segments[a][0]) for i, (a, b) in enumerate(best)
+                     if tokens[i][1]-tokens[i][0] > 2]
+            if len(pairs) < 2:
+                return self._words
+            scale = median(w/e for e, w in pairs)
+        errors = [abs(w-e*scale)/max(self.h, e*scale) for e, w in pairs]
+        if median(errors) > .15 or sum(e > .4 for e in errors) > .2*len(errors):
+            return self._words
+        self._scale = scale
+        for (start, stop), (a, b) in zip(tokens, best):
+            self._words.append((start, stop, [p for _, _, ps in segments[a:b] for p in ps]))
+        return self._words
+
+    def _match(self, tokens, solid, segments, scale):
+        costs = {0: (0., ())}
+        gaps = [(b[0]-a[1])/self.h for a, b in zip(segments, segments[1:])]
+        for i, (start, stop) in enumerate(tokens):
+            raw = self.text[start:stop]
+            following = {}
+            for a, (cost, path) in costs.items():
+                inner = 0.
+                for b in range(a+1, min(len(segments), a+14)+1):
+                    if b > a+1:
+                        inner += max(0., gaps[b-2]-.17)
+                    width = (segments[b-1][1]-segments[a][0])/self.h
+                    if raw in ("", ",", "."):
+                        step = .1 if width < 1.3 else 5*width
+                        # 标点必须归给漏掉的字形，不能并进后一个单词。
+                        if raw and not self._stop(raw, segments[b-1][2][-1]):
+                            step += .4
+                    else:
+                        step = abs(width-solid[i]*scale/self.h)
+                    # 同一个单词内部不应跨过明显的词间空白，两个单词之间则应当有空白。
+                    step += inner
+                    if b < len(segments):
+                        step += max(0., .2-gaps[b-1])
+                    if b not in following or cost+step < following[b][0]:
+                        following[b] = cost+step, (*path, (a, b))
+            # 只保留代价最低的若干条路径，长行也能很快算完。
+            costs = dict(sorted(following.items(), key=lambda item: item[1][0])[:16])
+        result = costs.get(len(segments))
+        return result and result[1]
+
+    def _with_accents(self, parts):
+        return parts + [p for p in self.parts if p not in parts and self._accent(p, parts)]
+
+    def _comma(self, part):
+        return (part[2]-part[0] < .25*self.h and .1*self.h < part[3]-part[1] < .4*self.h
+                and self.base < part[3] < self.base+.3*self.h and part[1] > self.base-.25*self.h)
+
+    def _stop(self, raw, part):
+        """单独的逗号或句点。"""
+        if raw == ",":
+            return self._comma(part)
+        w, h = part[2]-part[0], part[3]-part[1]
+        return max(w, h) < .25*self.h and abs(part[3]-self.base) < .12*self.h
+
+    def _parenthesized(self):
+        """括号里漏掉的图例标记；只认有把握的圆和方，不猜其他字形。"""
+        words = self._aligned()
+        for m in _EMPTY_PAREN.finditer(self.text):
+            i = next((i for i, (a, b, _) in enumerate(words) if a <= m.start() < b), None)
+            if i is None:
+                continue
+            near = words[i:i+1 if self.text[m.end()] == ")" else i+2]
+            parts = sorted(p for _, _, ps in near for p in ps)
+            tall = [p[2]-p[0] < .3*self.h and p[3]-p[1] > .5*self.h for p in parts]
+            for opening, glyph, k in zip(parts, parts[1:], range(len(parts))):
+                if not tall[k] or not .3*self.h < glyph[3]-glyph[1] < .9*self.h:
+                    continue
+                after = parts[k+2] if k+2 < len(parts) else None
+                alone = after is None or tall[k+2] or after[0]-glyph[2] > .15*self.h
+                marker = self._marker(glyph)
+                if alone and marker != _UNKNOWN_GLYPH:
+                    yield m.end(), marker, self.bounds([glyph])
+                break
+
+    def omitted(self):
+        """返回 OCR 漏掉、但原图上确实存在的字形：(文字位置, 标记, 原图范围)。"""
+        if _EMPTY_PAREN.search(self.text):
+            yield from self._parenthesized()
+        if not _OMITTED.search(self.text):
+            return
+        for start, stop, parts in self._aligned():
+            if self.text[start:stop] not in ("", ",", "."):
+                continue
+            if stop > start:
+                commas = [p for p in parts if self._stop(self.text[start:stop], p)]
+                if not commas:
+                    continue
+                comma = max(commas, key=lambda p: p[0])
+                parts = [p for p in parts if p is not comma and p[0] < comma[0]]
+                # 紧贴在前面的分号、句点属于上一个单词。
+                large = [p for p in parts if p[3]-p[1] > .3*self.h]
+                if large:
+                    parts = [p for p in parts if p[2] > min(q[0] for q in large)]
+            if not parts:
+                continue
+            width = max(p[2] for p in parts)-min(p[0] for p in parts)
+            height = max(p[3] for p in parts)-min(p[1] for p in parts)
+            if not (.2*self.h < width < 1.3*self.h and .25*self.h < height < 1.3*self.h):
+                continue
+            marker = self._marker(parts[0]) if len(parts) == 1 else _UNKNOWN_GLYPH
+            yield start, marker, self.bounds(self._with_accents(parts))
+
+    def accented(self):
+        """返回丢了上方记号的单个字母（Q̃ 读成 Q），两者在正文里含义不同。"""
+        found = list(_LETTER.finditer(self.text))
+        if not found:
+            return
+        words = {start: parts for start, _, parts in self._aligned()}
+        for m in found:
+            parts = words.get(m.start())
+            if not parts:
+                continue
+            letter = parts[:1]
+            if letter[0][3]-letter[0][1] < .35*self.h:
+                continue
+            full = self._with_accents(letter)
+            if any(p[2]-p[0] > .2*self.h for p in full[1:]):
+                yield *m.span(1), m[1], self.bounds(full)
+
+    def _marker(self, part):
+        """只命名有把握的圆和方；其余形状保留原图裁片，标记为未知。"""
+        x, y, x1, y1, area = part
+        w, h = x1-x, y1-y
+        if not .85 < w/h < 1.18:
+            return _UNKNOWN_GLYPH
+        glyph, fill = self.mask[y:y1, x:x1], area/(w*h)
+
+        def corners(share):
+            a, b = max(1, round(h*share)), max(1, round(w*share))
+            return sum(bool(c.any()) for c in (glyph[:a, :b], glyph[:a, -b:], glyph[-a:, :b], glyph[-a:, -b:]))
+
+        if corners(.1) >= 3:
+            shapes = "□■"
+        elif corners(.1) == 0 and corners(.22) == 4:
+            shapes = "○●"
+        else:
+            return _UNKNOWN_GLYPH
+        inner = glyph[round(h*.3):round(h*.7), round(w*.3):round(w*.7)].mean()
+        return shapes[0] if fill < .5 and inner < .05 else shapes[1] if inner > .95 else _UNKNOWN_GLYPH
+
+    def scripted(self):
+        """返回被 OCR 拉平成普通单词的带下标变量（S_calc 读成 Scale）。"""
+        found = [m for m in _SCRIPTED.finditer(self.text)]
+        if not found:
+            return
+        words = {start: parts for start, _, parts in self._aligned()}
+        for m in found:
+            parts = words.get(m.start())
+            if not parts:
+                continue
+            equals = [p for p in parts if p[2]-p[0] > .32*self.h and p[3]-p[1] < .15*self.h]
+            if equals:
+                parts = [p for p in parts if p[2] <= min(q[0] for q in equals)+1]
+            parts = [p for p in parts if p[3]-p[1] > .18*self.h]
+            # 小号下标字母与逗号大小相近，只有文字里确有标点时才去掉末尾笔画。
+            if self.text[m.end():m.end()+1] in (",", ";") and parts and self._comma(parts[-1]):
+                parts.pop()
+            if len(parts) < 2:
+                continue
+            first, *rest = parts
+            if (first[3]-first[1] > .3*self.h and abs(first[3]-self.base) < .3*self.h
+                    and all(p[3] > self.base+.09*self.h and p[1] > self.base-.31*self.h
+                            and p[3]-p[1] < .85*(first[3]-first[1]) for p in rest)):
+                yield *m.span(), m[0], self.bounds(self._with_accents(parts))
 
     def missing_markers(self):
         # OCR may leave only the comma after a legend marker. Require both an
@@ -548,20 +895,29 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     text = line["text"]
     hits = [r for r in detections if _covers(fitz.Rect(line["box"]), r)]
     matches = list(_EXPR.finditer(text))
-    if not matches and not hits and not (caption and re.search(r"\s,", text)):
+    if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
+            and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)):
         return text
     ink = _Ink(page, line)
     spans = []
     for m in matches:
         found = ink.locate(*m.span())
         if not found:
-            if m[0] != "T":
+            if m[0] not in ("T", "×", "±"):
                 unresolved.append(m[0])
             continue
         box, origin = found
         if m[0] == "T" and (box.y1*_SCALE-ink.y < ink.base+.08*ink.h or box.width < .72*ink.rect.height):
             continue
         spans.append((*m.span(), m[0], box, origin))
+    for start, stop, raw, box in ink.scripted():
+        spans = [s for s in spans if s[1] <= start or s[0] >= stop]
+        spans.append((start, stop, raw, box, "script_geometry"))
+    for start, stop, raw, box in ink.accented():
+        spans = [s for s in spans if s[1] <= start or s[0] >= stop]
+        spans.append((start, stop, raw, box, "accent_geometry"))
+    for idx, marker, box in ink.omitted():
+        spans.append((idx, idx, marker, box, "omitted_glyph"))
     for hit in hits:
         # A detector may join several operands. Never take a free-form OCR
         # substring just because a prediction intersects a neighbouring word.
@@ -575,7 +931,7 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
                 found = ink.locate(*m.span(), hit)
                 if found:
                     spans.append((*m.span(), m[0], found[0], "mfd"))
-    if caption:
+    if caption and not ink._aligned():
         for idx, marker, box in ink.missing_markers():
             if not any(a < idx < b for a, b, *_ in spans):
                 spans.append((idx, idx, marker, box, "legend_geometry"))

@@ -1,0 +1,216 @@
+"""OCR 漏字与下标拉平：按原图墨迹补回，不猜测、不误伤正常文字。"""
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+import pymupdf as fitz
+import pytest
+
+from linguafloat.document_scan_perception import LocalOnnxPerception
+
+FONT = "tiro"
+
+
+@pytest.fixture
+def page():
+    with fitz.open() as doc:
+        yield doc.new_page(width=600, height=800)
+
+
+def draw(page, pieces, y=120, x=50):
+    """依次画出文字或图形；("draw", 函数) 画图形，("sub", 文字) 画下标。"""
+    for piece in pieces:
+        if isinstance(piece, str):
+            page.insert_text((x, y), piece, fontname=FONT, fontsize=11)
+            x += fitz.get_text_length(piece, FONT, 11)
+        elif piece[0] == "sub":
+            page.insert_text((x+.4, y+2.2), piece[1], fontname=FONT, fontsize=7.5)
+            x += fitz.get_text_length(piece[1], FONT, 7.5)+.8
+        else:
+            piece[1](page, x, y)
+            x += 6
+    return x
+
+
+def square(page, x, y):
+    page.draw_rect((x, y-6, x+5.5, y-.5), color=(0, 0, 0), width=.6)
+
+
+def diamond(page, x, y):
+    page.draw_polyline([(x+3, y-7), (x+5.5, y-3), (x+3, y+1), (x+.5, y-3), (x+3, y-7)], color=(0, 0, 0), width=.6)
+
+
+def disc(page, x, y):
+    page.draw_circle((x+3, y-3), 2.8, color=(0, 0, 0), fill=(0, 0, 0))
+
+
+def read(page, text, right, y=120):
+    ir = LocalOnnxPerception().extract_page(
+        page, [dict(text=text, box=(50, y-9, right, y+3), confidence=.99)], [])
+    block, = ir.blocks
+    return block
+
+
+@pytest.mark.parametrize("glyph,mark", [(square, "□"), (diamond, "\N{REPLACEMENT CHARACTER}"), (disc, "●")])
+def test_glyph_missing_before_comma_is_cropped_whatever_its_shape(page, glyph, mark):
+    right = draw(page, ["measured values; ", ("draw", glyph), ", results of the second experiment"])
+    block = read(page, "measured values; , results of the second experiment", right)
+    assert block.source_text == "measured values; [MATH_001], results of the second experiment"
+    crop, = block.inline_maths
+    assert crop.raw_ocr == mark
+    assert 4 < crop.width_pt < 7.5 and 4 < crop.height_pt < 9.5
+
+
+def test_glyph_missing_at_line_start(page):
+    right = draw(page, [("draw", square), ", experimental values at room temperature"])
+    block = read(page, ", experimental values at room temperature", right)
+    assert block.source_text.startswith("[MATH_001], experimental")
+    assert block.inline_maths[0].box[0] < 51
+
+
+def test_symbol_missing_inside_prose_leaves_double_space(page):
+    right = draw(page, ["with the nesting vector ", ("draw", diamond), " having approximately equal length"])
+    block = read(page, "with the nesting vector  having approximately equal length", right)
+    assert "vector [MATH_001] having" in block.source_text
+
+
+def test_letter_before_missing_circle_is_not_taken_as_the_circle(page):
+    right = draw(page, ["at length 2.881 A; ", ("draw", square), ", results of shock measurements"])
+    block = read(page, "at length 2.881 A; , results of shock measurements", right)
+    crop, = block.inline_maths
+    # 裁到的必须是分号之后的符号，不能是前面的字母 A。
+    assert crop.box[0] > 50+fitz.get_text_length("at length 2.881 A; ", FONT, 11)-1.5
+
+
+@pytest.mark.parametrize("text", [
+    "values of the first , second and third experiment",
+    "values of the first  second and third experiment",
+])
+def test_spurious_space_without_ink_adds_nothing(page, text):
+    right = draw(page, [" ".join(text.split()).replace(" ,", ",")])
+    block = read(page, text, right)
+    assert not block.inline_maths and "MATH" not in block.source_text
+
+
+@pytest.mark.parametrize("ink, ocr, where", [
+    (["in the soft mode (", ("draw", square), ") of the sample"], "in the soft mode () of the sample", "([MATH_001])"),
+    (["in the soft mode (", ("draw", disc), " and dashed curve)"], "in the soft mode ( and dashed curve)",
+     "[MATH_001] and"),
+    (["with the experimental points ", ("draw", disc), ". Expansivity data"],
+     "with the experimental points . Expansivity data", "points [MATH_001]."),
+])
+def test_marker_missing_inside_parentheses_or_before_period(page, ink, ocr, where):
+    block = read(page, ocr, draw(page, ink))
+    assert len(block.inline_maths) == 1 and where in block.source_text
+
+
+@pytest.mark.parametrize("text", [
+    "at the temperature ( TN) of the sample",
+    "of the attenuation ( > 40 dB) in the sample",
+    "with the experimental points . Expansivity data",
+    "for the function f() of the sample",
+])
+def test_parenthesis_or_period_without_missing_ink_adds_no_marker(page, text):
+    printed = text.replace("( ", "(").replace(" .", ".")
+    block = read(page, text, draw(page, [printed]))
+    assert "omitted_glyph" not in block.evidence.get("math_sources", ())
+
+
+def test_flattened_subscript_becomes_original_crop(page):
+    right = draw(page, ["at the calculated S", ("sub", "calc"), " = 2.633 Au in zero pressure"])
+    block = read(page, "at the calculated Scale = 2.633 Au in zero pressure", right)
+    assert "Scale" not in block.source_text and "2.633" in block.source_text
+    crop = next(m for m in block.inline_maths if m.raw_ocr == "Scale")
+    expected = fitz.get_text_length("S", FONT, 11)+fitz.get_text_length("calc", FONT, 7.5)
+    # 最后的 c 也要在裁片里。
+    assert crop.width_pt > expected-1.5
+
+
+@pytest.mark.parametrize("word", ["Scale", "Early", "by", "gyp"])
+def test_ordinary_words_before_equals_stay_text(page, word):
+    text = f"the printed value of {word} = 2.633 in our data"
+    block = read(page, text, draw(page, [text]))
+    assert word in block.source_text
+
+
+def test_previous_line_ink_does_not_enter_formula(page):
+    draw(page, ["where S", ("sub", "exp"), " is"], y=109, x=22)
+    right = draw(page, ["a = 2.881 in the lattice"], y=120)
+    block = read(page, "a = 2.881 in the lattice", right)
+    assert block.inline_maths[0].box[1] > 111
+
+
+def test_accent_dropped_by_ocr_is_kept_in_original_crop(page):
+    right = draw(page, ["the correct Q in this printed sample"])
+    x = 50+fitz.get_text_length("the correct ", FONT, 11)
+    page.draw_line((x+2, 111.2), (x+6.5, 111.2), width=.8)
+    block = read(page, "the correct Q in this printed sample", right)
+    crop, = block.inline_maths
+    assert crop.raw_ocr == "Q" and crop.box[1] < 111.5
+
+
+def test_plain_capital_letter_stays_text(page):
+    text = "the correct Q in this printed sample"
+    assert read(page, text, draw(page, [text])).source_text == text
+
+
+@pytest.mark.parametrize("sign", ["×", "±"])
+def test_operator_crop_is_never_a_neighbouring_digit(page, sign):
+    text = f"values near 1.45{sign}0.45 were found in the sample"
+    block = read(page, text, draw(page, [text]))
+    start = 50+fitz.get_text_length("values near 1.45", FONT, 11)
+    for crop in block.inline_maths:
+        assert start-.5 < (crop.box[0]+crop.box[2])/2 < start+fitz.get_text_length(sign, FONT, 11)+.5
+    assert "1.45" in block.source_text and "0.45" in block.source_text
+
+
+@pytest.mark.parametrize("formula", ["a = 2.884", "T = 311", "E = 79.8"])
+def test_formula_crop_keeps_every_digit(page, formula):
+    text = f"with the measured value {formula} in the sample"
+    block = read(page, text, draw(page, [text]))
+    if not block.inline_maths:
+        assert formula in block.source_text
+        return
+    crop, = block.inline_maths
+    assert crop.width_pt == pytest.approx(fitz.get_text_length(formula, FONT, 11), abs=1.5)
+
+
+def test_number_is_not_cut_at_decimal_point(page):
+    text = "with the moment µ=0.59µB in the sample"
+    block = read(page, text, draw(page, [text]))
+    assert "0.59" in block.source_text
+
+
+def test_section_sign_with_number_stays_text(page):
+    text = "See § 3.2 for the printed samples"
+    assert read(page, text, draw(page, ["See § 3.2 for the printed samples"])).source_text == text
+
+
+PDF = Path("D:/翻译测试资料/bug/Spin-density-wave antiferromagnetism in chromium(2).pdf")
+DB = Path("D:/翻译测试资料/bug_v0361_b3_full75_2col/Spin-density-wave_Cr/store.sqlite3")
+
+
+@pytest.mark.skipif(not (PDF.is_file() and DB.is_file()), reason="本机没有私有离线语料")
+def test_real_scan_recovers_glyphs_across_pages():
+    digest = hashlib.sha256(PDF.read_bytes()).hexdigest()
+    expected = {7: 7, 13: 4, 17: 1, 21: 2, 27: 1, 30: 1, 33: 1, 38: 7, 44: 2,
+                61: 2, 51: 3, 53: 1, 59: 1, 60: 1}
+    db = sqlite3.connect(DB.as_uri()+"?mode=ro&immutable=1", uri=True)
+    try:
+        with fitz.open(PDF) as doc:
+            for number, total in expected.items():
+                row = db.execute("SELECT value FROM cache WHERE key LIKE ? ORDER BY key DESC",
+                                 (f"strict-scan-input-v2:{digest}:{number-1}:%",)).fetchone()
+                data = json.loads(row[0])
+                ir = LocalOnnxPerception().extract_page(doc[number-1], data["lines"], data["areas"],
+                                                        page_number=number-1)
+                origins = [o for b in ir.blocks for o in b.evidence.get("math_sources", ())]
+                assert origins.count("omitted_glyph") == total, number
+                if number == 44:
+                    caption, = [b for b in ir.blocks if b.kind == "caption"]
+                    assert "Scale" not in caption.source_text and "B. [MATH" in caption.source_text
+                    lattice, = [m for m in caption.inline_maths if "2.881" in m.raw_ocr]
+                    assert lattice.box[1] > 403
+    finally:
+        db.close()

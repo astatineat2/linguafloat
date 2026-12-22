@@ -140,7 +140,8 @@ def _verify(block, data):
         return "legend_mismatch"
     original, candidate = _compact(source), _compact(text)
     for raw in { _compact(c.raw_ocr) for c in block.inline_maths }:
-        if raw and candidate.count(raw) < original.count(raw):
+        # § 是已知的误认字形，视觉模型把它改正为真实内容时不算丢失。
+        if raw and raw != "§" and candidate.count(raw) < original.count(raw):
             return "formula_missing"
     comparable = _compact(_BROKEN_FRAGMENT.sub("", source))
     if SequenceMatcher(None, comparable.casefold(), candidate.casefold(), autojunk=False).ratio() < .55:
