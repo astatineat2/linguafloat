@@ -3,44 +3,18 @@ from collections import Counter
 from difflib import SequenceMatcher
 import re
 
-
-def canonical(s):
-    return ' '.join(s.replace('℃', '°C').split())
-
-
-_LINKAGE = re.compile(r'[αβ]\s*[-‐‑–]\s*[1-9]\s*[,，]\s*[1-9](?!\d)')
-_LENGTH = r'(?<![\d.])\d+(?:\.\d+)?\s*(?:mm|cm|[μµ]m|nm|m)(?![A-Za-z])'
-_DIMENSION = re.compile(_LENGTH + r'\s*×\s*' + _LENGTH)
-_MICRON = re.compile(r'(?<![\d.])\d+(?:\.\d+)?\s*[μµ]m(?![A-Za-z])')
+from .document_scan_validation import (
+    INLINE_NOTATION_PATTERNS, canonical, linkage_signature, validate_block, validate_inline_notation,
+)
 
 
 def inline_notation_prose(text):
     from linguafloat.document_scan_layout import risky_math
     rest=text
-    for pattern in (_LINKAGE, _DIMENSION, _MICRON):
+    for pattern in INLINE_NOTATION_PATTERNS:
         rest=pattern.sub(' ',rest)
     return (rest != text and len(re.findall(r'\b[A-Za-z]{3,}\b', rest)) >= 3
             and not risky_math(rest) and not re.search(r'[{}<>∝≈∞⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]', rest))
-
-
-def linkage_signature(text):
-    text = text.translate(str.maketrans('‐‑–，', '---,'))
-    return (Counter(re.sub(r'\s+', '', m) for m in _LINKAGE.findall(text)),
-            Counter(re.findall(r'(?<![A-Za-z])([DL])\s*-(?=\s*[A-Za-z\u3400-\u9fff])', text)))
-
-
-def validate_inline_notation(source, target):
-    from linguafloat.document_core import DocumentError
-    from linguafloat.document_scan_layout import validate_scan_values
-    if canonical(source).casefold() == canonical(target).casefold():
-        raise DocumentError('扫描正文以原文返回，未作为译文接受')
-    validate_scan_values(source,target)
-    if linkage_signature(source) != linkage_signature(target):
-        raise DocumentError('译文中的连接位点或 D/L 构型与扫描原行不一致')
-    def measures(pattern,text):
-        return Counter(re.sub(r'\s+', '', m.replace('µ','μ')) for m in pattern.findall(text))
-    if any(measures(p,source)!=measures(p,target) for p in (_DIMENSION,_MICRON)):
-        raise DocumentError('扫描原文与译文的尺寸或单位不同')
 
 
 def hidden_row(page, box):
@@ -109,19 +83,6 @@ def choose_row(observations, hidden):
     eligible.sort(reverse=True)
     if not eligible or len(eligible)>1 and eligible[0][:2]==eligible[1][:2]: return None
     return eligible[0][2]
-
-
-def validate_block(source, target):
-    from linguafloat.document_core import DocumentError
-    from linguafloat.document_scan_layout import validate_scan_values
-    validate_scan_values(source,target)
-    def signature(s):
-        s=canonical(s).translate(str.maketrans('（）％','()%'))
-        return (Counter(re.findall(r'(?<![A-Za-z])[A-Z][A-Z][A-Za-z\d]*(?![A-Za-z])',s)),
-                Counter(re.findall(r'(?:[A-Z]\s*\(\s*)?\d+(?:\.\d+)?\s*±\s*\d+(?:\.\d+)?',s.replace(' ',''))),
-                Counter(re.findall(r'[⁰¹²³⁴⁵⁶⁷⁸⁹]+[A-Za-z]+|°C|×',s)))
-    if signature(source)!=signature(target):
-        raise DocumentError('扫描段落的科学标识、量纲或误差对应关系发生变化，未回填')
 
 
 def owned_holds(box, regions):

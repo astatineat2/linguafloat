@@ -6,7 +6,7 @@ input image's pixels (one unit per call). All public IR geometry is in points.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import count
 import re
 from statistics import mean, median
@@ -595,6 +595,67 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     return "".join(out) + text[pos:]
 
 
+def _rotated_table_areas(areas, lines):
+    """Short numeric cells can have horizontal OCR flags even in a vertical table."""
+    rotated = set()
+    anchors = [fitz.Rect(line["box"]) for line in lines if not line.get("horizontal", True)]
+    for area in areas:
+        if area["label"] != "table_footnote":
+            continue
+        box = fitz.Rect(area["box"])
+        if box.height < 4 * box.width:
+            continue
+        if sum(_covers(box, anchor) for anchor in anchors) >= 2:
+            rotated.add(tuple(area["box"]))
+    return rotated
+
+
+def _coalesce_non_horizontal_blocks(page, blocks: list[ScanBlock], columns: Sequence[BBox]) -> list[ScanBlock]:
+    """Join connected same-column crops only if the entire rectangle is unoccupied."""
+    pending = {index for index, block in enumerate(blocks)
+               if block.preserved and block.evidence.get("preservation_reason") == "non_horizontal"}
+    if len(pending) < 2:
+        return blocks
+    boxes = [fitz.Rect(block.box) for block in blocks]
+    merged = {}
+    removed = set()
+    while pending:
+        first = min(pending)
+        column = blocks[first].column_index
+        width = fitz.Rect(columns[column]).width if 0 <= column < len(columns) else page.rect.width
+        gap = max(16., min(24., width * .07))
+        cluster = {first}
+        pending.remove(first)
+        frontier = [first]
+        while frontier:
+            near = boxes[frontier.pop()] + (-gap, -gap, gap, gap)
+            neighbours = {index for index in pending if blocks[index].column_index == column
+                          and near.intersects(boxes[index])}
+            pending.difference_update(neighbours)
+            cluster.update(neighbours)
+            frontier.extend(neighbours)
+        if len(cluster) < 2:
+            continue
+        bounds = _union(boxes[index] for index in cluster)
+        overlaps = (bounds & box for index, box in enumerate(boxes) if index not in cluster)
+        if any(overlap.width > 2 and overlap.height > 2 for overlap in overlaps):
+            continue
+        members = [blocks[index] for index in sorted(cluster)]
+        ocr_boxes = [box for block in members for box in block.evidence.get("ocr_boxes", ())]
+        evidence = dict(preservation_reason="non_horizontal", crop_source="native_crop",
+                        coalesced_count=len(members), ocr_boxes=ocr_boxes, ocr_line_count=len(ocr_boxes))
+        merged[first] = ScanBlock(
+            blocks[first].id, blocks[first].page_number, column, first, "table_plate", tuple(bounds),
+            "\n".join(block.source_text for block in members), preserved=True, evidence=evidence,
+            crop_png=render_opaque_crop(page, tuple(bounds), pad_pt=0))
+        removed.update(cluster - {first})
+    if not merged:
+        return blocks
+    kept = (merged.get(index, block) for index, block in enumerate(blocks) if index not in removed)
+    return [replace(block, reading_order=order, id=f"P{block.page_number+1}-B{order+1:02d}")
+            for order, block in enumerate(kept)]
+
+
 class LocalOnnxPerception:
     """Consume local ONNX outputs without loading models or opening a translation job."""
 
@@ -605,6 +666,7 @@ class LocalOnnxPerception:
         items = _classify(page, lines, doclayout_areas, [fitz.Rect(r) for r in reference_boxes])
         columns = _columns(items, page.rect)
         groups = _paragraphs(_toc(list(_ordered(items))))
+        rotated_tables = _rotated_table_areas(doclayout_areas, lines)
         detections = _detect(page, mfd_detector, lines)
         blocks = []
         unresolved = []
@@ -612,8 +674,12 @@ class LocalOnnxPerception:
         for order, item in enumerate(groups):
             label = item.area.get("label", "")
             plate = item.kind in _PLATES.values()
-            vertical = any(not l.get("horizontal", True) or
-                           fitz.Rect(l["box"]).height > 3*fitz.Rect(l["box"]).width for l in item.lines)
+            line_boxes = [fitz.Rect(line["box"]) for line in item.lines]
+            vertical = any(not line.get("horizontal", True) or box.height > 3 * box.width
+                           for line, box in zip(item.lines, line_boxes))
+            if (item.kind == "footnote" and label == "table_footnote" and tuple(item.area["box"]) in rotated_tables
+                    and all(box.width <= 1.2 * box.height for box in line_boxes)):
+                vertical = True
             preserve = vertical or plate or item.kind in ("header_footer", "reference_block")
             origins, maths, processed = [], [], []
             missing = []
@@ -638,7 +704,7 @@ class LocalOnnxPerception:
                 evidence["crop_source"] = "native_crop"
             if vertical:
                 evidence["preservation_reason"] = "non_horizontal"
-            sizes = [min(r.height, r.width) for r in (fitz.Rect(l["box"]) for l in item.lines)]
+            sizes = [min(box.height, box.width) for box in line_boxes]
             size = median(sizes)*.88 if sizes else 9.5
             blocks.append(ScanBlock(
                 f"P{page_number+1}-B{order+1:02d}", page_number, item.col, order,
@@ -646,6 +712,7 @@ class LocalOnnxPerception:
                 crop_png=render_opaque_crop(page, tuple(item.box), pad_pt=0) if plate else b"",
                 font_size_pt=size, toc_page_num=item.number, toc_indent_level=item.level,
                 preserved=preserve, evidence=evidence))
+        blocks = _coalesce_non_horizontal_blocks(page, blocks, columns)
         kinds = {b.kind for b in blocks} - {"header_footer"}
         return ScanPageIR(page_number, page.rect.width, page.rect.height, columns, blocks,
                           kinds == {"reference_block"},

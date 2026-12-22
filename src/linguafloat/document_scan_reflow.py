@@ -1,8 +1,6 @@
 """Translate the scan IR and flow it into independent, paper-sized reading panels."""
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import copy
 from dataclasses import dataclass, replace
@@ -18,35 +16,16 @@ from .document_fonts import FontPolicyError
 from .document_graphic_layout import GraphicFontMetrics
 from .document_graphics import graphic_font_resolver
 from .document_scan_ir import InlineMathCrop, ScanBlock, ScanPageIR, render_opaque_crop
-from .document_scan_layout import _describe_numeric_mismatch, _normalize_scan_glyphs, validate_scan_values
+from .document_scan_validation import (
+    MATH_TOKEN_RE, normalize_scan_glyphs, validate_math_placeholders_text as validate_math_placeholders,
+    validate_scan_translation as _validate_translation, validate_scan_values,
+)
 
 
-_MATH_TOKEN_RE = re.compile(r"\[MATH_\d{3,}\]")
-_BROKEN_MATH = re.compile(
-    r"(?:[\[［【]\s*math(?=[\s_＿\d\-\]］】])\s*[_＿\- ]?\s*|math[_＿])[\w.]*[\]］】]?", re.I | re.ASCII)
-_PLATES = {"figure", "table", "display_equation"}
+_PLATES = {"figure", "table", "table_plate", "display_equation"}
 _PROTECTED = _PLATES | {"reference_block", "header_footer"}
 _NUMBER = re.compile(
     r"(?:\d+(?:\.\d+)?|(?=[MDCLXVI])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))", re.I)
-_ROMAN_CAPTION = re.compile(r"^\s*(?:fig(?:ure)?\.?|table)\s+([IVXLCDM]+)\b", re.I)
-
-
-def validate_math_placeholders(source_text: str, translated_text: str,
-                               inline_maths: Sequence[InlineMathCrop]) -> tuple[bool, str]:
-    """IDs may move, but every occurrence must still have exactly one source crop."""
-    expected = Counter(_MATH_TOKEN_RE.findall(source_text))
-    registered = Counter(m.id for m in inline_maths)
-    actual = Counter(_MATH_TOKEN_RE.findall(translated_text))
-    errors = []
-    for label, diff in (("原文未注册", expected - registered), ("原文缺失", registered - expected),
-                        ("译文缺失", expected - actual), ("译文多出或重复", actual - expected)):
-        if diff:
-            errors.append(label + " " + "、".join(diff.elements()))
-    for label, text in (("原文", source_text), ("译文", translated_text)):
-        broken = _BROKEN_MATH.findall(_MATH_TOKEN_RE.sub(" ", text))
-        if broken:
-            errors.append(label + "占位符格式错误 " + "、".join(broken))
-    return not errors, "；".join(errors)
 
 
 class _Rejected(DocumentError):
@@ -54,24 +33,10 @@ class _Rejected(DocumentError):
 
 
 def _validate(block, value):
-    if not isinstance(value, str) or not value.strip():
-        raise _Rejected("译文为空，请完整翻译。")
-    ok, diff = validate_math_placeholders(block.source_text, value, block.inline_maths)
-    if not ok:
-        raise _Rejected(f"公式占位符校验失败，{diff}。仅使用原有标记，每个按原文次数保留。")
-    # IDs are opaque. In particular, 001 must never count as a measurement of 1.
-    before = _MATH_TOKEN_RE.sub(" ", block.source_text)
-    after = _MATH_TOKEN_RE.sub(" ", value)
-    try:
-        review = validate_scan_values(before, after)
-    except DocumentError as exc:
-        detail = _describe_numeric_mismatch(before, after) or str(exc)
-        raise _Rejected(f"数值校验失败，{detail}。请逐项保留数值、单位、界限及对应对象。") from exc
-    # Roman caption numbers are invisible to the decimal quantity checker.
-    if block.kind == "caption" and (match := _ROMAN_CAPTION.match(before)):
-        if not re.search(rf"(?<![A-Za-z]){match[1]}(?![A-Za-z])", after, re.I):
-            raise _Rejected(f"请保留图表编号 {match[1]}。")
-    return review
+    valid, detail = _validate_translation(block, value)
+    if not valid:
+        raise _Rejected(detail)
+    return detail
 
 
 def _translate_block(block, translator):
@@ -217,7 +182,7 @@ class _Font:
                 warnings.append(f"改用内置字体排版本段，{exc}")
                 self.resolver = None
         if self.resolver is None:
-            text = _normalize_scan_glyphs(text, builtin)
+            text = normalize_scan_glyphs(text, builtin)
             for char in sorted(set(text)):
                 if not char.isspace() and not builtin.has_glyph(ord(char), fallback=True):
                     code = f"U+{ord(char):04X}"
@@ -249,7 +214,7 @@ class _Font:
 
 
 # Keep a decimal, exponent, identifier or hyphenated word together whenever it fits.
-_TOKENS = re.compile(_MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_]+(?:[.,'/+-][A-Za-z0-9_]+)*|.")
+_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_]+(?:[.,'/+-][A-Za-z0-9_]+)*|.")
 
 
 @dataclass
