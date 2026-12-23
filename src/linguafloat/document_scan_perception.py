@@ -377,6 +377,14 @@ _SCRIPTED = re.compile(r"(?<!\S)(?:([A-Za-z][A-Za-z0-9]{1,4})(?=\s*=)"
 # 单独成词的大写字母，上方可能有被漏掉的波浪线或横线。
 _LETTER = re.compile(r"(?<!\S)([A-Z])(?=[.,;:)]*(?:\s|$)|\s*=)")
 _UNKNOWN_GLYPH = "\N{REPLACEMENT CHARACTER}"
+# 可能被 OCR 拉平的指数：10 的幂、单位的负指数、右括号后的指数；是否真是指数只看墨迹是否抬高。
+_EXPONENT = re.compile(
+    r"(?<![\d.])10\s?(?P<power>[-−–]?\s?\d{1,2})(?!\d|\.\d)"
+    r"|(?<=[A-Za-z])(?P<unit>[-−–]\d)(?![\dA-Za-z]|\.\d)"
+    r"|(?<=[)\]|〉>])(?P<group>\d{1,2}(?:/\d)?)(?!\d|\.\d)")
+# 负号留在基线、数字已是上标（10−⁶）：不看墨迹也能确定负号属于指数。
+_SPLIT_MINUS = re.compile(r"(?<=[A-Za-z0-9])[-−–](?=[⁰¹²³⁴⁵⁶⁷⁸⁹])")
+_SUPERSCRIPT = str.maketrans("0123456789-−–", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻", " ")
 
 
 def _word_spans(line):
@@ -857,6 +865,49 @@ class _Ink:
                             and p[3]-p[1] < .85*(first[3]-first[1]) for p in rest)):
                 yield *m.span(), m[0], self.bounds(self._with_accents(parts))
 
+    def exponents(self):
+        """返回原图上确实抬高的指数：(起, 止, 原文字, 墨迹)；个数或位数对不上就不改。"""
+        found = list(_EXPONENT.finditer(self.text))
+        if not found:
+            return
+        for start, stop, parts in self._aligned() or [(0, len(self.text), self.parts)]:
+            wanted = [m for m in found if start <= m.start(m.lastgroup) < stop]
+            if not wanted:
+                continue
+            raised, last, tall = [], None, 0
+            parts = sorted(p for p in parts if self._on_line(p))
+            for i, p in enumerate(parts):
+                height = p[3]-p[1]
+                if height <= .24*self.h:
+                    continue  # 负号、标点和字母上的点
+                tall += 1
+                if p[3] >= self.base-.1*self.h or height >= .52*self.h or p[2]-p[0] > .6*self.h:
+                    last = None
+                    continue
+                if last is None:
+                    before = parts[i-1] if i else None
+                    bracket = before is not None and before[3]-before[1] > .5*self.h and (
+                        before[2]-before[0] < .3*self.h)
+                    raised.append((bracket, []))
+                raised[-1][1].append(p)
+                last = p
+            if sum(len(ps) for _, ps in raised) > .5*tall:
+                continue  # 基线估计不可靠
+            # OCR 已经读对的上标也占一段墨迹，参与计数但不用改。
+            known = [m for m in re.finditer(r"[⁰¹²³⁴-⁹]+", self.text) if start <= m.start() < stop]
+            for grouped in (True, False):
+                targets = [(m.start(m.lastgroup), m.end(m.lastgroup), m[m.lastgroup]) for m in wanted
+                           if (m.lastgroup == "group") == grouped]
+                if not targets:
+                    continue
+                targets += [(m.start(), m.end(), "") for m in known
+                            if (self.text[m.start()-1:m.start()] in tuple(")]|〉>")) == grouped]
+                targets.sort()
+                runs = [ps for bracket, ps in raised if bracket == grouped]
+                sizes = [len(re.sub(r"[^\d/]", "", raw)) or b-a for a, b, raw in targets]
+                if sizes == [len(ps) for ps in runs]:
+                    yield from ((a, b, raw, ps) for (a, b, raw), ps in zip(targets, runs) if raw)
+
     def missing_markers(self):
         # OCR may leave only the comma after a legend marker. Require both an
         # anomalous punctuation gap and an isolated, circular ink component.
@@ -896,7 +947,8 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     hits = [r for r in detections if _covers(fitz.Rect(line["box"]), r)]
     matches = list(_EXPR.finditer(text))
     if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
-            and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)):
+            and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)
+            and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)):
         return text
     ink = _Ink(page, line)
     spans = []
@@ -935,9 +987,23 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
         for idx, marker, box in ink.missing_markers():
             if not any(a < idx < b for a, b, *_ in spans):
                 spans.append((idx, idx, marker, box, "legend_geometry"))
+    # 整数指数写成上标文字，可复制也能参与数值校验；分数指数没有对应字符，裁原图。
+    scripts = [(m.start(), m.end(), "⁻") for m in _SPLIT_MINUS.finditer(text)]
+    for start, stop, raw, parts in ink.exponents():
+        if "/" in raw:
+            if not any(a < stop and b > start for a, b, *_ in spans):
+                spans.append((start, stop, raw, ink.bounds(parts), "exponent_geometry"))
+        else:
+            scripts.append((start, stop, raw.translate(_SUPERSCRIPT)))
+    spans += [(a, b, raised, None, "") for a, b, raised in scripts
+              if not any(s[0] < b and s[1] > a for s in spans)]
     out, pos = [], 0
     for start, stop, raw, box, origin in sorted(spans, key=lambda s: (s[0], s[1])):
         if start < pos:
+            continue
+        if box is None:
+            out.extend((text[pos:start], raw))
+            pos = stop
             continue
         png, w, h = render_transparent_crop(page, tuple(box), pad_pt=.24)
         baseline = (ink.base+ink.y)/_SCALE
@@ -964,6 +1030,16 @@ def _rotated_table_areas(areas, lines):
         if sum(_covers(box, anchor) for anchor in anchors) >= 2:
             rotated.add(tuple(area["box"]))
     return rotated
+
+
+def _is_vertical(lines, boxes):
+    """整块是否竖排。OCR 常把句尾短行误标为非水平，不能因此保留整段英文、漏掉翻译。"""
+    if any(box.height > 3*box.width for box in boxes):
+        return True
+    upright = [line.get("horizontal", True) for line in lines]
+    if any(ok and box.width > 3*box.height for ok, box in zip(upright, boxes)):
+        return False
+    return any(not ok and box.width < 1.5*box.height for ok, box in zip(upright, boxes))
 
 
 def _coalesce_non_horizontal_blocks(page, blocks: list[ScanBlock], columns: Sequence[BBox]) -> list[ScanBlock]:
@@ -1031,8 +1107,7 @@ class LocalOnnxPerception:
             label = item.area.get("label", "")
             plate = item.kind in _PLATES.values()
             line_boxes = [fitz.Rect(line["box"]) for line in item.lines]
-            vertical = any(not line.get("horizontal", True) or box.height > 3 * box.width
-                           for line, box in zip(item.lines, line_boxes))
+            vertical = _is_vertical(item.lines, line_boxes)
             if (item.kind == "footnote" and label == "table_footnote" and tuple(item.area["box"]) in rotated_tables
                     and all(box.width <= 1.2 * box.height for box in line_boxes)):
                 vertical = True

@@ -27,6 +27,10 @@ def draw(page, pieces, y=120, x=50):
         elif piece[0] == "sub":
             page.insert_text((x+.4, y+2.2), piece[1], fontname=FONT, fontsize=7.5)
             x += fitz.get_text_length(piece[1], FONT, 7.5)+.8
+        elif piece[0] == "sup":
+            page.insert_font(fontname="sym", fontfile="C:/Windows/Fonts/times.ttf")
+            page.insert_text((x+.3, y-4), piece[1], fontname="sym", fontsize=7.5)
+            x += fitz.Font(fontfile="C:/Windows/Fonts/times.ttf").text_length(piece[1], 7.5)+.6
         else:
             piece[1](page, x, y)
             x += 6
@@ -117,6 +121,43 @@ def test_parenthesis_or_period_without_missing_ink_adds_no_marker(page, text):
     assert "omitted_glyph" not in block.evidence.get("math_sources", ())
 
 
+@pytest.mark.parametrize("ink, ocr, expected", [
+    (["value of 1.15 at 10", ("sup", "5"), " in the sample"], "value of 1.15 at 105 in the sample", "10⁵ in"),
+    (["value of 1.15 at 10", ("sup", "−14"), " in the sample"], "value of 1.15 at 10−14 in the sample", "10⁻¹⁴ in"),
+    (["near 40 J mol", ("sup", "−1"), "K", ("sup", "−2"), ", in the sample"],
+     "near 40 J mol−¹K−2, in the sample", "mol⁻¹K⁻², in"),
+    (["a stress of 4 Nm", ("sup", "−2"), " in the sample"], "a stress of 4 Nm−2 in the sample", "Nm⁻² in"),
+])
+def test_flattened_exponent_becomes_superscript_text(page, ink, ocr, expected):
+    block = read(page, ocr, draw(page, ink))
+    assert expected in block.source_text and not block.inline_maths
+
+
+def test_flattened_fraction_exponent_becomes_original_crop(page):
+    right = draw(page, ["varies as (Ta-Tb)", ("sup", "1/2"), " in the sample"])
+    block = read(page, "varies as (Ta-Tb)1/2 in the sample", right)
+    assert "(Ta-Tb)[MATH_001] in" in block.source_text
+
+
+@pytest.mark.parametrize("text", [
+    "peak at the (100) position in the sample",
+    "between 10-15 K and 105 K in the sample",
+    "grown on Au(100), and sample A-6 in series",
+])
+def test_ordinary_numbers_are_never_raised(page, text):
+    assert read(page, text, draw(page, [text])).source_text == text
+
+
+def test_scan_font_keeps_superscripts_it_can_draw_with_fallback():
+    from linguafloat.document_scan_reflow import _Font
+    font = _Font(fitz.Font("china-s"), None, "速度为 10⁻⁵ m，S₃", [])
+    assert font.text == "速度为 10⁻⁵ m，S₃"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        font.draw(page, 40, 60, font.text, 10, (0, 0, 0))
+        assert "10⁻⁵" in page.get_text() and "S₃" in page.get_text()
+
+
 def test_flattened_subscript_becomes_original_crop(page):
     right = draw(page, ["at the calculated S", ("sub", "calc"), " = 2.633 Au in zero pressure"])
     block = read(page, "at the calculated Scale = 2.633 Au in zero pressure", right)
@@ -185,6 +226,19 @@ def test_number_is_not_cut_at_decimal_point(page):
 def test_section_sign_with_number_stays_text(page):
     text = "See § 3.2 for the printed samples"
     assert read(page, text, draw(page, ["See § 3.2 for the printed samples"])).source_text == text
+
+
+def test_short_line_misread_as_vertical_does_not_hide_paragraph(page):
+    lines = [dict(text="Density of states of chromium after Laurent et al.,", box=(50, 111, 290, 123), confidence=.99),
+             dict(text="1981).", box=(50, 124, 78, 136), confidence=.99, horizontal=False)]
+    block, = LocalOnnxPerception().extract_page(page, lines, []).blocks
+    assert not block.preserved and "1981)" in block.source_text
+
+
+def test_real_vertical_text_is_still_preserved(page):
+    lines = [dict(text="Table of values", box=(50, 111, 62, 220), confidence=.99, horizontal=False)]
+    block, = LocalOnnxPerception().extract_page(page, lines, []).blocks
+    assert block.preserved
 
 
 PDF = Path("D:/翻译测试资料/bug/Spin-density-wave antiferromagnetism in chromium(2).pdf")

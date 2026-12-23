@@ -30,8 +30,11 @@ _SCAN_COMPAT_GLYPHS = {
 }
 
 
-def normalize_scan_glyphs(text: str, font=None, *, preserve_superscripts=False) -> str:
-    """Replace only glyphs missing from the built-in scan font with visually equivalent ones it supports."""
+def normalize_scan_glyphs(text: str, font=None, *, preserve_superscripts=False, scripts_fallback=False) -> str:
+    """Replace only glyphs missing from the built-in scan font with visually equivalent ones it supports.
+
+    scripts_fallback：调用方能用备用字体绘制时，保留上标和下标数字，不改写成 ^5 或普通数字。
+    """
     if font is None:
         import pymupdf as fitz
         font = fitz.Font("china-s")
@@ -39,6 +42,8 @@ def normalize_scan_glyphs(text: str, font=None, *, preserve_superscripts=False) 
     def _fix_sup_run(m):
         run = m[0]
         if all(font.has_glyph(ord(c)) for c in run):
+            return run
+        if scripts_fallback and all(font.has_glyph(ord(c), fallback=True) for c in run):
             return run
         rep = "^" + run.translate(_SCAN_SUPERSCRIPT_ASCII)
         if not all(font.has_glyph(ord(r)) for r in rep):
@@ -55,6 +60,8 @@ def normalize_scan_glyphs(text: str, font=None, *, preserve_superscripts=False) 
             out.append(ch)
             continue
         rep = _SCAN_COMPAT_GLYPHS.get(ch)
+        if scripts_fallback and "\u2080" <= ch <= "\u2089" and font.has_glyph(ord(ch), fallback=True):
+            rep = None
         if rep is not None and all(font.has_glyph(ord(r)) for r in rep):
             out.append(rep)
         else:

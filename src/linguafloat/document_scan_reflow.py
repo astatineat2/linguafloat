@@ -182,7 +182,7 @@ class _Font:
                 warnings.append(f"改用内置字体排版本段，{exc}")
                 self.resolver = None
         if self.resolver is None:
-            text = normalize_scan_glyphs(text, builtin)
+            text = normalize_scan_glyphs(text, builtin, scripts_fallback=True)
             for char in sorted(set(text)):
                 if not char.isspace() and not builtin.has_glyph(ord(char), fallback=True):
                     code = f"U+{ord(char):04X}"
@@ -214,7 +214,7 @@ class _Font:
 
 
 # Keep a decimal, exponent, identifier or hyphenated word together whenever it fits.
-_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_]+(?:[.,'/+-][A-Za-z0-9_]+)*|.")
+_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+(?:[.,'/+-][A-Za-z0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+)*|.")
 
 
 @dataclass
