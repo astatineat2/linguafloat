@@ -400,6 +400,11 @@ _EXPONENT = re.compile(
     r"|(?<=[)\]|〉>])(?P<group>\d{1,2}(?:/\d)?)(?!\d|\.\d)")
 # 负号留在基线、数字已是上标（10−⁶）：不看墨迹也能确定负号属于指数。
 _SPLIT_MINUS = re.compile(r"(?<=[A-Za-z0-9])[-−–](?=[⁰¹²³⁴⁵⁶⁷⁸⁹])")
+# 普通单词不检查上下标；其余的词是否带上下标只看墨迹。
+_PROSE = re.compile(r"[A-Z]?[^\W\d_A-Zα-ωΑ-Ω]{2,}(?:[-–'’][A-Za-z]*)*|\W*\w?\W*|[\d.,–-]+")
+_EDGE_MARKS = ".,;:()[]\"“”‘’'"
+# 扫描论文正文里不会出现的图形符号（q̂ 读成 ♀）。
+_PICTOGRAPH = re.compile(r"[\u2600-\u27bf]")
 _SUPERSCRIPT = str.maketrans("0123456789-−–", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻", " ")
 
 
@@ -951,7 +956,7 @@ class _Ink:
             word = self.text[start:stop]
             if "8" not in word:
                 continue
-            chars = [i for i, c in enumerate(word) if c.isalnum() or c in "()[]±"]
+            chars = [i for i, c in enumerate(word) if c.isalnum() or c in "()[]±∂/"]
             glyphs = sorted(p for p in parts if p[3]-p[1] > .35*self.h)
             if len(chars) != len(glyphs):
                 continue
@@ -1027,13 +1032,62 @@ class _Ink:
                 if len(owners) != 1:
                     continue
                 start, stop, _ = owners[0]
-            body = self.text[start:stop].rstrip(".,;:")
-            if len(body) < stop-start and len(parts) > 1:
-                last = max(parts, key=lambda p: p[0])
-                if last[2]-last[0] < .25*self.h and last[3]-last[1] < .4*self.h:
-                    # 分号、冒号由上下两块组成，一起去掉。
-                    parts = [p for p in parts if p[0] < last[0]-.1*self.h or p[3]-p[1] >= .4*self.h]
+            body, parts = self._unpunctuated(start, stop, parts)
             yield start, start+len(body), body or _UNKNOWN_GLYPH, self.bounds(self._with_accents(parts)), self.bounds(glyphs)
+
+    def _unpunctuated(self, start, stop, parts):
+        """去掉单词末尾的标点及其墨迹。"""
+        body = self.text[start:stop].rstrip(".,;:")
+        if len(body) < stop-start and len(parts) > 1:
+            last = max(parts, key=lambda p: p[0])
+            if last[2]-last[0] < .25*self.h and last[3]-last[1] < .4*self.h:
+                # 分号、冒号由上下两块组成，一起去掉。
+                parts = [p for p in parts if p[0] < last[0]-.1*self.h or p[3]-p[1] >= .4*self.h]
+        return body, parts
+
+    def flattened(self):
+        """上下标被拉平或读错的词（T_SF、5T_N、⁵³Cr）：(起, 止, 原文字, 整词范围, 各上下标范围)。"""
+        raised = {p for *_, ps in self.exponents() for p in ps}
+        words = self._aligned()
+        prose = [bool(_PROSE.fullmatch(self.text[a:b].strip(_EDGE_MARKS))) for a, b, _ in words]
+        spelled = [p and bool(re.search(r"[a-z]{2}", self.text[a:b])) for p, (a, b, _) in zip(prose, words)]
+        for i, (start, stop, parts) in enumerate(words):
+            word = self.text[start:stop]
+            if _PICTOGRAPH.search(word) and parts:
+                box = self.bounds(self._with_accents(parts))
+                yield start, stop, word, box, [box]
+                continue
+            # 与英文单词连写的不裁，否则会把该翻译的词留成原文；结尾的运算符说明后面还有内容。
+            if (prose[i] or re.search(r"(?!exp|sin|cos|tan|log|max|min)[a-z]{3,}", word)
+                    or word[-1] in "×±+−-=<>≈~"):
+                continue
+            # 整个位于基线以下的是下一行的墨迹。
+            parts = sorted(p for p in parts if p[1] < self.base)
+            if not parts:
+                continue
+            # 首字母或末尾下标可能被误归给相邻的普通单词，按紧邻的墨迹收回。
+            if i and spelled[i-1] and word[0].isalnum() and parts[0][3] < self.base-.2*self.h:
+                parts = [p for p in words[i-1][2] if -2 <= parts[0][0]-p[2] < .12*self.h]+parts
+                if parts[0][3] < self.base-.2*self.h and not word[0].isdigit():
+                    continue
+            if word[-1].isalnum() and i+1 < len(words) and spelled[i+1]:
+                end = max(p[2] for p in parts)
+                parts += [p for p in words[i+1][2] if -2 <= p[0]-end < .2*self.h
+                          and self.base-.31*self.h < p[1] < self.base and p[3] > self.base+.09*self.h][:1]
+
+            def comma(p):
+                # 小号 c、1 与逗号大小相近；文字里没有逗号时，较宽的才算下标。
+                return self._comma(p) and (p[2]-p[0] < .18*self.h or bool(re.search(r"[,;]", word)))
+            scripts = [] if re.search(r"[₀-₉]", word) else [
+                p for p in parts if p[1] > self.base-.31*self.h and p[3] > self.base+.09*self.h
+                and .24*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .12*self.h and not comma(p)]
+            if not re.search(r"[⁰¹²³⁴-⁹]", word):
+                scripts += [p for p in parts if p[3] < self.base-.2*self.h and p not in raised
+                            and .28*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .1*self.h]
+            if scripts:
+                body, parts = self._unpunctuated(start, stop, parts)
+                yield start, start+len(body), body, self.bounds(self._with_accents(parts)), [
+                    self.bounds([p]) for p in scripts]
 
     def missing_markers(self):
         # OCR may leave only the comma after a legend marker. Require both an
@@ -1076,7 +1130,8 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
             and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)
             and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)
-            and not re.search(r"[8=(↓]|(?<![a-z])[^\W\d_a-pr-z][A-Za-z0-9]?[A-Z]", text)):
+            and not re.search(r"[8=(↓]", text) and not _PICTOGRAPH.search(text)
+            and all(_PROSE.fullmatch(w.strip(_EDGE_MARKS)) for w in text.split())):
         return text
     ink = _Ink(page, line)
     spans = []
@@ -1106,6 +1161,11 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
             continue  # 已经单独裁出
         spans = [s for s in spans if s[1] <= start or s[0] >= stop]
         spans.append((start, stop, raw, box, "compound_geometry"))
+    for start, stop, raw, box, scripts in ink.flattened():
+        if all(any((s[3]+(-.5, -.5, .5, .5)).contains(b) for s in spans) for b in scripts):
+            continue  # 上下标都已在裁片里
+        spans = [s for s in spans if s[1] <= start or s[0] >= stop]
+        spans.append((start, stop, raw, box, "script_geometry"))
     for hit in hits:
         # A detector may join several operands. Never take a free-form OCR
         # substring just because a prediction intersects a neighbouring word.

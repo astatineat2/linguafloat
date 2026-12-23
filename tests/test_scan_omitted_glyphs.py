@@ -353,6 +353,40 @@ def column(page, texts):
     return lines, [dict(label="plain text", confidence=.9, box=[48, 108, 330, 126+12*len(texts)])]
 
 
+@pytest.mark.parametrize("pieces,text,raw", [
+    (["dependences up to about 5T", ("sub", "N"), " are shown here"], "dependences up to about 5T are shown here", "5T"),
+    (["sample. When H", ("sub", "c"), " is removed at some"], "sample. When He is removed at some", "He"),
+    (["the phase below T", ("sub", "SF"), " is stable"], "the phase below TsF is stable", "TsF"),
+    (["This ρ", ("sup", "1/3"), " potential has been used"], "This ρ1/3 potential has been used", "ρ1/3"),
+])
+def test_flattened_scripts_are_cropped_as_whole_words(page, pieces, text, raw):
+    page.insert_font(fontname="sym", fontfile="C:/Windows/Fonts/times.ttf")
+    if "ρ" in text:
+        font, x = fitz.Font(fontfile="C:/Windows/Fonts/times.ttf"), 50
+        for piece in pieces:
+            words, size, rise = (piece, 11, 0) if isinstance(piece, str) else (piece[1], 7.5, 4)
+            page.insert_text((x, 120-rise), words, fontname="sym", fontsize=size)
+            x += font.text_length(words, size)
+    else:
+        x = draw(page, pieces)
+    block = read(page, text, x)
+    maths = [m for m in block.inline_maths if m.raw_ocr == raw]
+    assert len(maths) == 1
+    assert block.source_text == text.replace(raw, maths[0].id)
+
+
+def test_ordinary_short_words_and_numbers_stay_text(page):
+    text = "In 1986 He showed Cr alloys by Ando, Hosoya (Fig. 7) at 311 K"
+    block = read(page, text, draw(page, [text]))
+    assert block.source_text == text and not block.inline_maths
+
+
+def test_word_run_together_with_prose_is_not_cropped(page):
+    text = "curves at N1(and others) are shown here"
+    block = read(page, text, draw(page, ["curves at N", ("sub", "1"), "(and others) are shown here"]))
+    assert "(and" in block.source_text
+
+
 def test_line_missed_by_text_detection_is_read_again(page):
     lines, areas = column(page, ["coexistent, but the second phase disap-", "pears for large angles.",
                                  "Measurements of the magnetic torque"])
