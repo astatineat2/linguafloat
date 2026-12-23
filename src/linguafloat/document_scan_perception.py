@@ -77,6 +77,7 @@ class _Item:
     level: int = 0
     # Source rows retained for provenance only (plate interiors, separate page numbers).
     auxiliary: list[dict] = field(default_factory=list)
+    continues: bool = False  # 接着上一行说的图表引用，不是新图注
 
     @property
     def text(self):
@@ -114,6 +115,20 @@ def _pair_equations(items, width):
                 items.remove(tag)
 
 
+def _join_references(items):
+    """句中换行后以 Fig. 62 / Table IX 开头的行是正文引用，不是新图注。"""
+    for item in items:
+        if item.kind != "caption" or not item.area or not _CAPTION.match(item.text) or re.match(r"FIG|TABLE", item.text):
+            continue
+        h = item.box.height
+        above = [p for p in items if p is not item and p.area is item.area and p.kind in ("paragraph", "caption")
+                 and .45*h < _cy(item.box)-_cy(p.box) <= 1.65*h and abs(p.box.x0-item.box.x0) < 2.3*h]
+        if above and not _END.search(max(above, key=lambda p: p.box.x1).text):
+            item.continues = True
+            if item.area.get("label") not in _CAP_LABELS:
+                item.kind = "paragraph"
+
+
 def _classify(page, lines, areas, refs):
     width, height = page.rect.width, page.rect.height
     plates = [_Item(fitz.Rect(a["box"]), _PLATES[a["label"]], area=a)
@@ -144,6 +159,7 @@ def _classify(page, lines, areas, refs):
             kind = "paragraph"
         items.append(_Item(r, kind, [line], owner))
 
+    _join_references(items)
     # A loose plate detection often starts above a table's actual first rule.
     # Reserve caption lines before suppressing any OCR internal to the plate.
     for plate in plates:
@@ -332,7 +348,7 @@ def _paragraphs(items):
         prev = groups[-1] if groups else None
         if (prev and item.kind in ("paragraph", "caption", "reference_block", "footnote")
                 and _can_continue(prev, item)
-                and not (item.kind == "caption" and _CAPTION.match(item.text))):
+                and not (item.kind == "caption" and _CAPTION.match(item.text) and not item.continues)):
             last = prev.lines[-1]
             terminal = _END.search(last["text"])
             indent = item.box.x0 - prev.box.x0

@@ -235,6 +235,24 @@ def test_short_line_misread_as_vertical_does_not_hide_paragraph(page):
     assert not block.preserved and "1981)" in block.source_text
 
 
+@pytest.mark.parametrize("label", ["plain text", "figure_caption"])
+def test_reference_at_line_start_stays_in_its_sentence(page, label):
+    lines = [dict(text="The resultant energy bands of the metal are shown in", box=(50, 111, 290, 122), confidence=.99),
+             dict(text="Fig. 62 and are to be compared with the other bands.", box=(50, 123, 290, 134), confidence=.99)]
+    areas = [dict(label=label, box=(48, 109, 292, 136), confidence=.98)]
+    block, = LocalOnnxPerception().extract_page(page, lines, areas).blocks
+    assert "shown in Fig. 62 and" in block.source_text
+    assert block.kind == ("paragraph" if label == "plain text" else "caption")
+
+
+def test_new_caption_below_finished_sentence_stays_separate(page):
+    lines = [dict(text="The resultant energy bands of the metal are shown.", box=(50, 111, 290, 122), confidence=.99),
+             dict(text="Fig. 62. Energy bands compared with the other bands.", box=(50, 123, 290, 134), confidence=.99)]
+    areas = [dict(label="plain text", box=(48, 109, 292, 136), confidence=.98)]
+    blocks = LocalOnnxPerception().extract_page(page, lines, areas).blocks
+    assert [b.kind for b in blocks] == ["paragraph", "caption"]
+
+
 def test_real_vertical_text_is_still_preserved(page):
     lines = [dict(text="Table of values", box=(50, 111, 62, 220), confidence=.99, horizontal=False)]
     block, = LocalOnnxPerception().extract_page(page, lines, []).blocks
