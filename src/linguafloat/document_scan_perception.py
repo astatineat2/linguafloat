@@ -959,8 +959,41 @@ class _Ink:
                 if word[i] == "8" and self._holes(part) == 1:
                     yield start+i, start+i+1, "δ", self.bounds([part])
 
-    def fractions(self):
-        """竖排小分数会被 OCR 漏掉或读成别的字；按短横线上下各有数字来认，整词裁原图。"""
+    def _perpendicular(self, part):
+        """⊥：底部一条贯通横线，正中一根竖线，两侧上方没有墨。"""
+        x, y, x1, y1, _ = part
+        w, h = x1-x, y1-y
+        if not (.22*self.h < w < .85*self.h and .22*self.h < h < .8*self.h):
+            return False
+        g, thin = self.mask[y:y1, x:x1], max(2, round(.14*self.h))
+        stem = g[:max(1, h-thin-1)]
+        columns = np.flatnonzero(stem.any(0))
+        return bool((g[-thin:].mean(1) > .85).any() and len(columns) and columns[-1]-columns[0]+1 < .3*w
+                    and abs((columns[0]+columns[-1])/2-w/2) < .15*w
+                    and stem[:, columns[0]:columns[-1]+1].mean() > .65)
+
+    def _relations(self):
+        """⊥ 与 ∥ 常被读成 1、l、I，或整个漏掉。"""
+        found = [[p] for p in self.parts if self._perpendicular(p)]
+        # ∥ 是两根紧挨着、等高且没有衬线的细竖线。
+        bars = [p for p in self.parts if p[2]-p[0] < .12*self.h and p[3]-p[1] > .45*self.h
+                and p[3] > self.base+.06*self.h and p[4] > .5*(p[2]-p[0])*(p[3]-p[1])]
+        return found+[[p, q] for p, q in zip(bars, bars[1:]) if -1 <= q[0]-p[2] < .22*self.h
+                      and abs(p[1]-q[1]) < .06*self.h and abs(p[3]-q[3]) < .06*self.h]
+
+    def _around(self, glyphs):
+        """从给定墨迹向两侧扩展到词间空白为止。"""
+        chosen, rest = list(glyphs), [p for p in self.parts if self._on_line(p) and p not in glyphs]
+        grown = True
+        while grown:
+            left, right = min(p[0] for p in chosen), max(p[2] for p in chosen)
+            grown = [p for p in rest if p[0] <= right+.2*self.h and p[2] >= left-.2*self.h]
+            chosen += grown
+            rest = [p for p in rest if p not in grown]
+        return sorted(chosen)
+
+    def compounds(self):
+        """竖排小分数和 ⊥、∥ 会被 OCR 漏掉或读成别的字；按形状来认，整词裁原图。"""
         def digit(p, bar):
             return (bar[0]-.12*self.h <= (p[0]+p[2])/2 <= bar[2]+.12*self.h
                     and p[2]-p[0] < .45*self.h and .2*self.h < p[3]-p[1] < .5*self.h)
@@ -972,6 +1005,9 @@ class _Ink:
             below = [p for p in self.parts if digit(p, bar) and 0 <= p[1]-bar[3] < .2*self.h]
             if above and below:
                 found.append((bar, [bar, *above, *below]))
+        relations = self._relations()
+        if len(re.findall(r"⊥|∥|\|\|", self.text)) < len(relations):
+            found += [(glyphs[0], glyphs) for glyphs in relations]
         words = self._aligned() if found else []
         for bar, glyphs in found:
             i = next((i for i, (_, _, ps) in enumerate(words) if bar in ps), None)
@@ -983,11 +1019,20 @@ class _Ink:
                 # 分数单独成块、被归到前一个普通单词时，它属于后面的式子。
                 start, stop, parts = words[i+1]
                 parts = parts+glyphs
-            body = self.text[start:stop].rstrip(".,;:")
             parts = sorted(set(parts))
-            for _ in range(stop-start-len(body)):
-                if len(parts) > 1 and (self._comma(parts[-1]) or self._stop(".", parts[-1])):
-                    parts.pop()
+            if any(q[0]-max(p[2] for p in parts[:k+1]) > .25*self.h for k, q in enumerate(parts[1:])):
+                # 单词内部出现词间空白，说明与邻词错位：以符号为中心按空白重新划界。
+                parts = self._around(glyphs)
+                owners = [w for w in words if set(w[2]) & set(parts) and not re.fullmatch(r"[a-z]{2,}", self.text[w[0]:w[1]])]
+                if len(owners) != 1:
+                    continue
+                start, stop, _ = owners[0]
+            body = self.text[start:stop].rstrip(".,;:")
+            if len(body) < stop-start and len(parts) > 1:
+                last = max(parts, key=lambda p: p[0])
+                if last[2]-last[0] < .25*self.h and last[3]-last[1] < .4*self.h:
+                    # 分号、冒号由上下两块组成，一起去掉。
+                    parts = [p for p in parts if p[0] < last[0]-.1*self.h or p[3]-p[1] >= .4*self.h]
             yield start, start+len(body), body or _UNKNOWN_GLYPH, self.bounds(self._with_accents(parts)), self.bounds(glyphs)
 
     def missing_markers(self):
@@ -1031,7 +1076,7 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
             and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)
             and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)
-            and not re.search(r"[8=(↓]", text)):
+            and not re.search(r"[8=(↓]|(?<![a-z])[^\W\d_a-pr-z][A-Za-z0-9]?[A-Z]", text)):
         return text
     ink = _Ink(page, line)
     spans = []
@@ -1056,11 +1101,11 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     for start, stop, raw, box in ink.deltas():
         if not any(a < stop and b > start for a, b, *_ in spans):
             spans.append((start, stop, raw, box, "delta_topology"))
-    for start, stop, raw, box, fraction in ink.fractions():
+    for start, stop, raw, box, fraction in ink.compounds():
         if any(_covers(s[3], fraction) for s in spans):
             continue  # 已经单独裁出
         spans = [s for s in spans if s[1] <= start or s[0] >= stop]
-        spans.append((start, stop, raw, box, "stacked_fraction"))
+        spans.append((start, stop, raw, box, "compound_geometry"))
     for hit in hits:
         # A detector may join several operands. Never take a free-form OCR
         # substring just because a prediction intersects a neighbouring word.

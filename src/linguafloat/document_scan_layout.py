@@ -141,6 +141,17 @@ def unread_line_boxes(page, lines, areas):
     return found
 
 
+def _read_again(page, line, ocr):
+    import pymupdf as fitz
+    box = fitz.Rect(line["box"])
+    if box.width < 8*box.height:
+        return line
+    read = ocr.recognize(page, positioned=True, clip=(box+(-2, -1, 2, 1)) & page.rect, scale=4, single_line=True)
+    if len(read) != 1 or read[0]["confidence"] < .95:
+        return line
+    return {**line, "text": read[0]["text"], "confidence": read[0]["confidence"], "recovered": True}
+
+
 def recover_unread_lines(page, lines, areas, ocr):
     """对漏检的行单独做一次文字识别；读不准就不加入，不编造内容。"""
     import pymupdf as fitz
@@ -150,6 +161,11 @@ def recover_unread_lines(page, lines, areas, ocr):
                              scale=4, single_line=True)
         added += [{**line, "horizontal": True, "recovered": True} for line in read
                   if line["confidence"] >= .8 and re.search(r"[^\W\d_]{2}", line["text"])]
+    # 整页识别偶尔会把清晰的一行读成乱码；这类行置信度很低，单独重读通常就正确。
+    lines = [_read_again(page, line, ocr) if line.get("horizontal", True) and line.get("confidence", 1) < .75
+             and any((fitz.Rect(a["box"]) & fitz.Rect(line["box"])).get_area() > .5*fitz.Rect(line["box"]).get_area()
+                     for a in areas if a["label"] not in ("figure", "table", "isolate_formula", "owned_table"))
+             else line for line in lines]
     # 漏行里的小分数可能被单独检成碎块，整行补回后不再重复保留。
     whole = [fitz.Rect(line["box"]) for line in added]
     kept = [line for line in lines if not any(

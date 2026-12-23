@@ -304,6 +304,37 @@ def test_fraction_exponent_without_slash_is_cropped(page):
     assert "12" not in block.source_text
 
 
+def perpendicular(page, x, y=120):
+    page.draw_line((x+3.5, y-7), (x+3.5, y-.4), width=.8)
+    page.draw_line((x+.4, y-.4), (x+6.6, y-.4), width=.8)
+    return x+7
+
+
+def parallel(page, x, y=120):
+    for dx in (1, 3):
+        page.draw_line((x+dx, y-8), (x+dx, y+2), width=.6)
+    return x+4
+
+
+@pytest.mark.parametrize("glyph,ocr", [(perpendicular, "SlQ"), (perpendicular, "S1Q"), (parallel, "SQ")])
+def test_perpendicular_and_parallel_words_are_cropped_whole(page, glyph, ocr):
+    start = serif(page, "the longitudinal phase with ", 50)
+    end = serif(page, "Q", glyph(page, serif(page, "S", start)))
+    right = serif(page, "; there may be switching", end)
+    text = f"the longitudinal phase with {ocr}; there may be switching"
+    block = read(page, text, right)
+    crop, = block.inline_maths
+    assert crop.raw_ocr == ocr
+    assert crop.box[0] == pytest.approx(start, abs=1.5) and crop.box[2] == pytest.approx(end, abs=1.5)
+    assert block.source_text == f"the longitudinal phase with {crop.id}; there may be switching"
+
+
+@pytest.mark.parametrize("text", ["all the SlQ and S1Q samples were still ill", "the ALL and HILL and II phases"])
+def test_letters_l_and_digit_one_are_not_taken_as_relations(page, text):
+    block = read(page, text, serif(page, text, 50))
+    assert block.source_text == text
+
+
 class LineReader:
     def __init__(self, confidence=.95):
         self.confidence, self.calls = confidence, []
@@ -330,6 +361,17 @@ def test_line_missed_by_text_detection_is_read_again(page):
     assert len(reader.calls) == 1 and abs(reader.calls[0].y0-lines[1]["box"][1]) < 4
     assert [line["text"] for line in found[2:]] == ["pears for large angles."]
     assert len(recover_unread_lines(page, [lines[0], lines[2]], areas, LineReader(.4))) == 2
+
+
+def test_garbled_line_is_read_again_only_when_clearly_better(page):
+    lines, areas = column(page, ["coexistent, but the second phase disap-", "pears for large angles.",
+                                 "Measurements of the magnetic torque"])
+    lines[1].update(text="p s f  l  a", confidence=.6)
+    assert recover_unread_lines(page, lines, areas, LineReader(.99))[1]["text"] == "pears for large angles."
+    assert recover_unread_lines(page, lines, areas, LineReader(.7))[1]["text"] == "p s f  l  a"
+    lines[1]["confidence"] = .9
+    reader = LineReader(.99)
+    assert recover_unread_lines(page, lines, areas, reader) == lines and not reader.calls
 
 
 def test_fully_read_page_and_figures_trigger_no_second_reading(page):
