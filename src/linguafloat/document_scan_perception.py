@@ -396,7 +396,7 @@ _UNKNOWN_GLYPH = "\N{REPLACEMENT CHARACTER}"
 # 可能被 OCR 拉平的指数：10 的幂、单位的负指数、右括号后的指数；是否真是指数只看墨迹是否抬高。
 _EXPONENT = re.compile(
     r"(?<![\d.])10\s?(?P<power>[-−–]?\s?\d{1,2})(?!\d|\.\d)"
-    r"|(?<=[A-Za-z])(?P<unit>[-−–]\d)(?![\dA-Za-z]|\.\d)"
+    r"|(?<=[A-Za-z])(?P<unit>[-−–]\d)(?![\da-z]|\.\d)"
     r"|(?<=[)\]|〉>])(?P<group>\d{1,2}(?:/\d)?)(?!\d|\.\d)")
 # 负号留在基线、数字已是上标（10−⁶）：不看墨迹也能确定负号属于指数。
 _SPLIT_MINUS = re.compile(r"(?<=[A-Za-z0-9])[-−–](?=[⁰¹²³⁴⁵⁶⁷⁸⁹])")
@@ -901,13 +901,15 @@ class _Ink:
                     last = None
                     continue
                 if last is None:
-                    before = parts[i-1] if i else None
-                    bracket = before is not None and before[3]-before[1] > .5*self.h and (
+                    before = next((q for q in reversed(parts[:i])  # 跳过扫描噪点
+                                   if max(q[2]-q[0], q[3]-q[1]) > .06*self.h), None)
+                    bracket = before is not None and before[3]-before[1] > .45*self.h and (
                         before[2]-before[0] < .3*self.h)
                     raised.append((bracket, []))
                 raised[-1][1].append(p)
                 last = p
-            if sum(len(ps) for _, ps in raised) > .5*tall:
+            # 单词较短时，指数可以占去一半以上的字形；整行未对位时仍从严。
+            if sum(len(ps) for _, ps in raised) > (.65 if self._aligned() else .5)*tall:
                 continue  # 基线估计不可靠
             # OCR 已经读对的上标也占一段墨迹，参与计数但不用改。
             known = [m for m in re.finditer(r"[⁰¹²³⁴-⁹]+", self.text) if start <= m.start() < stop]
@@ -921,8 +923,72 @@ class _Ink:
                 targets.sort()
                 runs = [ps for bracket, ps in raised if bracket == grouped]
                 sizes = [len(re.sub(r"[^\d/]", "", raw)) or b-a for a, b, raw in targets]
-                if sizes == [len(ps) for ps in runs]:
-                    yield from ((a, b, raw, ps) for (a, b, raw), ps in zip(targets, runs) if raw)
+                # OCR 会漏掉分数指数里的斜线（1/2 读成 12），此时墨迹恰好多一个。
+                if len(runs) == len(sizes) and all(
+                        len(ps) == size or grouped and size == 2 and raw.isdigit() and self._slashed(ps)
+                        for size, (_, _, raw), ps in zip(sizes, targets, runs)):
+                    yield from ((a, b, raw if len(ps) == size else f"{raw[0]}/{raw[1]}", ps)
+                                for size, (a, b, raw), ps in zip(sizes, targets, runs) if raw)
+
+    def _slashed(self, parts):
+        """三个字形中间是一条从左下到右上的斜线。"""
+        if len(parts) != 3:
+            return False
+        x, y, x1, y1, _ = parts[1]
+        g = self.mask[y:y1, x:x1]
+        a, b = max(1, (y1-y)//3), max(1, (x1-x)//3)
+        return bool(g[:a, -b:].any() and g[-a:, :b].any()) and not (g[:a, :b].any() or g[-a:, -b:].any())
+
+    def _holes(self, part):
+        x, y, x1, y1, _ = part
+        outside = np.pad(1-self.mask[y:y1, x:x1], 1, constant_values=1).astype("uint8")
+        areas = cv2.connectedComponentsWithStats(outside, 4)[2][1:, 4]
+        return sum(int(a) >= 6 for a in areas)-1  # 减去字形外面的那一块
+
+    def deltas(self):
+        """δ 常被读成 8：8 有两个孔，δ 只有一个。字符与墨迹数对不上就不改。"""
+        for start, stop, parts in self._aligned() if "8" in self.text else ():
+            word = self.text[start:stop]
+            if "8" not in word:
+                continue
+            chars = [i for i, c in enumerate(word) if c.isalnum() or c in "()[]±"]
+            glyphs = sorted(p for p in parts if p[3]-p[1] > .35*self.h)
+            if len(chars) != len(glyphs):
+                continue
+            for i, part in zip(chars, glyphs):
+                if word[i] == "8" and self._holes(part) == 1:
+                    yield start+i, start+i+1, "δ", self.bounds([part])
+
+    def fractions(self):
+        """竖排小分数会被 OCR 漏掉或读成别的字；按短横线上下各有数字来认，整词裁原图。"""
+        def digit(p, bar):
+            return (bar[0]-.12*self.h <= (p[0]+p[2])/2 <= bar[2]+.12*self.h
+                    and p[2]-p[0] < .45*self.h and .2*self.h < p[3]-p[1] < .5*self.h)
+        found = []
+        for bar in self.parts:
+            if not (.14*self.h < bar[2]-bar[0] < .75*self.h and bar[3]-bar[1] < .12*self.h):
+                continue
+            above = [p for p in self.parts if digit(p, bar) and 0 <= bar[1]-p[3] < .2*self.h]
+            below = [p for p in self.parts if digit(p, bar) and 0 <= p[1]-bar[3] < .2*self.h]
+            if above and below:
+                found.append((bar, [bar, *above, *below]))
+        words = self._aligned() if found else []
+        for bar, glyphs in found:
+            i = next((i for i, (_, _, ps) in enumerate(words) if bar in ps), None)
+            if i is None:
+                continue
+            start, stop, parts = words[i]
+            word = self.text[start:stop]
+            if len(word) > 2 and word.isalpha() and i+1 < len(words):
+                # 分数单独成块、被归到前一个普通单词时，它属于后面的式子。
+                start, stop, parts = words[i+1]
+                parts = parts+glyphs
+            body = self.text[start:stop].rstrip(".,;:")
+            parts = sorted(set(parts))
+            for _ in range(stop-start-len(body)):
+                if len(parts) > 1 and (self._comma(parts[-1]) or self._stop(".", parts[-1])):
+                    parts.pop()
+            yield start, start+len(body), body or _UNKNOWN_GLYPH, self.bounds(self._with_accents(parts)), self.bounds(glyphs)
 
     def missing_markers(self):
         # OCR may leave only the comma after a legend marker. Require both an
@@ -964,7 +1030,8 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     matches = list(_EXPR.finditer(text))
     if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
             and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)
-            and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)):
+            and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)
+            and not re.search(r"[8=(↓]", text)):
         return text
     ink = _Ink(page, line)
     spans = []
@@ -986,6 +1053,14 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
         spans.append((start, stop, raw, box, "accent_geometry"))
     for idx, marker, box in ink.omitted():
         spans.append((idx, idx, marker, box, "omitted_glyph"))
+    for start, stop, raw, box in ink.deltas():
+        if not any(a < stop and b > start for a, b, *_ in spans):
+            spans.append((start, stop, raw, box, "delta_topology"))
+    for start, stop, raw, box, fraction in ink.fractions():
+        if any(_covers(s[3], fraction) for s in spans):
+            continue  # 已经单独裁出
+        spans = [s for s in spans if s[1] <= start or s[0] >= stop]
+        spans.append((start, stop, raw, box, "stacked_fraction"))
     for hit in hits:
         # A detector may join several operands. Never take a free-form OCR
         # substring just because a prediction intersects a neighbouring word.

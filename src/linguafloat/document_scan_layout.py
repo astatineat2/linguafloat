@@ -100,6 +100,63 @@ _CAPTION_SCIENCE = re.compile(
 )
 
 
+def unread_line_boxes(page, lines, areas):
+    """正文区里有成行墨迹、却没有任何 OCR 文字的位置；文字检测偶尔会漏掉整行。"""
+    import numpy as np
+    import pymupdf as fitz
+    rows = [fitz.Rect(line["box"]) for line in lines if line.get("horizontal", True)]
+    texts = [fitz.Rect(a["box"]) for a in areas if a["label"] not in (
+        "figure", "table", "isolate_formula", "owned_table", "abandon")]
+    if not rows or not texts:
+        return []
+    scale = 150/72
+    pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY, alpha=False)
+    ink = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width] < 150
+
+    def pixels(box, pad=0):
+        return (slice(max(0, int((box.y0-pad)*scale)), max(0, int((box.y1+pad)*scale)+1)),
+                slice(max(0, int((box.x0-pad)*scale)), max(0, int((box.x1+pad)*scale)+1)))
+    for line in lines:
+        ink[pixels(fitz.Rect(line["box"]), .5)] = False
+    for area in areas:
+        if area["label"] in ("figure", "table", "isolate_formula", "owned_table"):
+            ink[pixels(fitz.Rect(area["box"]), 3)] = False
+    found = []
+    for area in texts:
+        window = pixels(area)
+        part = ink[window]
+        filled = np.flatnonzero(part.sum(1) > 2)
+        for run in np.split(filled, np.flatnonzero(np.diff(filled) > 1)+1):
+            if not len(run):
+                continue
+            columns = np.flatnonzero(part[run[0]:run[-1]+1].any(0))
+            box = fitz.Rect(columns[0]+window[1].start, run[0]+window[0].start,
+                            columns[-1]+1+window[1].start, run[-1]+1+window[0].start)/scale
+            # 必须紧挨着同一栏里已识别的横排文字，字号也相近，才算漏掉的正文行。
+            near = [row for row in rows if min(row.x1, box.x1)-max(row.x0, box.x0) > .5*min(row.width, box.width)
+                    and .6*row.height < abs((row.y0+row.y1-box.y0-box.y1)/2) < 1.7*row.height
+                    and .45*row.height < box.height < 1.5*row.height]
+            if near and box.width > 4*box.height and not any((box & other).get_area() > 0 for other in found):
+                found.append(box)
+    return found
+
+
+def recover_unread_lines(page, lines, areas, ocr):
+    """对漏检的行单独做一次文字识别；读不准就不加入，不编造内容。"""
+    import pymupdf as fitz
+    added = []
+    for box in unread_line_boxes(page, lines, areas):
+        read = ocr.recognize(page, positioned=True, clip=(box+(-2, -1.5, 2, 1.5)) & page.rect,
+                             scale=4, single_line=True)
+        added += [{**line, "horizontal": True, "recovered": True} for line in read
+                  if line["confidence"] >= .8 and re.search(r"[^\W\d_]{2}", line["text"])]
+    # 漏行里的小分数可能被单独检成碎块，整行补回后不再重复保留。
+    whole = [fitz.Rect(line["box"]) for line in added]
+    kept = [line for line in lines if not any(
+        (row & fitz.Rect(line["box"])).get_area() > .6*fitz.Rect(line["box"]).get_area() for row in whole)]
+    return [*kept, *added]
+
+
 class ScanAnalyzer:
     def __init__(self, translator, emit):
         from linguafloat.document_pdf import DocumentOcr
@@ -165,7 +222,9 @@ class ScanAnalyzer:
         self.translator.control.checkpoint()
         if isinstance(data, dict) and isinstance(data.get("lines"), list) and isinstance(data.get("areas"), list):
             self.emit({"type": "measurement", "name": "扫描区域/OCR 缓存命中", "seconds": 0})
-            return self.build(page, kind, data['lines'], data['areas'],digest)
+            # 旧缓存里可能有当时漏掉的行；缓存可能只读，因此只补在内存里。
+            lines = recover_unread_lines(page, data['lines'], data['areas'], self.ocr)
+            return self.build(page, kind, lines, data['areas'],digest)
         started = active_clock(self.translator.control)
         lines = self.ocr.recognize(page, positioned=True)
         if self.model is None:
@@ -181,6 +240,7 @@ class ScanAnalyzer:
             areas.append(dict(label=prediction.names[int(item.cls)], confidence=float(item.conf),
                               box=[float(v) / 2 for v in item.xyxy]))
         self.emit({"type": "measurement", "name": "扫描页版面识别", "seconds": active_clock(self.translator.control) - started})
+        lines = recover_unread_lines(page, lines, areas, self.ocr)
         if store and lines:
             store.put(key, json.dumps(dict(lines=lines, areas=areas), ensure_ascii=False))
         return self.build(page, kind, lines, areas,digest)

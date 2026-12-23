@@ -7,6 +7,7 @@ import sqlite3
 import pymupdf as fitz
 import pytest
 
+from linguafloat.document_scan_layout import recover_unread_lines
 from linguafloat.document_scan_perception import LocalOnnxPerception
 
 FONT = "tiro"
@@ -261,6 +262,82 @@ def test_real_vertical_text_is_still_preserved(page):
 
 PDF = Path("D:/翻译测试资料/bug/Spin-density-wave antiferromagnetism in chromium(2).pdf")
 DB = Path("D:/翻译测试资料/bug_v0361_b3_full75_2col/Spin-density-wave_Cr/store.sqlite3")
+
+
+def serif(page, text, x, y=120, size=11):
+    page.insert_font(fontname="sym", fontfile="C:/Windows/Fonts/times.ttf")
+    page.insert_text((x, y), text, fontname="sym", fontsize=size)
+    return x+fitz.Font(fontfile="C:/Windows/Fonts/times.ttf").text_length(text, size)
+
+
+@pytest.mark.parametrize("ink,raws", [("δ", ["δ"]), ("8", [])])
+def test_delta_misread_as_eight_is_told_apart_by_its_holes(page, ink, raws):
+    right = serif(page, f"the third satellite at (0,0,3{ink}) had an intensity", 50)
+    block = read(page, "the third satellite at (0,0,38) had an intensity", right)
+    assert [m.raw_ocr for m in block.inline_maths] == raws
+    assert ("38" in block.source_text) == (not raws)
+
+
+def small_fraction(page, x, y=120):
+    serif(page, "1", x+1, y-4.5, 6.5)
+    page.draw_line((x+.4, y-3), (x+5, y-3), width=.5)
+    serif(page, "2", x+1, y+2.6, 6.5)
+    return x+5.6
+
+
+def test_word_with_missing_stacked_fraction_is_cropped_whole(page):
+    x = small_fraction(page, serif(page, "as it goes to zero exceeded (", 50))
+    right = serif(page, "gB)N by a large factor", x)
+    block = read(page, "as it goes to zero exceeded (gB)N by a large factor", right)
+    crop, = block.inline_maths
+    assert crop.raw_ocr == "(gB)N"
+    assert crop.box[0] < x-8 and crop.box[2] > x+15
+    assert block.source_text == f"as it goes to zero exceeded {crop.id} by a large factor"
+
+
+def test_fraction_exponent_without_slash_is_cropped(page):
+    x = serif(page, "the average moment (T)", 50)
+    y = serif(page, "1/2", x+.5, 115.5, 7)
+    right = serif(page, ", which we shall denote", y+.5)
+    block = read(page, "the average moment (T)12, which we shall denote", right)
+    assert [m.raw_ocr for m in block.inline_maths] == ["T", "1/2"]
+    assert "12" not in block.source_text
+
+
+class LineReader:
+    def __init__(self, confidence=.95):
+        self.confidence, self.calls = confidence, []
+
+    def recognize(self, page, *, positioned, clip, scale, single_line):
+        self.calls.append(clip)
+        return [dict(text="pears for large angles.", confidence=self.confidence, box=list(clip), horizontal=True)]
+
+
+def column(page, texts):
+    lines = []
+    for i, text in enumerate(texts):
+        y = 120+12*i
+        right = serif(page, text, 50, y)
+        lines.append(dict(text=text, box=[50, y-9, right, y+3], confidence=.99, horizontal=True))
+    return lines, [dict(label="plain text", confidence=.9, box=[48, 108, 330, 126+12*len(texts)])]
+
+
+def test_line_missed_by_text_detection_is_read_again(page):
+    lines, areas = column(page, ["coexistent, but the second phase disap-", "pears for large angles.",
+                                 "Measurements of the magnetic torque"])
+    reader = LineReader()
+    found = recover_unread_lines(page, [lines[0], lines[2]], areas, reader)
+    assert len(reader.calls) == 1 and abs(reader.calls[0].y0-lines[1]["box"][1]) < 4
+    assert [line["text"] for line in found[2:]] == ["pears for large angles."]
+    assert len(recover_unread_lines(page, [lines[0], lines[2]], areas, LineReader(.4))) == 2
+
+
+def test_fully_read_page_and_figures_trigger_no_second_reading(page):
+    lines, areas = column(page, ["coexistent, but the second phase", "pears for large angles."])
+    serif(page, "axis label inside a figure", 50, 200)
+    reader = LineReader()
+    areas.append(dict(label="figure", confidence=.9, box=[40, 160, 330, 260]))
+    assert recover_unread_lines(page, lines, areas, reader) == lines and not reader.calls
 
 
 @pytest.mark.skipif(not (PDF.is_file() and DB.is_file()), reason="本机没有私有离线语料")
