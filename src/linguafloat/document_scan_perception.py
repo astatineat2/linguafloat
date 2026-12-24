@@ -410,6 +410,10 @@ _FUSED = re.compile(r"(?<=[A-Z]\d)(?=(?:and|or|is|are|in|of|for|to|at|with|the)\
 # 表注序号：行首一个小写字母，后面是大写开头的作者名。
 _NOTE_LABEL = re.compile(r"[a-z](?=\s?[A-Z][a-z]+\b)")
 _NOTE = re.compile(r"[A-Z][a-z]+\b[\w .,]*\(\d{4}\)\.")
+# 两三个小写字母的变量（v_e、k_z、a_0、d_xz）；常见英文短词除外，其余由墨迹决定。
+_SHORT_VARIABLE = re.compile(
+    r"(?!(?:of|to|in|is|it|as|at|by|be|we|or|an|on|no|so|do|if|up|us|he|me|my|go|et|al|vs|am|co|ca|cf|de|la|le|en|ed|ly|"
+    r"re|un|st|nd|rd|th|cm|mm|nm|kg|ms|ns|[bcdfglmnprst]y)$)[a-z]{2}|d[xyz]{2}")
 _SUPERSCRIPT = str.maketrans("0123456789-−–", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻", " ")
 
 
@@ -709,6 +713,20 @@ class _Ink:
     def bounds(self, parts):
         # 整块落在行外的墨迹属于上下邻行，不能撑大裁片。
         parts = [p for p in parts if p[1] < self.base+.22*self.h and p[3] > self.base-.75*self.h] or parts
+        # 行略有倾斜时固定距离不够准：与本行主体之间隔着空白的碎块也来自邻行，变音符号除外。
+        core = [p for p in parts if p[1] < self.base-.02*self.h and p[3] > self.base-.35*self.h]
+        if core:
+            top, bottom = min(p[1] for p in core), max(p[3] for p in core)
+            kept = [p for p in parts if p in core or p[1] < bottom+.05*self.h and (
+                p[3] > min(top, self.base-.55*self.h)
+                or p[2]-p[0] >= .8*(p[3]-p[1]) and self._accent(p, core))]
+
+            def stacked(p):
+                """= ≃ ≤ 的横笔上下叠放、宽度相近。"""
+                w = p[2]-p[0]
+                return w > .15*self.h and p[3]-p[1] < .5*w and any(
+                    abs(p[0]-q[0])+abs(p[2]-q[2]) < .3*w and max(p[1]-q[3], q[1]-p[3]) < .25*self.h for q in kept)
+            parts = [p for p in parts if p in kept or stacked(p)]
         return fitz.Rect((self.x+min(p[0] for p in parts))/_SCALE,
                          (self.y+min(p[1] for p in parts))/_SCALE,
                          (self.x+max(p[2] for p in parts))/_SCALE,
@@ -1192,9 +1210,10 @@ class _Ink:
             # 与英文单词连写的不裁，否则会把该翻译的词留成原文；结尾的运算符说明后面还有内容。
             # 短的“单词”也可能是带下标的变量（T_N0 读成 Tvo），由墨迹决定。
             doubtful = prose[i] and len(core) <= 4 and re.match(r"[A-Zα-ωΑ-Ω]", core) and core[-1].isalpha() or (
-                prose[i] and re.fullmatch(r"d[xyz]{2}", core)) or (
+                prose[i] and _SHORT_VARIABLE.fullmatch(core)) or (
                 prose[i] and re.fullmatch(r"[A-Z][{}]", word.rstrip(".,;:")))
-            if (prose[i] and not doubtful or re.search(r"(?!exp|sin|cos|tan|log|max|min)[a-z]{3,}", word)
+            if (core in ("Eq", "Eqs") or prose[i] and not doubtful
+                    or re.search(r"(?!exp|sin|cos|tan|log|max|min|d[xyz]{2}\b)[a-z]{3,}", word)
                     or word[-1] in "×±+−-=<>≈~"):
                 continue
             # 整个位于基线以下的是下一行的墨迹。
@@ -1296,11 +1315,16 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
             and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)
             and not re.search(r"[8=(↓{}]", text) and not _NOTE_LABEL.match(text)
             and not _NOTE.fullmatch(text)
-            and not re.search(r"(?<!\w)[A-Z][a-zA-Z]{1,3}(?!\w)", text) and not _PICTOGRAPH.search(text)
+            and not re.search(r"(?<!\w)[A-Z][a-zA-Z]{1,3}(?!\w)", text)
+            and not any(_SHORT_VARIABLE.fullmatch(w.strip(_EDGE_MARKS)) for w in text.split()) and not _PICTOGRAPH.search(text)
             and all(_PROSE.fullmatch(w.strip(_EDGE_MARKS)) for w in text.split())):
         return text
     line = _tightened(page, line)
     ink = _Ink(page, line)
+    # 大小写同形的单位（V² 读成 v²）按字高区分。
+    for start, _, parts in ink._aligned() if re.search(r"(?<!\S)[vcswz]²", text) else ():
+        if re.match(r"[vcswz]²", text[start:]) and parts and parts[0][3]-parts[0][1] > .5*ink.h:
+            text = text[:start]+text[start].upper()+text[start+1:]
     spans = []
     for m in matches:
         found = ink.locate(*m.span())

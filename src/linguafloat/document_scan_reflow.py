@@ -33,10 +33,29 @@ class _Rejected(DocumentError):
     """Only a rejected candidate merits a constrained second request."""
 
 
+# 模型反复译错的近形术语：(原文, 译文里的误译, 原文确有此义的依据, 正确译法)。
+_CONFUSED_TERMS = (
+    (r"muffin[- ]?tin", r"平面波", r"plane[- ]wave", "muffin-tin 是“松饼锡（势）”，不是缀加平面波"),
+    (r"commensurate|commensura", r"共格", r"coheren", "commensurate/incommensurate 是“公度/非公度”"),
+)
+# 换行连字符留在了人名里（So-nin）；复合词后缀和姓氏前缀除外。
+_BROKEN_NAME = re.compile(r"(?<![A-Za-z-])([A-Z][a-z]+)-(?!(?:type|like|rich|based|free|doped|van|von|de|der|del|ray|"
+                          r"field|wave|state|phase|spin|axis|plane)\b)([a-z]{2,})(?![A-Za-z-])")
+
+
+def _rejoin_names(source, value):
+    """中文译文里保留的英文人名不应带有原文换行处的连字符。"""
+    return _BROKEN_NAME.sub(lambda m: m[1]+m[2] if m[0] in source else m[0], value)
+
+
 def _validate(block, value):
     valid, detail = _validate_translation(block, value)
     if not valid:
         raise _Rejected(detail)
+    for term, wrong, allowed, hint in _CONFUSED_TERMS:
+        if (re.search(term, block.source_text, re.I) and re.search(wrong, value)
+                and not re.search(allowed, block.source_text, re.I)):
+            raise _Rejected(f"术语误译：{hint}")
     return detail
 
 
@@ -77,7 +96,7 @@ def _translate_block(block, translator):
             # A shared in-flight answer may never have invoked our callback.
             if checked is None or checked != value:
                 validate(value)
-            block.translated_text = value.strip()
+            block.translated_text = _rejoin_names(block.source_text, value.strip())
             if review:
                 block.evidence["quantity_review"] = review
             return

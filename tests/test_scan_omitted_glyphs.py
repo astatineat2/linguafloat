@@ -8,7 +8,7 @@ import pymupdf as fitz
 import pytest
 
 from linguafloat.document_scan_layout import recover_unread_lines
-from linguafloat.document_scan_perception import LocalOnnxPerception
+from linguafloat.document_scan_perception import LocalOnnxPerception, _Ink, _SCALE
 
 FONT = "tiro"
 
@@ -436,6 +436,23 @@ def test_邻行的墨迹不进入裁片(page):
     page.draw_line((x, 126.5), (x+3, 126.5), width=1)
     crop, = read(page, "the amplitude TsF of the wave varies", right).inline_maths
     assert crop.box[3] < 125
+
+
+@pytest.mark.parametrize("own,stray", [
+    ([(0, 12, 20, 40), (22, 30, 30, 48)], [(40, 54, 50, 70)]),    # 下一行的上标
+    ([(0, 12, 20, 40), (22, 30, 30, 48)], [(5, 0, 10, 9)]),       # 上一行的逗号
+    ([(0, 24, 30, 28), (0, 33, 30, 36)], [(4, 42, 16, 60)]),      # ≃ 下方的数字
+    ([(0, 12, 20, 40), (2, 2, 18, 8)], []),                       # Q̃ 的波浪号要留下
+    ([(0, 41, 29, 45), (0, 48, 29, 51)], []),                     # 基线估高时等号仍是两横
+])
+def test_倾斜行的裁片只含本行墨迹(own, stray):
+    ink = object.__new__(_Ink)
+    ink.x = ink.y = 0
+    ink.h, ink.base = 48., 40.
+    parts = [(*p, 50) for p in own]
+    assert ink.bounds(parts+[(*p, 50) for p in stray]) == ink.bounds(parts)
+    assert ink.bounds(parts).y0*_SCALE == pytest.approx(min(p[1] for p in own))
+    assert ink.bounds(parts).y1*_SCALE == pytest.approx(max(p[3] for p in own))
 
 
 def test_line_missed_by_text_detection_is_read_again(page):

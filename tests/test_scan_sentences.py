@@ -74,3 +74,10 @@ def test_一段同时衔接上一页和下一页():
 def test_没有相邻页时原样返回():
     one = _page(0, _block(0, 0, LONG+"The moment is"))
     assert _texts(join_across_pages(None, one, None)) == _texts(one)
+
+
+def test_页首页码不参与衔接且方括号开头可以接上():
+    one = _page(0, _block(0, 0, LONG+"A field was applied along"))
+    two = _page(1, _block(1, 0, "252"), _block(1, 1, "[110] to give a single state. The results follow."))
+    assert _texts(join_across_pages(None, one, two))[0].endswith("applied along [110] to give a single state.")
+    assert _texts(join_across_pages(one, two, None)) == ["252", "The results follow."]

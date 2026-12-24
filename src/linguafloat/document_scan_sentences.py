@@ -17,8 +17,8 @@ _ABBREVIATED = re.compile(
 # 句子不可能停在这些词上。
 _DANGLING = re.compile(
     r"(?:\b(?:a|an|the|of|in|on|at|by|to|for|from|with|and|or|but|that|which|is|are|was|were|be|as|than|into|over|"
-    r"under|between|when|where|whose|their|its|this|these|have|has|had|not|may|can|will|would)|[,\-\u00ad])$")
-_LEADING = re.compile(r"[a-z]|\[MATH_|[α-ω(]")
+    r"under|between|along|toward|towards|through|when|where|whose|their|its|this|these|have|has|had|not|may|can|will|would)|[,\-\u00ad])$")
+_LEADING = re.compile(r"[a-z\[(α-ω]")
 _FLOATING = {"figure", "table", "table_plate", "caption", "footnote", "header_footer"}
 
 
@@ -37,7 +37,9 @@ def _stops(text):
 
 
 def _flowing(ir):
-    return [b for b in ir.blocks if b.kind not in _FLOATING]
+    # 只有数字的是页码，不是正文。
+    return [b for b in ir.blocks if b.kind not in _FLOATING
+            and not (b.kind == "paragraph" and re.fullmatch(r"[\d\s.]+", b.source_text))]
 
 
 def _plan(first: ScanBlock, second: ScanBlock):
