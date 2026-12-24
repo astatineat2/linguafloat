@@ -16,6 +16,7 @@ from .document_fonts import FontPolicyError
 from .document_graphic_layout import GraphicFontMetrics
 from .document_graphics import graphic_font_resolver
 from .document_scan_ir import InlineMathCrop, ScanBlock, ScanPageIR, render_opaque_crop
+from .document_scan_sentences import join_across_pages, join_within_page
 from .document_scan_validation import (
     MATH_TOKEN_RE, normalize_scan_glyphs, validate_math_placeholders_text as validate_math_placeholders,
     validate_scan_translation as _validate_translation, validate_scan_values,
@@ -32,10 +33,47 @@ class _Rejected(DocumentError):
     """Only a rejected candidate merits a constrained second request."""
 
 
+# 模型反复译错的近形术语：(原文, 译文里的误译, 原文确有此义的依据, 正确译法)。
+_CONFUSED_TERMS = (
+    (r"muffin[- ]?tin", r"平面波", r"plane[- ]wave", "muffin-tin 是“松饼锡（势）”，不是缀加平面波"),
+    (r"commensurate|commensura", r"共格", r"coheren", "commensurate/incommensurate 是“公度/非公度”"),
+)
+# 换行连字符留在了人名里（So-nin）；复合词后缀和姓氏前缀除外。
+_BROKEN_NAME = re.compile(r"(?<![A-Za-z-])([A-Z][a-z]+)-(?!(?:type|like|rich|based|free|doped|van|von|de|der|del|ray|"
+                          r"field|wave|state|phase|spin|axis|plane)\b)([a-z]{2,})(?![A-Za-z-])")
+
+
+def _rejoin_names(source, value):
+    """中文译文里保留的英文人名不应带有原文换行处的连字符。"""
+    return _BROKEN_NAME.sub(lambda m: m[1]+m[2] if m[0] in source else m[0], value)
+
+
+# 同一术语只用一种写法：(原文, 模型用过的其他译法, 统一写法)。
+_UNIFIED_TERMS = (
+    (r"N[ée]el", r"(?:奈尔|尼尔|奈耳|内尔)", "Néel"),
+    (r"spin[- ]flip\s+transition", r"自旋翻转跃迁", "自旋翻转转变"),
+)
+
+
+def _unify_terms(source, value):
+    """逐段翻译时同一术语会有几种译法，译后统一。"""
+    for term, variants, wanted in _UNIFIED_TERMS:
+        if re.search(term, source, re.I):
+            value = re.sub(variants, wanted, value)
+            if re.match("[A-Z]", wanted):  # 西文与汉字之间留空格
+                value = re.sub(rf"(?<=[\u4e00-\u9fff]){wanted}", f" {wanted}", value)
+                value = re.sub(rf"{wanted}(?=[\u4e00-\u9fff])", f"{wanted} ", value)
+    return value
+
+
 def _validate(block, value):
     valid, detail = _validate_translation(block, value)
     if not valid:
         raise _Rejected(detail)
+    for term, wrong, allowed, hint in _CONFUSED_TERMS:
+        if (re.search(term, block.source_text, re.I) and re.search(wrong, value)
+                and not re.search(allowed, block.source_text, re.I)):
+            raise _Rejected(f"术语误译：{hint}")
     return detail
 
 
@@ -76,7 +114,8 @@ def _translate_block(block, translator):
             # A shared in-flight answer may never have invoked our callback.
             if checked is None or checked != value:
                 validate(value)
-            block.translated_text = value.strip()
+            block.translated_text = _unify_terms(
+                block.source_text, _rejoin_names(block.source_text, value.strip()))
             if review:
                 block.evidence["quantity_review"] = review
             return
@@ -182,7 +221,7 @@ class _Font:
                 warnings.append(f"改用内置字体排版本段，{exc}")
                 self.resolver = None
         if self.resolver is None:
-            text = normalize_scan_glyphs(text, builtin)
+            text = normalize_scan_glyphs(text, builtin, scripts_fallback=True)
             for char in sorted(set(text)):
                 if not char.isspace() and not builtin.has_glyph(ord(char), fallback=True):
                     code = f"U+{ord(char):04X}"
@@ -214,7 +253,11 @@ class _Font:
 
 
 # Keep a decimal, exponent, identifier or hyphenated word together whenever it fits.
-_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_]+(?:[.,'/+-][A-Za-z0-9_]+)*|.")
+# 带重音的字母也算词内字符，否则 Néel、Ström 会从中间断开。
+_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-zÀ-ÖØ-öø-ɏ\u0300-\u036f0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+(?:[.,'/+-][A-Za-zÀ-ÖØ-öø-ɏ\u0300-\u036f0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+)*|.")
+# 避头尾：收尾标点不落在行首，起始括号不落在行尾。
+_CLOSING = frozenset("，。、；：！？）】》〉」』”’%),.;:!?]")
+_OPENING = frozenset("（【《〈「『“‘([")
 
 
 @dataclass
@@ -261,8 +304,34 @@ def _wrap(font, size, maths, width, hanging):
         runs, used, limit = [], 0., width - hanging
         return line
 
-    for match in _TOKENS.finditer(font.text):
-        token = match[0]
+    def measure(token):
+        crop = crops.get(token)
+        if not crop:
+            return font.width(token, size)
+        if crop.width_pt <= 0 or crop.height_pt <= 0:
+            return 0.
+        return crop.width_pt*min(1., max(size*1.9, 16)/crop.height_pt) + 2
+
+    def blank(token):
+        return token.isspace() and token != "\n"
+
+    tokens = [match[0] for match in _TOKENS.finditer(font.text)]
+    glued = 0
+    for index, token in enumerate(tokens):
+        if index >= glued:
+            # 起始括号、正文和紧随的收尾标点作为一组换行；一整行也放不下时照旧逐个排。
+            end = index
+            while end < len(tokens)-1 and (tokens[end] in _OPENING or end > index and blank(tokens[end])):
+                end += 1
+            end += 1
+            while end < len(tokens) and (tokens[end] in _CLOSING or blank(tokens[end])
+                                         and end+1 < len(tokens) and tokens[end+1] in _CLOSING):
+                end += 1
+            glued = end
+            if end-index > 1 and runs and "\n" not in tokens[index:end]:
+                group = sum(measure(t) for t in tokens[index:end])
+                if used + group > limit and group <= width - hanging:
+                    yield finish()
         if token == "\n":
             if runs:
                 yield finish()
@@ -604,12 +673,43 @@ def translate_scan_page_reflow(source, number, kind, analyzer, digest, translato
         # ScanAnalyzer's cache and pause-aware clock predate simple translators.
         inputs.translator = SimpleNamespace(store=getattr(owner, "store", None), control=JobControl())
     inputs.build = lambda page, kind, lines, areas, digest: (lines, areas)
-    data = inputs.regions(page, kind, digest)
-    if getattr(inputs, "model", None) is not None:
-        analyzer.model = inputs.model
-    if isinstance(data, tuple):
-        backend = perception or LocalOnnxPerception()
-        ir = backend.extract_page(page, *data, page_number=number, reference_boxes=reference_boxes)
+    backend = perception or LocalOnnxPerception()
+    # 相邻扫描页共用同一次识别结果；自带区域的分析器不参与跨页衔接。
+    linked = getattr(analyzer, "linked_pages", None) if "regions" not in vars(analyzer) else None
+    seen = getattr(analyzer, "page_irs", None) if linked else None
+
+    def observe(index):
+        if seen is not None and index in seen:
+            return seen[index]
+        found = inputs.regions(source[index], kind if index == number else linked[index][0], digest)
+        if getattr(inputs, "model", None) is not None:
+            analyzer.model = inputs.model
+        if isinstance(found, tuple):
+            boxes = reference_boxes if index == number else linked[index][1]
+            ir = join_within_page(backend.extract_page(source[index], *found, page_number=index, reference_boxes=boxes))
+            found = replace(ir, blocks=list(ir.blocks))
+        if seen is not None:
+            seen[index] = found
+        return found
+
+    def neighbour(index):
+        if not linked or index not in linked:
+            return None
+        try:
+            found = observe(index)
+        except Cancelled:
+            raise
+        except Exception:
+            return None  # 轮到该页时会照常报告失败原因
+        return found if isinstance(found, ScanPageIR) else None
+
+    data = observe(number)
+    if isinstance(data, ScanPageIR):
+        borrowed = getattr(analyzer, "borrowed_pages", ())
+        ir = join_across_pages(neighbour(number-1), data, neighbour(number+1),
+                               borrow_before=number-1 in borrowed, borrow_after=number+1 in borrowed)
+        for old in [index for index in seen or () if index < number]:
+            del seen[old]
         if ir.blocks:
             job = getattr(translator, "job", None)
             return translate_and_render_scan_ir(

@@ -210,7 +210,7 @@ def test_missing_glyphs_preserve_copy_and_normalize_scientific_runs(page):
     text = "科学 3d⁴4s² 𝛼 𠀀"
     doc, _, meta = render_scan_page_reflow(page, page_ir(page, block(1, text, translated_text=text)))
     with doc:
-        assert "科学 3d^4 4s² 𝛼 𠀀" in doc[0].get_text()
+        assert "科学 3d⁴4s² 𝛼 𠀀" in doc[0].get_text()
 
 
 @pytest.mark.skipif(not Path("C:/Windows/Fonts/simsun.ttc").exists(), reason="Windows fonts unavailable")
