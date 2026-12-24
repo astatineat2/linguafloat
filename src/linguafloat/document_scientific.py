@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import unicodedata
@@ -814,11 +815,25 @@ def _formula_boundaries(translate_input, placeholders):
     return kinds
 
 
-def check_formula_tokens(translate_input, output):
-    return not _formula_boundary_problem(translate_input, output)
+def _order_key(translate_input):
+    """公式换位许可的缓存键：绑定原文和每个公式的字形，换一段或换一个公式都不通用。"""
+    glyphs = [(p.placeholder, ''.join(c.char_unicode or '' for c in p.formula.pdf_character))
+              for p in translate_input.placeholders if getattr(p, 'formula', None)]
+    raw = json.dumps([translate_input.unicode, glyphs], ensure_ascii=False)
+    return 'formula-order-v1:' + hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
-def _formula_boundary_problem(translate_input, output):
+def order_approved(translate_input, output, store):
+    """整句翻译已逐句核对过的公式顺序可以与原文不同；其他来源仍须同序。"""
+    saved = store.get(_order_key(translate_input)) if store is not None and isinstance(output, str) else None
+    return bool(saved) and json.loads(saved) == re.findall(r"\{[vV]\d+\}", output)
+
+
+def check_formula_tokens(translate_input, output, *, reordered=False):
+    return not _formula_boundary_problem(translate_input, output, reordered=reordered)
+
+
+def _formula_boundary_problem(translate_input, output, *, reordered=False):
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     placeholders = [p for p in translate_input.placeholders if isinstance(p, FormulaPlaceholder)]
     tokens = [p.placeholder for p in placeholders]
@@ -831,7 +846,8 @@ def _formula_boundary_problem(translate_input, output):
         return '跨公式重组后遗漏了晶体结构主语'
     pattern = re.compile("|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True)))
     unknown = set(re.findall(r"\{[vV]\d+\}", output)) - set(re.findall(r"\{[vV]\d+\}", translate_input.unicode))
-    if unknown or pattern.findall(output) != pattern.findall(translate_input.unicode):
+    before, after = pattern.findall(translate_input.unicode), pattern.findall(output)
+    if unknown or (sorted(before) != sorted(after) if reordered else before != after):
         return '重组后的公式标记丢失、增加或顺序变化'
     for slot, tail in _percentage_continuations(translate_input):
         if not output.partition(slot)[2].startswith(tail):
@@ -860,8 +876,10 @@ def _formula_boundary_problem(translate_input, output):
                 edges.append((m[0], prefix[0] if prefix else None))
             previous_end = m.end()
         return edges
-    for (token, expected), (_, actual) in zip(boundary_values(translate_input.unicode), boundary_values(output), strict=True):
-        if expected != actual:
+    # 按公式标记对应比较，公式换位后也不会错配。
+    result = dict(boundary_values(output))
+    for token, expected in boundary_values(translate_input.unicode):
+        if expected != result.get(token):
             return ('重组后引文上标前的数值边界改变' if kinds[token] in {'citation', 'author-citation'}
                     else '重组后跨公式的小数边界改变')
     return ''
@@ -1104,20 +1122,26 @@ def _slot_sentences(raw):
     return [p for p in parts if p.strip()]
 
 
-def _slot_sentence_problem(source, gaps):
-    """核对一整句：gaps 是公式槽位前后的各段文字。"""
-    anchors = _SLOT.findall(source)
-    if not isinstance(gaps, list) or not all(isinstance(g, str) for g in gaps):
-        return '译文格式不是文字数组'
-    if len(gaps) != len(anchors)+1:
-        return f'应返回 {len(anchors)+1} 段文字，实际 {len(gaps)} 段'
-    prose = ' '.join(gaps)
-    if re.search(r'</?k\d+>', prose):
-        return '译文重复了公式槽位'
+_SLOT_TAG = re.compile(r'<k(\d+)>[^<>]*</k\1>|<k(\d+)\s*/>')
+
+
+def _slot_sentence_text(output, tokens):
+    """把译文里的 <kN/> 换回公式标记；格式不对时原样留下，交给校验拒绝。"""
+    if not isinstance(output, str):
+        return None
+    return _SLOT_TAG.sub(lambda m: tokens.get(int(m[1] or m[2]), m[0]), output)
+
+
+def _slot_sentence_problem(source, text):
+    """核对一整句：公式一个不多、一个不少，位置可随中文语序调整。"""
+    if not isinstance(text, str):
+        return '整句译文不是文字'
+    if re.search(r'</?k\d+', text) or sorted(_SLOT.findall(text)) != sorted(_SLOT.findall(source)):
+        return '整句译文的公式标记缺失、重复或增加'
+    before, prose = _SLOT.sub(' ', source), _SLOT.sub(' ', text)
     if not re.search(r'[\u3400-\u9fff]', prose):
         return '整句未译成中文'
-    before = _SLOT.sub(' ', source)
-    if problem := _formula_fragment_problem(before, prose, anchors):
+    if problem := _formula_fragment_problem(before, prose, _SLOT.findall(source)):
         return problem
     # 一句话只剩虚词时，数值和标签检查都看不出谓语已经丢了。
     words = re.findall(r'\b[a-z]{2,}\b', STYLE_TAG.sub('', before))
@@ -1131,7 +1155,9 @@ def _slot_sentence_problem(source, gaps):
 
 
 def _translate_slot_sentences(ti, translator, budget):
-    """整句翻译，公式留在固定槽位；避免把句子切碎后各译各的。
+    """整句翻译，公式随句子一起安放；避免把句子切碎后各译各的。
+
+    公式不要求保持英文顺序：强行同序会把“Γ→0 时按 1/Γ 发散”译反。
 
     不合格的句子只补一次，再不行就仅把那一句交给逐片段补译。
     """
@@ -1139,23 +1165,24 @@ def _translate_slot_sentences(ti, translator, budget):
     if getattr(job, 'target', None) not in ('zh-Hans', 'zh-Hant'):
         return None
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
-    raw, tags = ti.unicode, {}
+    raw, tags, tokens = ti.unicode, {}, {}
     formulas = [p for p in ti.placeholders if isinstance(p, FormulaPlaceholder)]
     for i, p in enumerate(formulas, 1):
         glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character).strip() if p.formula else ''
         if not glyphs or raw.count(p.placeholder) != 1:
             return None
         tags[p.placeholder] = f"<k{i}>{re.sub(r'[<>]', ' ', glyphs)[:80]}</k{i}>"
+        tokens[i] = p.placeholder
     if not tags or set(_SLOT.findall(raw)) != set(tags):
         return None
     sentences = _slot_sentences(raw)
-    rows = [dict(id=i, input=_SLOT.sub(lambda m: tags[m[0]], s), slots=[tags[t] for t in _SLOT.findall(s)])
+    rows = [dict(id=i, input=_SLOT.sub(lambda m: tags[m[0]], s))
             for i, s in enumerate(sentences) if re.search(r'[A-Za-z]{2,}', STYLE_TAG.sub('', _SLOT.sub(' ', s)))]
     if not rows:
         return None
     groups, size = [[]], 0
     for row in rows:
-        weight = len(row['slots'])*100 + len(row['input'])
+        weight = row['input'].count('</k')*100 + len(row['input'])
         if groups[-1] and size+weight > 3000:
             groups.append([])
             size = 0
@@ -1165,14 +1192,17 @@ def _translate_slot_sentences(ti, translator, budget):
     def build(packet):
         messages = translator.messages('')
         messages[0]['content'] += (
-            ' Sentence-slot translation v1. Translate WHOLE sentences into faithful, natural Chinese. '
-            'Return a JSON array of {id,output}, where output is an ARRAY of Chinese strings. '
-            'The page already prints every formula listed in slots, in that fixed order. '
-            'With n slots return exactly n+1 strings: the text before, between and after the slots; an empty string is allowed. '
-            'Read together with the formulas in place, the strings must form a complete and grammatical sentence. '
-            'Compose the whole sentence first, rephrasing or using a following clause so the formulas keep their order, '
-            'then cut it at the slots. Every predicate, object, negation and qualification must survive. '
-            'Never use an ellipsis to stand for missing words. Never repeat a slot or a k tag in your strings. '
+            ' Sentence-slot translation v2. Translate WHOLE sentences into faithful, natural Chinese. '
+            'Return a JSON array of {id,output}, where output is one Chinese string. '
+            'Each <kN>...</kN> is a formula already printed on the page; its content only tells you what it is. '
+            'Write it as the empty tag <kN/> at the place where it belongs in the Chinese sentence, exactly once each. '
+            'Formulas may change order whenever Chinese word order requires it, but every formula must keep '
+            'the same grammatical and physical role as in the source: never exchange a condition with a result, '
+            'or one variable, sample or citation with another. '
+            'With the formulas in place the string must be a complete and grammatical sentence. '
+            'Every predicate, object, negation and qualification must survive. '
+            'If the input starts or ends in the middle of a sentence, leave it unfinished there; do not guess a cut word. '
+            'Never use an ellipsis to stand for missing words. '
             'Preserve every style tag, number and scientific identifier. A check field is a correction instruction, not text to translate.')
         messages[1]['content'] = json.dumps(dict(sentences=packet), ensure_ascii=False)
         return messages
@@ -1201,9 +1231,6 @@ def _translate_slot_sentences(ti, translator, budget):
                              or getattr(p, 'left_placeholder', None) and p.left_placeholder in source]
         return part
 
-    def assemble(source, gaps):
-        return gaps[0]+''.join(t+g for t, g in zip(_SLOT.findall(source), gaps[1:]))
-
     for n, group in enumerate(groups, 1):
         suffix = f' {n}/{len(groups)}' if len(groups) > 1 else ''
         values, first = ask(group, '公式整句翻译'+suffix)
@@ -1212,18 +1239,20 @@ def _translate_slot_sentences(ti, translator, budget):
         def check(rows_, values_, stage):
             bad = []
             for row in rows_:
-                gaps = values_.get(row['id'])
+                raw_text = values_.get(row['id'])
+                text = _slot_sentence_text(raw_text, tokens)
                 source = sentences[row['id']]
-                problem = _slot_sentence_problem(source, gaps)
+                problem = _slot_sentence_problem(source, text)
                 if not problem:
                     part = sentence_input(source)
-                    problem = _formula_boundary_problem(part, restore_percentage_continuations(part, assemble(source, gaps)))
+                    text = restore_percentage_continuations(part, text)
+                    problem = _formula_boundary_problem(part, text, reordered=True)
                 if problem:
                     bad.append((row, problem))
                     if record:
-                        record(dict(id=row['id'], input=row['input']), json.dumps(gaps, ensure_ascii=False), None, problem, '', stage, None)
+                        record(dict(id=row['id'], input=row['input']), raw_text, raw_text, problem, '', stage, None)
                 else:
-                    done[row['id']] = gaps
+                    done[row['id']] = text
             return bad
         bad = check(group, values, '整句翻译')
         if not bad:
@@ -1238,18 +1267,23 @@ def _translate_slot_sentences(ti, translator, budget):
         try:
             for row, _ in bad:
                 part = sentence_input(sentences[row['id']])
-                done[row['id']] = _SLOT.split(translate_formula_segments(part, translator, whole_sentences=False))
+                done[row['id']] = translate_formula_segments(part, translator, whole_sentences=False)
         finally:
             # 失败时未完成的句子记为空，下次只补这些句子，不重付整组。
             if store is not None and not offline:
                 store.put(translator.cache_key(first), json.dumps(
-                    [dict(id=row['id'], output=done.get(row['id'])) for row in group], ensure_ascii=False))
-    out = []
-    for i, s in enumerate(sentences):
-        gaps = done.get(i)
-        out.append(assemble(s, gaps).strip() if gaps else s)
-    result = restore_percentage_continuations(ti, ''.join(out))
-    return result if check_formula_tokens(ti, result) else None
+                    [dict(id=row['id'], output=_SLOT.sub(lambda m: tags[m[0]], done[row['id']])
+                          if row['id'] in done else None) for row in group], ensure_ascii=False))
+    result = restore_percentage_continuations(ti, ''.join(done.get(i, s).strip() for i, s in enumerate(sentences)))
+    if not check_formula_tokens(ti, result, reordered=True):
+        return None
+    order = _SLOT.findall(result)
+    if order != _SLOT.findall(raw):
+        if store is None:
+            return None
+        if not offline:
+            store.put(_order_key(ti), json.dumps(order))
+    return result
 
 
 # 同一片段连续失败这么多次后停止，不再原样重发。
@@ -1297,9 +1331,9 @@ def translate_formula_segments(translate_input, translator, *, whole_sentences=T
     if not fragments:
         return translate_input.unicode
     budget = [max(0, min(3, int(getattr(translator, "retries", 0))))]
-    complete = _translate_label_sentences(translate_input, translator, budget)
-    if complete is None and whole_sentences:
-        complete = _translate_slot_sentences(translate_input, translator, budget)
+    complete = _translate_slot_sentences(translate_input, translator, budget) if whole_sentences else None
+    if complete is None:
+        complete = _translate_label_sentences(translate_input, translator, budget)
     if complete is not None:
         return complete
     messages = translator.messages("")

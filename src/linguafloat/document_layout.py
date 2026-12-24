@@ -1444,10 +1444,11 @@ class LayoutPolicy:
 
         def valid(translate_input, text):
             from linguafloat.document_quantities import assess
-            from linguafloat.document_scientific import (check_formula_tokens, added_ellipsis,
+            from linguafloat.document_scientific import (check_formula_tokens, added_ellipsis, order_approved,
                                                         missing_body_translation, missing_plural_identifiers, lost_elevated_comparison)
             from linguafloat.document_richtext import validate_styles, caption_brackets_match
-            return (isinstance(text,str) and check_formula_tokens(translate_input, text) and validate_styles(translate_input, text)
+            return (isinstance(text,str) and check_formula_tokens(translate_input, text, reordered=order_approved(
+                            translate_input, text, getattr(getattr(policy.scientific,'translator',None),'store',None))) and validate_styles(translate_input, text)
                         and not added_ellipsis(translate_input.unicode, text)
                         and not assess(translate_input.unicode,text)[0]
                         and caption_brackets_match(translate_input, text)

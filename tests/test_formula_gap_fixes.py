@@ -15,7 +15,8 @@ from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlacehol
 from linguafloat.document_core import DocumentError, JobControl, JobStore
 from linguafloat.document_frontmatter import plan_frontmatter, repair_frontmatter
 from linguafloat.document_richtext import _effective_state, restore_source_styles
-from linguafloat.document_scientific import _slot_sentences, added_ellipsis, translate_formula_segments
+from linguafloat.document_scientific import (_slot_sentences, added_ellipsis, check_formula_tokens,
+                                             order_approved, translate_formula_segments)
 
 
 def formula_input(text, *glyphs):
@@ -55,16 +56,16 @@ SCA = 'The SCA {v1} is independent of {v2}.'
 
 
 def test_整句翻译保留谓语且只请求一次(translator):
-    calls = reply(translator, [dict(id=0, output=['SCA ', '与', '无关。'])])
-    ti = formula_input(SCA, 'σ', 'Γ')
-    assert translate_formula_segments(ti, translator) == 'SCA {v1}与{v2}无关。'
-    packet = json.loads(calls[0][1]['content'])
-    assert len(calls) == 1 and packet['sentences'][0]['slots'] == ['<k1>σ</k1>', '<k2>Γ</k2>']
+    calls = reply(translator, [dict(id=0, output='SCA <k1/>与<k2/>无关。')])
+    assert translate_formula_segments(formula_input(SCA, 'σ', 'Γ'), translator) == 'SCA {v1}与{v2}无关。'
+    assert len(calls) == 1
+    assert json.loads(calls[0][1]['content'])['sentences'][0]['input'] == 'The SCA <k1>σ</k1> is independent of <k2>Γ</k2>.'
 
 
-@pytest.mark.parametrize('bad', [['SCA ', '与……', '。'], ['SCA ', '与', '。'], ['SCA 与无关。']])
-def test_省略号缺谓语或槽位不对都要纠错(translator, bad):
-    calls = reply(translator, [dict(id=0, output=bad)], [dict(id=0, output=['SCA ', '与', '无关。'])])
+@pytest.mark.parametrize('bad', ['SCA <k1/>与……<k2/>。', 'SCA <k1/>与<k2/>。', 'SCA 与<k2/>无关。',
+                                 'SCA <k1/>与<k2/><k2/>无关。', 'SCA <k1/>与<k2/>和<k9/>无关。', ['SCA', '无关']])
+def test_省略号缺谓语或公式不对都要纠错(translator, bad):
+    calls = reply(translator, [dict(id=0, output=bad)], [dict(id=0, output='SCA <k1/>与<k2/>无关。')])
     ti = formula_input(SCA, 'σ', 'Γ')
     assert translate_formula_segments(ti, translator) == 'SCA {v1}与{v2}无关。'
     assert len(calls) == 2 and json.loads(calls[1][1]['content'])['sentences'][0]['check']
@@ -74,11 +75,37 @@ def test_省略号缺谓语或槽位不对都要纠错(translator, bad):
     assert len(calls) == 2
 
 
+DIVERGE = 'This contribution is diverging as {v1} when {v2}.'
+
+
+def test_公式随中文换位且离线重排结果相同(translator):
+    calls = reply(translator, [dict(id=0, output='当<k2/>时，这一贡献按<k1>1/Γ</k1>发散。')])
+    ti = formula_input(DIVERGE, '1/Γ', 'Γ→0')
+    good = '当{v2}时，这一贡献按{v1}发散。'
+    assert translate_formula_segments(ti, translator) == good
+    assert order_approved(ti, good, translator.store)
+    translator.job.relayout_only = True
+    assert translate_formula_segments(ti, translator) == good and len(calls) == 1
+
+
+def test_换位许可只对核准的段落公式和顺序有效(translator):
+    reply(translator, [dict(id=0, output='当<k2/>时，这一贡献按<k1/>发散。')])
+    ti = formula_input(DIVERGE, '1/Γ', 'Γ→0')
+    good = translate_formula_segments(ti, translator)
+    # 没有许可时仍要求与原文同序；公式多一个或少一个，有许可也不放行。
+    assert not check_formula_tokens(ti, good)
+    assert check_formula_tokens(ti, good, reordered=True)
+    assert not check_formula_tokens(ti, '当{v2}时，按{v2}发散。', reordered=True)
+    assert not order_approved(ti, '按{v1}发散，当{v2}时。', translator.store)
+    assert not order_approved(formula_input(DIVERGE, '1/T', 'T→0'), good, translator.store)
+    assert not order_approved(ti, good, None)
+
+
 def test_只有不合格的那一句退回碎片译法(translator):
     ti = formula_input('First {v1} was measured. Then {v2} increased.', 'A', 'B')
     calls = reply(translator,
-                  [dict(id=0, output=['首先测量了', '。']), dict(id=1, output=['随后……', '。'])],
-                  [dict(id=1, output=['随后……', '。'])],
+                  [dict(id=0, output='首先测量了<k1/>。'), dict(id=1, output='随后……<k2/>。')],
+                  [dict(id=1, output='随后……<k2/>。')],
                   [dict(id=0, output='随后'), dict(id=2, output='增大。')])
     assert translate_formula_segments(ti, translator) == '首先测量了{v1}。随后{v2}增大。'
     assert [f['input'] for f in json.loads(calls[2][1]['content'])['fragments']] == ['Then ', ' increased.']
@@ -86,20 +113,20 @@ def test_只有不合格的那一句退回碎片译法(translator):
 
 def test_失败后再次运行不重付已合格的句子(translator):
     ti = formula_input('First {v1} was measured. Then {v2} increased.', 'A', 'B')
-    good, bad = dict(id=0, output=['首先测量了', '。']), dict(id=1, output=['随后……', '。'])
+    good, bad = dict(id=0, output='首先测量了<k1/>。'), dict(id=1, output='随后……<k2/>。')
     pieces = [dict(id=0, output='随后……'), dict(id=2, output='增大。')]
     reply(translator, [good, bad], [bad], pieces, *['随后……']*4)
     with pytest.raises(DocumentError, match='省略号'):
         translate_formula_segments(ti, translator)
-    calls = reply(translator, [dict(id=1, output=['随后', '增大。'])])
+    calls = reply(translator, [dict(id=1, output='随后<k2/>增大。')])
     assert translate_formula_segments(ti, translator) == '首先测量了{v1}。随后{v2}增大。'
     assert len(calls) == 1
 
 
 def test_整句译法不得改动跨公式的小数(translator):
     ti = formula_input('The pressure was 54.{v1} during the run.', '5 kPa')
-    calls = reply(translator, [dict(id=0, output=['实验期间压力为 54。', '，保持不变。'])],
-                  [dict(id=0, output=['实验期间压力为 54.', '。'])])
+    calls = reply(translator, [dict(id=0, output='实验期间压力为 54。<k1/>，保持不变。')],
+                  [dict(id=0, output='实验期间压力为 54.<k1/>。')])
     assert translate_formula_segments(ti, translator) == '实验期间压力为 54.{v1}。'
     assert len(calls) == 2
 

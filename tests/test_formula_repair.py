@@ -326,7 +326,7 @@ def test_dense_inline_labels_translated_in_sentences_not_isolated_words(translat
         assert packet['sentences'][0]['slots']==['<k1>A2-</k1>', '<k2>B4-</k2>']
         return json.dumps([dict(id=0,output=['比较了由','或','连接的标识。']),dict(id=1,output=['','位置未变。'])])
     translator.job.target='zh-Hans';translator.request=request
-    assert translate_formula_segments(t,translator)=='比较了由{v1}或{v2}连接的标识。{v3}位置未变。'
+    assert translate_formula_segments(t,translator,whole_sentences=False)=='比较了由{v1}或{v2}连接的标识。{v3}位置未变。'
 
 
 @pytest.mark.parametrize('gaps', [ ['比较','和'], ['比较','或','在','新增 123'],
