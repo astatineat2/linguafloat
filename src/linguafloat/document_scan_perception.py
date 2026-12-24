@@ -405,6 +405,11 @@ _PROSE = re.compile(r"[A-Z]?[^\W\d_A-Zα-ωΑ-Ω]{2,}(?:[-–'’][A-Za-z]*)*|\W
 _EDGE_MARKS = ".,;:()[]\"“”‘’'"
 # 扫描论文正文里不会出现的图形符号（q̂ 读成 ♀）。
 _PICTOGRAPH = re.compile(r"[\u2600-\u27bf]")
+# 句中变量后面直接连着的英文虚词（S3/S1and）。
+_FUSED = re.compile(r"(?<=[A-Z]\d)(?=(?:and|or|is|are|in|of|for|to|at|with|the)\b)")
+# 表注序号：行首一个小写字母，后面是大写开头的作者名。
+_NOTE_LABEL = re.compile(r"[a-z](?=\s?[A-Z][a-z]+\b)")
+_NOTE = re.compile(r"[A-Z][a-z]+\b[\w .,]*\(\d{4}\)\.")
 _SUPERSCRIPT = str.maketrans("0123456789-−–", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻", " ")
 
 
@@ -416,6 +421,32 @@ def _word_spans(line):
         if idx >= 0 and token:
             pos = idx + len(token)
             yield idx, pos, fitz.Rect(word["box"])
+
+
+def _tightened(page, line):
+    """OCR 框明显高于文字时（带进了邻行）按基线收紧，否则按行高定的阈值全部失准。"""
+    r = fitz.Rect(line["box"])
+    clip = r & page.rect
+    if clip.is_empty or r.width < 1.5*r.height:
+        return line
+    pix = page.get_pixmap(clip=clip, dpi=300, colorspace=fitz.csGRAY, alpha=False)
+    if pix.width <= 0 or pix.height <= 0:
+        return line
+    gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+    mask = (gray < min(200, .8*np.percentile(gray, 90))).astype("uint8")
+    h = r.height*_SCALE
+    # 贴着上下边缘的墨迹来自邻行。
+    boxes = [(int(y), int(y+ht)) for _, y, _, ht, area in cv2.connectedComponentsWithStats(mask, 8)[2][1:]
+             if area >= 4 and .15*h < ht < .8*h and y > 0 and y+ht < pix.height]
+    if len(boxes) < 4:
+        return line
+    base = max((y1 for _, y1 in boxes), key=lambda v: sum(abs(y1-v) <= 2 for _, y1 in boxes))
+    row = [base-y for y, y1 in boxes if abs(y1-base) <= 2]
+    wanted = max(row)/.58
+    if len(row) < 3 or h < 1.2*wanted:
+        return line
+    middle = pix.y+base-.29*wanted
+    return {**line, "box": (r.x0, (middle-wanted/2)/_SCALE, r.x1, (middle+wanted/2)/_SCALE)}
 
 
 def _advances(text):
@@ -676,6 +707,8 @@ class _Ink:
         return -.13*self.h-.17*expected <= width-expected <= .2*self.h+.2*expected
 
     def bounds(self, parts):
+        # 整块落在行外的墨迹属于上下邻行，不能撑大裁片。
+        parts = [p for p in parts if p[1] < self.base+.22*self.h and p[3] > self.base-.75*self.h] or parts
         return fitz.Rect((self.x+min(p[0] for p in parts))/_SCALE,
                          (self.y+min(p[1] for p in parts))/_SCALE,
                          (self.x+max(p[2] for p in parts))/_SCALE,
@@ -709,7 +742,17 @@ class _Ink:
             else:
                 segments.append([p[0], p[2], [p]])
         # 过长的行、连续丢失多个字形的行都不可靠。
-        if not segments or not 2 < len(tokens) <= 40 or len(segments) > 110 or re.search(r"\s{3,}", self.text):
+        if not segments or not tokens or len(tokens) > 40 or len(segments) > 110 or re.search(r"\s{3,}", self.text):
+            return self._words
+        if len(tokens) < 3:
+            # 一两个词的短行无法统计比例，只在词间空白的个数正好相符时对位。
+            breaks = [i for i, (p, q) in enumerate(zip(segments, segments[1:]), 1) if q[0]-p[1] > .3*self.h]
+            if len(tokens) == 1 and len(self.text) > 3:
+                breaks = []  # 单个式子内部的空隙不是词间空白
+            if len(breaks) == len(tokens)-1:
+                edges = [0, *breaks, len(segments)]
+                self._words = [(a, b, [p for _, _, ps in segments[i:j] for p in ps])
+                               for (a, b), i, j in zip(tokens, edges, edges[1:])]
             return self._words
         solid = [self.adv[b]-self.adv[a] for a, b in tokens]
         ink = sum(b-a for a, b, _ in segments)
@@ -739,7 +782,7 @@ class _Ink:
             following = {}
             for a, (cost, path) in costs.items():
                 inner = 0.
-                for b in range(a+1, min(len(segments), a+14)+1):
+                for b in range(a+1, min(len(segments), a+max(14, stop-start+4))+1):
                     if b > a+1:
                         inner += max(0., gaps[b-2]-.17)
                     width = (segments[b-1][1]-segments[a][0])/self.h
@@ -784,6 +827,7 @@ class _Ink:
                 continue
             near = words[i:i+1 if self.text[m.end()] == ")" else i+2]
             parts = sorted(p for _, _, ps in near for p in ps)
+            parts = [p for p in parts if not self._accent(p, [q for q in parts if q is not p])]
             tall = [p[2]-p[0] < .3*self.h and p[3]-p[1] > .5*self.h for p in parts]
             for opening, glyph, k in zip(parts, parts[1:], range(len(parts))):
                 if not tall[k] or not .3*self.h < glyph[3]-glyph[1] < .9*self.h:
@@ -791,6 +835,9 @@ class _Ink:
                 after = parts[k+2] if k+2 < len(parts) else None
                 alone = after is None or tall[k+2] or after[0]-glyph[2] > .15*self.h
                 marker = self._marker(glyph)
+                full = self._with_accents([glyph])
+                if alone and len(full) > 1 and self.text[m.end():].lstrip()[:1] in tuple("∧×·"):
+                    yield m.end(), _UNKNOWN_GLYPH, self.bounds(full)
                 if alone and marker != _UNKNOWN_GLYPH:
                     yield m.end(), marker, self.bounds([glyph])
                 break
@@ -952,7 +999,8 @@ class _Ink:
 
     def deltas(self):
         """δ 常被读成 8：8 有两个孔，δ 只有一个。字符与墨迹数对不上就不改。"""
-        for start, stop, parts in self._aligned() if "8" in self.text else ():
+        # 一两个词的短行多是坐标刻度，手写体的 8 常不闭合，不作判断。
+        for start, stop, parts in self._aligned() if "8" in self.text and len(self.text.split()) > 2 else ():
             word = self.text[start:stop]
             if "8" not in word:
                 continue
@@ -1038,6 +1086,11 @@ class _Ink:
     def _unpunctuated(self, start, stop, parts):
         """去掉单词末尾的标点及其墨迹。"""
         body = self.text[start:stop].rstrip(".,;:")
+        if parts and self.text[start:stop] == body+",":
+            # 逗号高约 .24 行高；明显更高的是被读成逗号的下标（S₁ 读成 “S,”）。
+            last = max(parts, key=lambda p: p[0])
+            if last[3]-last[1] > .33*self.h and last[1] > self.base-.31*self.h and last[3] > self.base+.09*self.h:
+                return body+",", parts
         if len(body) < stop-start and len(parts) > 1:
             last = max(parts, key=lambda p: p[0])
             if last[2]-last[0] < .25*self.h and last[3]-last[1] < .4*self.h:
@@ -1045,24 +1098,107 @@ class _Ink:
                 parts = [p for p in parts if p[0] < last[0]-.1*self.h or p[3]-p[1] >= .4*self.h]
         return body, parts
 
+    def _stacked(self, parts):
+        """同一个字母右侧上下叠排的上标和下标（S₁³）。"""
+        small = [p for p in parts if .24*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] < .4*self.h]
+        return any(p[3] < self.base-.2*self.h and q[1] > self.base-.31*self.h and q[3] > self.base+.09*self.h
+                   and min(p[2], q[2]) > max(p[0], q[0]) for p in small for q in small)
+
+    def _dropped(self, parts):
+        """整个词都落在下标位置，说明它是前一个字母的下标（γ_TN⁻）。"""
+        return bool(parts) and (all(p[1] > self.base-.27*self.h for p in parts)
+                                and sum(p[3]-p[1] > .24*self.h and p[3] > self.base+.12*self.h for p in parts) >= 1
+                                and not any(self._comma(p) and p[2]-p[0] < .18*self.h for p in parts))
+
+    def _primes(self, parts):
+        """紧跟首字母、悬在上方的撇号个数。"""
+        return sum(p[3] < self.base-.3*self.h and p[2]-p[0] < .22*self.h and .1*self.h < p[3]-p[1] < .35*self.h
+                   for p in parts[1:4])
+
+    def _sides(self, start, stop, parts):
+        """很长的等式按等号分段，各段单独判断，免得把数值也裁成图。"""
+        word = self.text[start:stop]
+        compound = re.match(r"[a-z]{3,}-(?=[A-Z][a-z]?\W*$)", word)
+        if compound:
+            # single-Qz：连字符前是要翻译的单词，只看后面的变量。
+            dash = [p for p in parts if p[3]-p[1] < .15*self.h and .15*self.h < p[2]-p[0] < .5*self.h
+                    and p[1] > self.base-.35*self.h and p[3] < self.base-.08*self.h]
+            after = [p for p in parts if dash and p[0] >= dash[-1][2]-1]
+            return [(start+compound.end(), stop, after)] if len(dash) == 1 and after else [(start, stop, parts)]
+        bars = [p for p in parts if p[2]-p[0] > .32*self.h and p[3]-p[1] < .15*self.h]
+        pairs = [(min(p[0], q[0]), max(p[2], q[2])) for p in bars for q in bars
+                 if 0 < q[1]-p[1] < .3*self.h and abs(p[0]-q[0])+abs(p[2]-q[2]) < .18*self.h]
+        signs = [i for i, c in enumerate(word) if c == "="]
+        if len(word) <= 14 or not signs or len(pairs) != len(signs):
+            return [(start, stop, parts)]
+        out, a, left = [], 0, float("-inf")
+        for i, (x0, x1) in zip([*signs, len(word)], [*sorted(pairs), (float("inf"), 0)]):
+            inside = [p for p in parts if left <= (p[0]+p[2])/2 < x0]
+            if i > a and inside:
+                out.append((start+a, start+i, inside))
+            a, left = i+1, x1
+        return out
+
+    def note_label(self):
+        """表注序号是行首抬高的小字母，OCR 常认错（c 读成 e）。"""
+        m = _NOTE_LABEL.match(self.text)
+        parts = sorted(p for p in self.parts if self._on_line(p) and p[1] < self.base)
+        if not (m or _NOTE.fullmatch(self.text)) or len(parts) < 3:
+            return
+        body = next((i for i, p in enumerate(parts) if self._main(p) and p[3]-p[1] > .5*self.h), 0)
+        label = parts[:body]
+        if label and len(label) <= 2 and max(p[3] for p in label) < self.base-.15*self.h and (
+                max(p[3] for p in label)-min(p[1] for p in label) > .2*self.h):
+            yield 0, bool(m)*1, m[0] if m else _UNKNOWN_GLYPH, self.bounds(label)
+
     def flattened(self):
         """上下标被拉平或读错的词（T_SF、5T_N、⁵³Cr）：(起, 止, 原文字, 整词范围, 各上下标范围)。"""
         raised = {p for *_, ps in self.exponents() for p in ps}
         words = self._aligned()
         prose = [bool(_PROSE.fullmatch(self.text[a:b].strip(_EDGE_MARKS))) for a, b, _ in words]
         spelled = [p and bool(re.search(r"[a-z]{2}", self.text[a:b])) for p, (a, b, _) in zip(prose, words)]
-        for i, (start, stop, parts) in enumerate(words):
+        entries = [(i, *side) for i, w in enumerate(words) for side in self._sides(*w)]
+        for i, start, stop, parts in entries:
             word = self.text[start:stop]
-            if _PICTOGRAPH.search(word) and parts:
+            core = word.strip(_EDGE_MARKS)
+            if i and parts and re.fullmatch(r"\d", core) and self._stacked(parts):
+                # 上下标叠排被读成单独的数字（A₂² 读成 A 2），与前面的字母一起裁。
+                a, b, before = words[i-1]
+                if re.fullmatch(r"\W?[A-Za-zα-ω]", self.text[a:b]):
+                    body, parts = self._unpunctuated(start, stop, parts)
+                    yield a, start+len(body), self.text[a:start+len(body)], self.bounds(
+                        self._with_accents(before+parts)), [self.bounds(parts)]
+                continue
+            if i+1 < len(words) and stop == words[i][1] and re.fullmatch(r"\W?[A-Za-zα-ωΑ-Ω]\w{0,2}", word):
+                a, b, after = words[i+1]
+                if (after and parts and self._dropped(after) and not re.search(r"[,;.]$", self.text[a:b])
+                        and max(p[2] for p in parts) <= min(p[0] for p in after)+.05*self.h):
+                    yield start, b, self.text[start:b], self.bounds(self._with_accents(parts+after)), [self.bounds(after)]
+                    continue
+            primes = re.match(r"\W?[A-Za-z](['′]+|[\"″])", word)
+            if primes and parts:
+                wanted = 2 if primes[1] in '"″' else len(primes[1])
+                if wanted == 1 and self._primes(sorted(parts)) == 2:
+                    body, parts = self._unpunctuated(start, stop, parts)
+                    yield start, start+len(body), body, self.bounds(parts), [self.bounds(parts)]
+                    continue
+            # 下标 ± 还在、前面的字母整个漏掉（Q̃± 读成 ±）。
+            lost = word == "±" and len(parts) > 1 and self._main(min(parts)) and self._dropped(
+                [p for p in sorted(parts)[1:] if not self._accent(p, [min(parts)])])
+            if (_PICTOGRAPH.search(word) or lost) and parts:
                 box = self.bounds(self._with_accents(parts))
                 yield start, stop, word, box, [box]
                 continue
             # 与英文单词连写的不裁，否则会把该翻译的词留成原文；结尾的运算符说明后面还有内容。
-            if (prose[i] or re.search(r"(?!exp|sin|cos|tan|log|max|min)[a-z]{3,}", word)
+            # 短的“单词”也可能是带下标的变量（T_N0 读成 Tvo），由墨迹决定。
+            doubtful = prose[i] and len(core) <= 4 and re.match(r"[A-Zα-ωΑ-Ω]", core) and core[-1].isalpha() or (
+                prose[i] and re.fullmatch(r"d[xyz]{2}", core)) or (
+                prose[i] and re.fullmatch(r"[A-Z][{}]", word.rstrip(".,;:")))
+            if (prose[i] and not doubtful or re.search(r"(?!exp|sin|cos|tan|log|max|min)[a-z]{3,}", word)
                     or word[-1] in "×±+−-=<>≈~"):
                 continue
             # 整个位于基线以下的是下一行的墨迹。
-            parts = sorted(p for p in parts if p[1] < self.base)
+            parts = sorted(p for p in parts if p[1] < self.base+.06*self.h)
             if not parts:
                 continue
             # 首字母或末尾下标可能被误归给相邻的普通单词，按紧邻的墨迹收回。
@@ -1076,14 +1212,22 @@ class _Ink:
                           and self.base-.31*self.h < p[1] < self.base and p[3] > self.base+.09*self.h][:1]
 
             def comma(p):
-                # 小号 c、1 与逗号大小相近；文字里没有逗号时，较宽的才算下标。
-                return self._comma(p) and (p[2]-p[0] < .18*self.h or bool(re.search(r"[,;]", word)))
+                # 逗号高约 .24 行高，下标 1 高约 .38；小号 c 与逗号一样矮，文字里没有逗号时较宽的才算下标。
+                return self._comma(p) and p[3]-p[1] < .33*self.h and (p[2]-p[0] < .18*self.h or bool(re.search(r"[,;](?=.)", word))
+                                         or p is parts[-1] and word[-1] in ",;")
             scripts = [] if re.search(r"[₀-₉]", word) else [
                 p for p in parts if p[1] > self.base-.31*self.h and p[3] > self.base+.09*self.h
-                and .24*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .12*self.h and not comma(p)]
+                and .24*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .09*self.h and not comma(p)]
             if not re.search(r"[⁰¹²³⁴-⁹]", word):
                 scripts += [p for p in parts if p[3] < self.base-.2*self.h and p not in raised
                             and .28*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .1*self.h]
+            if doubtful and scripts:
+                # 要求首字是正文大小，后面全是下标或叠排的上下标。
+                head, *rest = [p for p in self._unpunctuated(start, stop, parts)[1] if p[3]-p[1] > .2*self.h]
+                if not self._main(head) or not rest or not (self._stacked(rest) or all(
+                        p in scripts and p[3] > self.base for p in rest if not (
+                            p[2]-p[0] < .2*self.h and p[3]-p[1] > .5*self.h))):
+                    continue
             if scripts:
                 body, parts = self._unpunctuated(start, stop, parts)
                 yield start, start+len(body), body, self.bounds(self._with_accents(parts)), [
@@ -1124,15 +1268,21 @@ def _detect(page, detector, lines):
 
 
 def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
-    text = line["text"]
+    text = _FUSED.sub(" ", line["text"])
+    text = re.sub(r"\s{2,}(?=〈)", " ", text)
+    text = re.sub(r"⁻(\d)", lambda m: "⁻"+m[1].translate(_SUPERSCRIPT), text)
+    line = {**line, "text": text}
     hits = [r for r in detections if _covers(fitz.Rect(line["box"]), r)]
     matches = list(_EXPR.finditer(text))
     if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
             and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)
             and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)
-            and not re.search(r"[8=(↓]", text) and not _PICTOGRAPH.search(text)
+            and not re.search(r"[8=(↓{}]", text) and not _NOTE_LABEL.match(text)
+            and not _NOTE.fullmatch(text)
+            and not re.search(r"(?<!\w)[A-Z][a-zA-Z]{1,3}(?!\w)", text) and not _PICTOGRAPH.search(text)
             and all(_PROSE.fullmatch(w.strip(_EDGE_MARKS)) for w in text.split())):
         return text
+    line = _tightened(page, line)
     ink = _Ink(page, line)
     spans = []
     for m in matches:
@@ -1164,6 +1314,9 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     for start, stop, raw, box, scripts in ink.flattened():
         if all(any((s[3]+(-.5, -.5, .5, .5)).contains(b) for s in spans) for b in scripts):
             continue  # 上下标都已在裁片里
+        spans = [s for s in spans if s[1] <= start or s[0] >= stop]
+        spans.append((start, stop, raw, box, "script_geometry"))
+    for start, stop, raw, box in ink.note_label():
         spans = [s for s in spans if s[1] <= start or s[0] >= stop]
         spans.append((start, stop, raw, box, "script_geometry"))
     for hit in hits:
@@ -1211,6 +1364,31 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
         out.extend((text[pos:start], token))
         pos = stop
     return "".join(out) + text[pos:]
+
+
+def _rejoined(page, lines):
+    """同一行被 OCR 切成两段时并回一行；中间有漏掉的墨迹就留两个空格，交给 omitted 去找。"""
+    out = []
+    for line in lines:
+        last = out[-1] if out else None
+        if last and last.get("horizontal", True) and line.get("horizontal", True):
+            a, b = fitz.Rect(last["box"]), fitz.Rect(line["box"])
+            h = min(a.height, b.height)
+            overlap, gap = min(a.y1, b.y1)-max(a.y0, b.y0), b.x0-a.x1
+            if overlap > .6*h and b.x0 > a.x0 and -.5*h < gap < 2.5*h:
+                space = " "
+                if gap > .4*h:
+                    pix = page.get_pixmap(clip=fitz.Rect(a.x1+.5, max(a.y0, b.y0), b.x0-.5, min(a.y1, b.y1)),
+                                          dpi=300, colorspace=fitz.csGRAY, alpha=False)
+                    gray = np.frombuffer(pix.samples, np.uint8)
+                    space = "  " if (gray < 128).sum() > .02*(h*_SCALE)**2 else " "
+                elif gap < 0 and b.height < .8*a.height:
+                    space = ""  # 单独成框的下标
+                keys = {key: value for key, value in last.items() if key != "words"}
+                out[-1] = {**keys, "text": last["text"]+space+line["text"], "box": tuple(a | b)}
+                continue
+        out.append(line)
+    return out
 
 
 def _rotated_table_areas(areas, lines):
@@ -1310,7 +1488,7 @@ class LocalOnnxPerception:
             preserve = vertical or plate or item.kind in ("header_footer", "reference_block")
             origins, maths, processed = [], [], []
             missing = []
-            for line in item.lines:
+            for line in item.lines if preserve else _rejoined(page, item.lines):
                 text = line["text"] if preserve else _inline(
                     page, line, detections, item.kind == "caption", maths, origins, missing, ids)
                 processed.append({"text": text})

@@ -387,6 +387,57 @@ def test_word_run_together_with_prose_is_not_cropped(page):
     assert "(and" in block.source_text
 
 
+@pytest.mark.parametrize("pieces,text,crop,rest", [
+    # 短变量被读成普通单词；真正的标点留在正文里。
+    (["the temperature T", ("sub", "N0"), " for zero field and"], "the temperature Tvo for zero field and", "Tvo", " for"),
+    (["cohesive energy E", ("sub", "co"), ", and bulk modulus"], "cohesive energy Eco, and bulk modulus", "Eco", ", and"),
+    (["elastic modulus C", ("sub", "11"), " in the phase"], "elastic modulus C11 in the phase", "C11", " in"),
+    (["the state of single-Q", ("sub", "z"), " sample results"], "the state of single-Qz sample results", "Qz", " sample"),
+    # 下标 1 被读成逗号。
+    (["the amplitude S", ("sub", "1"), " of the wave varies"], "the amplitude S, of the wave varies", "S,", " of"),
+    # 下标整体脱离主字母。
+    (["somewhat larger value γ".replace("γ", "G"), ("sub", " TN"), " in the alloys"],
+     "somewhat larger value G TN in the alloys", "G TN", " in"),
+])
+def test_变量的下标由墨迹决定(page, pieces, text, crop, rest):
+    block = read(page, text, draw(page, pieces))
+    assert crop in [m.raw_ocr for m in block.inline_maths]
+    token = next(m.id for m in block.inline_maths if m.raw_ocr == crop)
+    assert token+rest in block.source_text
+
+
+@pytest.mark.parametrize("text", ["The first result, for Cr, was found in May and", "In Fig. 3, Mn, V, and Fe are shown by lines"])
+def test_普通短词和逗号不受影响(page, text):
+    block = read(page, text, draw(page, [text]))
+    assert block.source_text == text and not block.inline_maths
+
+
+def test_过高的识别框不影响下标判断(page):
+    right = draw(page, ["jump at the temperature T", ("sub", "SF"), " in chromium"])
+    ir = LocalOnnxPerception().extract_page(
+        page, [dict(text="jump at the temperature TsF in chromium", box=(50, 104, right, 128), confidence=.99)], [])
+    assert [m.raw_ocr for m in ir.blocks[0].inline_maths] == ["TsF"]
+
+
+def test_同一行被切成两段时补回中间的墨迹(page):
+    draw(page, ["wave vector of the state is ", ("draw", diamond), " and obtained a surface"])
+    left = 50+fitz.get_text_length("wave vector of the state is", FONT, 11)
+    start = left+fitz.get_text_length(" ", FONT, 11)+6+fitz.get_text_length(" ", FONT, 11)
+    end = start+fitz.get_text_length("and obtained a surface", FONT, 11)
+    ir = LocalOnnxPerception().extract_page(page, [
+        dict(text="wave vector of the state is", box=(50, 111, left, 123), confidence=.99),
+        dict(text="and obtained a surface", box=(start, 111, end, 123), confidence=.99)], [])
+    assert [b.source_text for b in ir.blocks] == ["wave vector of the state is [MATH_001] and obtained a surface"]
+
+
+def test_邻行的墨迹不进入裁片(page):
+    right = draw(page, ["the amplitude T", ("sub", "SF"), " of the wave varies"])
+    x = 50+fitz.get_text_length("the amplitude T", FONT, 11)
+    page.draw_line((x, 126.5), (x+3, 126.5), width=1)
+    crop, = read(page, "the amplitude TsF of the wave varies", right).inline_maths
+    assert crop.box[3] < 125
+
+
 def test_line_missed_by_text_detection_is_read_again(page):
     lines, areas = column(page, ["coexistent, but the second phase disap-", "pears for large angles.",
                                  "Measurements of the magnetic torque"])

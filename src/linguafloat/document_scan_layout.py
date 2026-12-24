@@ -1234,6 +1234,11 @@ def translate_mixed_layout_pdf(job, translator, output, emit, pages, kinds):
     analyzer = ScanAnalyzer(translator, emit)
     from linguafloat.document_graphics import DocumentEnhancer
     enhancer=DocumentEnhancer(translator,emit)
+    if job.scan_mode == "reflow" and getattr(type(analyzer), "regions", None) is _STANDARD_REGIONS:
+        # 只衔接本次选中的扫描页，不为断句去识别用户没选的页。
+        analyzer.linked_pages = {p: (kinds[p], reference_boxes(boundary, p)) for p in pages if p not in reviewed
+                                 and kinds[p] not in ("digital", "empty") and not reference_page_only(boundary, p)}
+        analyzer.page_irs = {}
     if hasattr(analyzer,'form_owned_tables') and hasattr(enhancer,'analyzer'):
         analyzer.table_analyzer = enhancer.analyzer
         if enhancer.analyzer:

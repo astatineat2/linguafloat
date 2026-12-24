@@ -16,6 +16,7 @@ from .document_fonts import FontPolicyError
 from .document_graphic_layout import GraphicFontMetrics
 from .document_graphics import graphic_font_resolver
 from .document_scan_ir import InlineMathCrop, ScanBlock, ScanPageIR, render_opaque_crop
+from .document_scan_sentences import join_across_pages, join_within_page
 from .document_scan_validation import (
     MATH_TOKEN_RE, normalize_scan_glyphs, validate_math_placeholders_text as validate_math_placeholders,
     validate_scan_translation as _validate_translation, validate_scan_values,
@@ -604,12 +605,41 @@ def translate_scan_page_reflow(source, number, kind, analyzer, digest, translato
         # ScanAnalyzer's cache and pause-aware clock predate simple translators.
         inputs.translator = SimpleNamespace(store=getattr(owner, "store", None), control=JobControl())
     inputs.build = lambda page, kind, lines, areas, digest: (lines, areas)
-    data = inputs.regions(page, kind, digest)
-    if getattr(inputs, "model", None) is not None:
-        analyzer.model = inputs.model
-    if isinstance(data, tuple):
-        backend = perception or LocalOnnxPerception()
-        ir = backend.extract_page(page, *data, page_number=number, reference_boxes=reference_boxes)
+    backend = perception or LocalOnnxPerception()
+    # 相邻扫描页共用同一次识别结果；自带区域的分析器不参与跨页衔接。
+    linked = getattr(analyzer, "linked_pages", None) if "regions" not in vars(analyzer) else None
+    seen = getattr(analyzer, "page_irs", None) if linked else None
+
+    def observe(index):
+        if seen is not None and index in seen:
+            return seen[index]
+        found = inputs.regions(source[index], kind if index == number else linked[index][0], digest)
+        if getattr(inputs, "model", None) is not None:
+            analyzer.model = inputs.model
+        if isinstance(found, tuple):
+            boxes = reference_boxes if index == number else linked[index][1]
+            ir = join_within_page(backend.extract_page(source[index], *found, page_number=index, reference_boxes=boxes))
+            found = replace(ir, blocks=list(ir.blocks))
+        if seen is not None:
+            seen[index] = found
+        return found
+
+    def neighbour(index):
+        if not linked or index not in linked:
+            return None
+        try:
+            found = observe(index)
+        except Cancelled:
+            raise
+        except Exception:
+            return None  # 轮到该页时会照常报告失败原因
+        return found if isinstance(found, ScanPageIR) else None
+
+    data = observe(number)
+    if isinstance(data, ScanPageIR):
+        ir = join_across_pages(neighbour(number-1), data, neighbour(number+1))
+        for old in [index for index in seen or () if index < number]:
+            del seen[old]
         if ir.blocks:
             job = getattr(translator, "job", None)
             return translate_and_render_scan_ir(
