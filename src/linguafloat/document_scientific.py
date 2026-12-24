@@ -815,6 +815,35 @@ def _formula_boundaries(translate_input, placeholders):
     return kinds
 
 
+_ELEMENT = ('(?:A[cglmrstu]|B[aeihkr]?|C[adeflmnorsu]?|D[bsy]|E[rsu]|F[elmr]?|G[ade]|H[efgos]?|I[nr]?|Kr?|L[airuv]|M[dgnot]'
+            '|N[abdeiop]?|Os?|P[abdmortu]?|R[abefghnu]|S[bcegimnr]?|T[abcehilm]|U|V|W|Xe|Yb?|Z[nr])')
+_ELEMENT_TAIL = re.compile(r'(?<![A-Za-z])(' + _ELEMENT + r'+)$')
+# 这些也是英文单词或缩写，单独出现时不能当成元素符号。
+_NOT_ELEMENT = {'In', 'As', 'At', 'No', 'He', 'Be', 'Os'}
+
+
+def _glued_symbol(prefix):
+    """紧贴在公式前的元素符号，如 Mn 与下标 3；没有则返回空。"""
+    m = _ELEMENT_TAIL.search(STYLE_TAG.sub('', prefix))
+    return m[1] if m and re.search('[a-z]', m[1]) and m[1] not in _NOT_ELEMENT else ''
+
+
+def _lost_glued_text(translate_input, output, placeholders):
+    """公式两侧属于同一个记号的文字必须跟着公式走，否则 Mn3X 会只剩 3X。"""
+    source, target = (STYLE_TAG.sub('', s) for s in (translate_input.unicode, output))
+    for p in placeholders:
+        before, _, after = source.partition(p.placeholder)
+        moved = target.partition(p.placeholder)
+        if (symbol := _glued_symbol(before)) and _glued_symbol(moved[0]) != symbol:
+            return symbol
+        glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character) if p.formula else ''
+        # 左括号在公式里、缩写在正文里：缩写一丢就只剩半个括号。
+        acronym = re.match(r'\s*([A-Z]{2,})\s*\)', after) if glyphs.rstrip().endswith('(') else None
+        if acronym and not re.match(r'\s*[^（）()]{0,12}' + acronym[1], moved[2]):
+            return acronym[1]
+    return ''
+
+
 def _order_key(translate_input):
     """公式换位许可的缓存键：绑定原文和每个公式的字形，换一段或换一个公式都不通用。"""
     glyphs = [(p.placeholder, ''.join(c.char_unicode or '' for c in p.formula.pdf_character))
@@ -849,6 +878,8 @@ def _formula_boundary_problem(translate_input, output, *, reordered=False):
     before, after = pattern.findall(translate_input.unicode), pattern.findall(output)
     if unknown or (sorted(before) != sorted(after) if reordered else before != after):
         return '重组后的公式标记丢失、增加或顺序变化'
+    if lost := _lost_glued_text(translate_input, output, placeholders):
+        return f'与公式相连的 {lost} 丢失或分离'
     for slot, tail in _percentage_continuations(translate_input):
         if not output.partition(slot)[2].startswith(tail):
             return '公式末尾整数与后续百分数的小数部分不匹配'
@@ -1180,6 +1211,10 @@ def _translate_slot_sentences(ti, translator, budget):
             for i, s in enumerate(sentences) if re.search(r'[A-Za-z]{2,}', STYLE_TAG.sub('', _SLOT.sub(' ', s)))]
     if not rows:
         return None
+    for row in rows:
+        # 缩写检查会拒绝只写中文全称的译文，先在请求里说明，免得白费一次纠错。
+        if terms := plural_identifiers(row['input']):
+            row['keep'] = terms
     groups, size = [[]], 0
     for row in rows:
         weight = row['input'].count('</k')*100 + len(row['input'])
@@ -1199,11 +1234,15 @@ def _translate_slot_sentences(ti, translator, budget):
             'Formulas may change order whenever Chinese word order requires it, but every formula must keep '
             'the same grammatical and physical role as in the source: never exchange a condition with a result, '
             'or one variable, sample or citation with another. '
+            'Text touching a formula, such as Mn<k3>3X</k3>, is one symbol: keep it attached as Mn<k3/>. '
             'With the formulas in place the string must be a complete and grammatical sentence. '
             'Every predicate, object, negation and qualification must survive. '
             'If the input starts or ends in the middle of a sentence, leave it unfinished there; do not guess a cut word. '
             'Never use an ellipsis to stand for missing words. '
             'Preserve every style tag, number and scientific identifier. A check field is a correction instruction, not text to translate.')
+        if any('keep' in row for row in packet):
+            messages[0]['content'] += (' The literal abbreviations listed in keep must appear in that output, '
+                                       'even when their Chinese names are used.')
         messages[1]['content'] = json.dumps(dict(sentences=packet), ensure_ascii=False)
         return messages
 
@@ -1484,6 +1523,9 @@ def translate_formula_segments(translate_input, translator, *, whole_sentences=T
         index = item['id']
         if not reason and index and pieces[index-1] in anchors and _starts_identifier(value):
             return '构型前缀后误接了编号而非酶名'
+        symbol = _glued_symbol(item['input']) if index+1 < len(pieces) else ''
+        if not reason and symbol and _glued_symbol(value) != symbol:
+            return f'片段末尾与公式相连的 {symbol} 丢失或分离'
         if (not reason and split_head and index==2 and isinstance(values.get(0),str)
                 and not _has_crystal_head(values[0]+value)):
             return '跨公式重组后遗漏了晶体结构主语'

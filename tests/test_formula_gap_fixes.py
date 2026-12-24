@@ -101,6 +101,36 @@ def test_换位许可只对核准的段落公式和顺序有效(translator):
     assert not order_approved(ti, good, None)
 
 
+def test_紧贴公式的元素符号和括号内缩写不得丢失(translator):
+    ti = formula_input('It is allowed in the Mn{v1}compounds.', '3X')
+    assert check_formula_tokens(ti, '在 Mn{v1} 化合物中允许。')
+    assert not check_formula_tokens(ti, '在 {v1} 化合物中允许。')
+    assert not check_formula_tokens(ti, '在 {v1} 化合物 Mn 中允许。')
+    calls = reply(translator, [dict(id=0, output='在 <k1/> 化合物中允许。')], [dict(id=0, output='在 Mn<k1/> 化合物中允许。')])
+    assert translate_formula_segments(ti, translator) == '在 Mn{v1} 化合物中允许。'
+    assert 'Mn' in json.loads(calls[1][1]['content'])['sentences'][0]['check']
+    spot = formula_input('Focused with {v1}FWHM) diameter.', 'a 3 μm (')
+    assert check_formula_tokens(spot, '聚焦直径为 {v1}FWHM）。')
+    assert not check_formula_tokens(spot, '聚焦直径为 {v1}。')
+
+
+def test_公式前的普通单词和缩写不当成元素符号():
+    for word in ('In', 'As', 'SOC', 'AFMs', 'the'):
+        ti = formula_input(word+'{v1}we see a change.', 'x')
+        assert check_formula_tokens(ti, '我们在 {v1} 中看到变化。')
+    # 有空格隔开的元素符号不属于同一个记号。
+    assert check_formula_tokens(formula_input('For Fe {v1} is small.', 'x'), '{v1} 对 Fe 较小。')
+
+
+def test_要求保留的复数缩写写进请求且只在需要时出现(translator):
+    calls = reply(translator, [dict(id=0, output='AFM 中的 <k1/> 较大。')])
+    assert translate_formula_segments(formula_input('The {v1} is large in AFMs.', 'σ'), translator) == 'AFM 中的 {v1} 较大。'
+    assert json.loads(calls[0][1]['content'])['sentences'][0]['keep'] == ['AFM']
+    calls = reply(translator, [dict(id=0, output='SCA <k1/>与<k2/>无关。')])
+    translate_formula_segments(formula_input(SCA, 'σ', 'Γ'), translator)
+    assert 'keep' not in json.loads(calls[0][1]['content'])['sentences'][0]
+
+
 def test_只有不合格的那一句退回碎片译法(translator):
     ti = formula_input('First {v1} was measured. Then {v2} increased.', 'A', 'B')
     calls = reply(translator,
