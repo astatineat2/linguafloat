@@ -131,8 +131,12 @@ def test_microscopic_word_space_is_not_a_formula_or_style_anchor():
     restore_source_styles(NS(pdf_paragraph=[p]))
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     engine = NS(process_formula=lambda f,i,p: FormulaPlaceholder(i,f,'{v1}',''))
-    value = styled_translate_input(engine, p, lambda *a: None)
-    assert value.unicode.startswith('of to') and len(value.placeholders) == 1
+    # 词间空格并回正文后不再有样式片段，由引擎原有路径处理；这里只核对片段。
+    untouched = object()
+    assert styled_translate_input(engine, p, lambda *a: untouched) is untouched
+    runs = [part for part in p.pdf_paragraph_composition if part.pdf_same_style_characters]
+    assert ''.join(c.char_unicode for c in runs[0].pdf_same_style_characters.pdf_character).startswith('of to')
+    assert sum(bool(part.pdf_formula) for part in p.pdf_paragraph_composition) == 1
 
 
 def test_journal_prefixes_never_enter_translated_title():

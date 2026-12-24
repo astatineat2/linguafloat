@@ -932,6 +932,17 @@ def _restore_repair_numbers(text, values):
     return None if '[[Q' in result else result
 
 
+_ELLIPSIS = re.compile(r'(?:[…⋯]\s*)+|\.(?:\s?\.){2,}|。{3,}|[·⋅](?:\s?[·⋅]){2,}')
+
+
+def added_ellipsis(source, output):
+    """译文多出原文没有的省略号，说明模型拿它代替了没译出的内容。"""
+    if not isinstance(output, str):
+        return False
+    count = lambda s: len(_ELLIPSIS.findall(STYLE_TAG.sub('', s)))
+    return count(output) > count(source)
+
+
 def _formula_fragment_problem(source, text, tokens):
     if not isinstance(text, str):
         return "片段译文不是文字"
@@ -942,6 +953,8 @@ def _formula_fragment_problem(source, text, tokens):
     from linguafloat.document_richtext import style_structure_matches
     if not style_structure_matches(source, text, fragments=True):
         return "片段格式标签丢失、增加或嵌套关系变化"
+    if added_ellipsis(source, text):
+        return "片段用省略号代替了未译内容"
     problem, _ = assess_quantities(source, text)
     if problem:
         return problem
@@ -1071,7 +1084,179 @@ def _translate_label_sentences(ti, translator, budget):
         return None
 
 
-def translate_formula_segments(translate_input, translator):
+_SENTENCE_END = re.compile(r'(?<=[.!?])\s+(?=[A-Z])')
+_ABBREVIATION = re.compile(r'(?:\b(?:Figs?|Eqs?|Refs?|Secs?|Tabs?|Nos?|Dr|Prof|vs|cf|al|e\.g|i\.e|approx|resp)|\b[A-Z])\.$', re.I)
+_SLOT = re.compile(r'\{[vV]\d+\}')
+
+
+def _slot_sentences(raw):
+    """按句切分；缩写后不切，也不从格式标签中间切开。"""
+    parts, start = [], 0
+    for m in _SENTENCE_END.finditer(raw):
+        piece = raw[start:m.start()]
+        plain = STYLE_TAG.sub('', piece)
+        opened = len(re.findall(r'<(?!/)[^<>]*>', piece)) - piece.count('</')
+        if opened or _ABBREVIATION.search(plain):
+            continue
+        parts.append(piece)
+        start = m.end()
+    parts.append(raw[start:])
+    return [p for p in parts if p.strip()]
+
+
+def _slot_sentence_problem(source, gaps):
+    """核对一整句：gaps 是公式槽位前后的各段文字。"""
+    anchors = _SLOT.findall(source)
+    if not isinstance(gaps, list) or not all(isinstance(g, str) for g in gaps):
+        return '译文格式不是文字数组'
+    if len(gaps) != len(anchors)+1:
+        return f'应返回 {len(anchors)+1} 段文字，实际 {len(gaps)} 段'
+    prose = ' '.join(gaps)
+    if re.search(r'</?k\d+>', prose):
+        return '译文重复了公式槽位'
+    if not re.search(r'[\u3400-\u9fff]', prose):
+        return '整句未译成中文'
+    before = _SLOT.sub(' ', source)
+    if problem := _formula_fragment_problem(before, prose, anchors):
+        return problem
+    # 一句话只剩虚词时，数值和标签检查都看不出谓语已经丢了。
+    words = re.findall(r'\b[a-z]{2,}\b', STYLE_TAG.sub('', before))
+    if len(words) >= 3 and len(re.findall(r'[\u3400-\u9fff]', prose))*2 < len(words):
+        return '整句译文过短，可能漏译谓语'
+    ids = r'(?<![a-zA-Z0-9])[a-zA-Z]{2,}\d+[a-zA-Z0-9]*'
+    plain = lambda s: sorted(re.findall(ids, STYLE_TAG.sub('', s)))
+    if plain(before) != plain(prose):
+        return '科学标识缺失或改变'
+    return ''
+
+
+def _translate_slot_sentences(ti, translator, budget):
+    """整句翻译，公式留在固定槽位；避免把句子切碎后各译各的。
+
+    不合格的句子只补一次，再不行就仅把那一句交给逐片段补译。
+    """
+    job = getattr(translator, 'job', None)
+    if getattr(job, 'target', None) not in ('zh-Hans', 'zh-Hant'):
+        return None
+    from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
+    raw, tags = ti.unicode, {}
+    formulas = [p for p in ti.placeholders if isinstance(p, FormulaPlaceholder)]
+    for i, p in enumerate(formulas, 1):
+        glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character).strip() if p.formula else ''
+        if not glyphs or raw.count(p.placeholder) != 1:
+            return None
+        tags[p.placeholder] = f"<k{i}>{re.sub(r'[<>]', ' ', glyphs)[:80]}</k{i}>"
+    if not tags or set(_SLOT.findall(raw)) != set(tags):
+        return None
+    sentences = _slot_sentences(raw)
+    rows = [dict(id=i, input=_SLOT.sub(lambda m: tags[m[0]], s), slots=[tags[t] for t in _SLOT.findall(s)])
+            for i, s in enumerate(sentences) if re.search(r'[A-Za-z]{2,}', STYLE_TAG.sub('', _SLOT.sub(' ', s)))]
+    if not rows:
+        return None
+    groups, size = [[]], 0
+    for row in rows:
+        weight = len(row['slots'])*100 + len(row['input'])
+        if groups[-1] and size+weight > 3000:
+            groups.append([])
+            size = 0
+        groups[-1].append(row)
+        size += weight
+
+    def build(packet):
+        messages = translator.messages('')
+        messages[0]['content'] += (
+            ' Sentence-slot translation v1. Translate WHOLE sentences into faithful, natural Chinese. '
+            'Return a JSON array of {id,output}, where output is an ARRAY of Chinese strings. '
+            'The page already prints every formula listed in slots, in that fixed order. '
+            'With n slots return exactly n+1 strings: the text before, between and after the slots; an empty string is allowed. '
+            'Read together with the formulas in place, the strings must form a complete and grammatical sentence. '
+            'Compose the whole sentence first, rephrasing or using a following clause so the formulas keep their order, '
+            'then cut it at the slots. Every predicate, object, negation and qualification must survive. '
+            'Never use an ellipsis to stand for missing words. Never repeat a slot or a k tag in your strings. '
+            'Preserve every style tag, number and scientific identifier. A check field is a correction instruction, not text to translate.')
+        messages[1]['content'] = json.dumps(dict(sentences=packet), ensure_ascii=False)
+        return messages
+
+    offline = getattr(job, 'relayout_only', False)
+    store = getattr(translator, 'store', None)
+    def ask(packet, part):
+        messages = build(packet)
+        # 仅重新排版时，缺缓存不算段落失败，退回原有路径查旧缓存。
+        if offline and (store is None or store.get(translator.cache_key(messages)) is None):
+            return None, messages
+        reply = _repair_request(translator, messages, budget=budget, part=part)
+        try:
+            return _formula_reply(reply, packet), messages
+        except ValueError:
+            return {}, messages
+
+    record = getattr(translator, 'record_fragment_rejection', None)
+    done = {}
+
+    def sentence_input(source):
+        part = copy.copy(ti)
+        part.unicode = source
+        anchors = _SLOT.findall(source)
+        part.placeholders = [p for p in ti.placeholders if getattr(p, 'placeholder', None) in anchors
+                             or getattr(p, 'left_placeholder', None) and p.left_placeholder in source]
+        return part
+
+    def assemble(source, gaps):
+        return gaps[0]+''.join(t+g for t, g in zip(_SLOT.findall(source), gaps[1:]))
+
+    for n, group in enumerate(groups, 1):
+        suffix = f' {n}/{len(groups)}' if len(groups) > 1 else ''
+        values, first = ask(group, '公式整句翻译'+suffix)
+        if values is None:
+            return None
+        def check(rows_, values_, stage):
+            bad = []
+            for row in rows_:
+                gaps = values_.get(row['id'])
+                source = sentences[row['id']]
+                problem = _slot_sentence_problem(source, gaps)
+                if not problem:
+                    part = sentence_input(source)
+                    problem = _formula_boundary_problem(part, restore_percentage_continuations(part, assemble(source, gaps)))
+                if problem:
+                    bad.append((row, problem))
+                    if record:
+                        record(dict(id=row['id'], input=row['input']), json.dumps(gaps, ensure_ascii=False), None, problem, '', stage, None)
+                else:
+                    done[row['id']] = gaps
+            return bad
+        bad = check(group, values, '整句翻译')
+        if not bad:
+            continue
+        if store is not None and not offline:
+            store.discard(translator.cache_key(first))
+        if not offline:
+            values, second = ask([dict(row, check=problem) for row, problem in bad], '公式整句翻译 · 纠错'+suffix)
+            bad = check([row for row, _ in bad], values, '整句纠错')
+            if bad and store is not None:
+                store.discard(translator.cache_key(second))
+        try:
+            for row, _ in bad:
+                part = sentence_input(sentences[row['id']])
+                done[row['id']] = _SLOT.split(translate_formula_segments(part, translator, whole_sentences=False))
+        finally:
+            # 失败时未完成的句子记为空，下次只补这些句子，不重付整组。
+            if store is not None and not offline:
+                store.put(translator.cache_key(first), json.dumps(
+                    [dict(id=row['id'], output=done.get(row['id'])) for row in group], ensure_ascii=False))
+    out = []
+    for i, s in enumerate(sentences):
+        gaps = done.get(i)
+        out.append(assemble(s, gaps).strip() if gaps else s)
+    result = restore_percentage_continuations(ti, ''.join(out))
+    return result if check_formula_tokens(ti, result) else None
+
+
+# 同一片段连续失败这么多次后停止，不再原样重发。
+MAX_FRAGMENT_ATTEMPTS = 4
+
+
+def translate_formula_segments(translate_input, translator, *, whole_sentences=True):
     """Reconstruct immutable formulas around translated, explicitly keyed prose."""
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     from linguafloat.document_core import DocumentError, formula_content_repair_limit
@@ -1113,6 +1298,8 @@ def translate_formula_segments(translate_input, translator):
         return translate_input.unicode
     budget = [max(0, min(3, int(getattr(translator, "retries", 0))))]
     complete = _translate_label_sentences(translate_input, translator, budget)
+    if complete is None and whole_sentences:
+        complete = _translate_slot_sentences(translate_input, translator, budget)
     if complete is not None:
         return complete
     messages = translator.messages("")
@@ -1123,6 +1310,7 @@ def translate_formula_segments(translate_input, translator):
         " Preserve all style tags exactly, including their nesting and scope; never merge or remove spans."
         " Preserve numbers exactly, including a trailing decimal point next to a protected formula."
         " Fragments may begin or end with incomplete sentences."
+        " Leave an incomplete fragment incomplete; never add an ellipsis for the missing part."
         " Do not translate or output context. Do not add explanations or Markdown fences.")
     messages[1]["content"] = json.dumps(dict(fragments=fragments, context=translate_input.unicode), ensure_ascii=False)
     constraints=[]
@@ -1201,6 +1389,7 @@ def translate_formula_segments(translate_input, translator):
 
     def _request_chunk(chunk_items, part_label):
         chunk_msgs = _chunk_messages(chunk_items)
+        failures = 0
         while True:
             if time.monotonic() >= repair_deadline:
                 if partial_key and accepted:
@@ -1220,6 +1409,9 @@ def translate_formula_segments(translate_input, translator):
                 return _formula_reply(response, chunk_items)
             except ValueError as exc:
                 discard(chunk_msgs)
+                failures += 1
+                if failures >= MAX_FRAGMENT_ATTEMPTS:
+                    stop(f"{exc}；连续 {failures} 次返回格式不合格，已停止重试")
                 reserve(str(exc))
 
     previous={}
@@ -1333,10 +1525,16 @@ def translate_formula_segments(translate_input, translator):
         if constraints: single[0]['content']+=' '+' '.join(c for c in constraints if c.startswith(f'Fragment {identity}:'))
         text = values[identity]
         context_repair_tried = False
+        attempts = 0
         while problem:
             diff = _numeric_difference(source, text, problem)
             if diff or not evidence:
                 evidence = f'片段 {identity}'+('；'+diff if diff else '')
+            if attempts >= MAX_FRAGMENT_ATTEMPTS:
+                if partial_key and accepted:
+                    store.put(partial_key,json.dumps(accepted,ensure_ascii=False))
+                stop(f"片段 {identity}：{problem}；连续 {attempts} 次纠错仍不合格，已停止重试")
+            attempts += 1
             reserve(f"片段 {identity}：{problem}")
             request = single
             locked = None
@@ -1354,6 +1552,10 @@ def translate_formula_segments(translate_input, translator):
             else:
                 if diff:
                     single[1]['content'] = json.dumps(dict(fragment=source, context=translate_input.unicode[:6000], numeric_check=diff),ensure_ascii=False)
+                elif attempts > 1:
+                    # 带上被拒原因，避免把刚失败的提示词原样重发。
+                    single[1]['content'] = json.dumps(dict(fragment=source, context=translate_input.unicode[:6000],
+                        check=problem, attempt=attempts),ensure_ascii=False)
                 context_repair_tried = True
             text = _repair_request(translator, request, budget=budget, part=f"公式间文字补译 · 片段 {identity}")
             returned_text = text

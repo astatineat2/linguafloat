@@ -31,6 +31,18 @@ def acceptance_date_mismatch(source, target):
         return f'Accepted {month} {day}, {year}；译文接受日期 {actual[0]}年{actual[1]}月{actual[2]}日'
 
 
+_ELLIPSIS = re.compile(r'(?:[…⋯]\s*)+|\.(?:\s?\.){2,}|。{3,}')
+
+
+def added_ellipsis(source, target):
+    """译文比原文多出省略号，多半是模型拿它代替了没译出的内容。"""
+    before, after = len(_ELLIPSIS.findall(source)), len(_ELLIPSIS.findall(target))
+    if after <= before:
+        return ''
+    shown = [re.sub(r'\s+', ' ', target[max(0, m.start()-14):m.end()+14]) for m in _ELLIPSIS.finditer(target)][:5]
+    return f'原文 {before} 处省略号，译文 {after} 处：' + '；'.join(shown)
+
+
 def narrative(text):
     words = re.findall(r"[A-Za-z]+",text.lower())
     if len(words)<15: return False
@@ -498,6 +510,8 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics
             target_text = target.get_text()
             if total == 1 and (date_issue := acceptance_date_mismatch(orig_text, target_text)):
                 flag('acceptance-date-changed', page, date_issue)
+            if total == 1 and (issue := added_ellipsis(orig_text, target_text)):
+                flag('added-ellipsis', page, issue)
             if total == 1 and (issue := interrupted_probability(orig_text, target_text)):
                 flag('interrupted-probability',page,issue)
             if total == 1:

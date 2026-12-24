@@ -5,6 +5,7 @@ import copy
 import re
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from babeldoc.format.pdf.document_il import PdfFormula
 
 
@@ -77,13 +78,74 @@ def caption_formula(char):
                          x_offset=0, y_offset=0, x_advance=0)
 
 
+_FILL_COLOUR = frozenset('g rg k cs sc scn'.split())
+_STROKE_COLOUR = frozenset('G RG K CS SC SCN'.split())
+_LINE_STATE = frozenset('w J j M d ri i gs'.split())
+
+
+@lru_cache(maxsize=4096)
+def _effective_state(text):
+    """把图形状态的设置历史化简成实际生效的状态。
+
+    有的 PDF 每写一个词就重新设置一次状态，历史越来越长而效果不变。
+    填充色、描边色各自只有最后一次设置生效；线型和 gs 可能互相覆盖，
+    因此保持先后顺序，只去掉同名的旧设置。遇到其他操作符（裁剪、变换等）
+    就保留完整历史。
+    """
+    operands, fill, stroke, lines = [], [], [], {}
+    for token in text.split():
+        if not re.fullmatch(r"[A-Za-z]+[*]?", token):
+            operands.append(token)
+            continue
+        step = ' '.join(operands + [token])
+        if token in _FILL_COLOUR or token in _STROKE_COLOUR:
+            colour = fill if token in _FILL_COLOUR else stroke
+            if token.lower() in {'sc', 'scn'}:
+                # 分量依附于当前色彩空间，只替换上一次的分量。
+                colour[:] = [c for c in colour if c.rsplit(' ', 1)[-1].lower() not in {'sc', 'scn'}]
+            else:
+                colour.clear()
+            colour.append(step)
+        elif token in _LINE_STATE and (token != 'gs' or len(operands) == 1):
+            key = step if token == 'gs' else token
+            lines.pop(key, None)
+            lines[key] = step
+        else:
+            return text
+        operands = []
+    if operands:
+        return text
+    return ' '.join([*lines.values(), *stroke, *fill])
+
+
+def _join_word_spaces(parts):
+    """词间空格常用另一种字体绘制；两侧样式相同时并成一段，不逐词加标签。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part, PdfSameStyleCharacters
+    from linguafloat.document_geometry import union
+    result = []
+    for part in parts:
+        run = part.pdf_same_style_characters
+        if run and len(result) >= 2 and result[-1].pdf_same_style_characters and result[-2].pdf_same_style_characters:
+            left, gap = (p.pdf_same_style_characters for p in result[-2:])
+            visible = lambda r: [c for c in r.pdf_character if (c.char_unicode or '').strip()]
+            before, after = visible(left), visible(run)
+            if (before and after and not visible(gap) and before[-1].xobj_id == after[0].xobj_id
+                    and _style_key(left.pdf_style) == _style_key(run.pdf_style)):
+                chars = [*left.pdf_character, *gap.pdf_character, *run.pdf_character]
+                result[-2:] = [Part(pdf_same_style_characters=PdfSameStyleCharacters(
+                    box=union([c.box for c in chars]), pdf_style=left.pdf_style, pdf_character=chars))]
+                continue
+        result.append(part)
+    return result
+
+
 def _style_key(style):
     if style is None:
         return None
     state = style.graphic_state.passthrough_per_char_instruction if style.graphic_state else None
     # Deferred instructions are distinct objects even when they draw identically.
     # Compare their complete materialized value; retain colours and clipping.
-    return (style.font_id, round(style.font_size or 0, 6), str(state) if state is not None else None)
+    return (style.font_id, round(style.font_size or 0, 6), _effective_state(str(state)) if state is not None else None)
 
 
 def remember_caption_markers(page):
@@ -174,6 +236,7 @@ def restore_source_styles(page, remembered=None):
                 flush()
                 result.append(part)
         flush()
+        result = _join_word_spaces(result)
         paragraph.pdf_paragraph_composition = result
         if paragraph.pdf_style and _style_key(paragraph.pdf_style)[2] is None:
             # The extractor sometimes drops base graphic state but retains it on

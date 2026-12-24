@@ -1339,7 +1339,7 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_structures(page, structure))
                 exclude_graphic_glyphs(page, policy.graphic_regions.get(page.page_number, []))
                 exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind'] in {'identifier', 'recurring_footer'}])
-                exclude_graphic_glyphs(page, [p for p in policy.frontmatter.get(page.page_number, ()) if p.get('restore_links')])
+                exclude_graphic_glyphs(page, policy.frontmatter.get(page.page_number, ()))
                 policy.exclude_frontmatter(page)
                 from linguafloat.document_references import filter_layout_paragraphs
                 for paragraph in page.pdf_paragraph:
@@ -1444,10 +1444,11 @@ class LayoutPolicy:
 
         def valid(translate_input, text):
             from linguafloat.document_quantities import assess
-            from linguafloat.document_scientific import (check_formula_tokens,
+            from linguafloat.document_scientific import (check_formula_tokens, added_ellipsis,
                                                         missing_body_translation, missing_plural_identifiers, lost_elevated_comparison)
             from linguafloat.document_richtext import validate_styles, caption_brackets_match
             return (isinstance(text,str) and check_formula_tokens(translate_input, text) and validate_styles(translate_input, text)
+                        and not added_ellipsis(translate_input.unicode, text)
                         and not assess(translate_input.unicode,text)[0]
                         and caption_brackets_match(translate_input, text)
                         and not missing_plural_identifiers(translate_input.unicode,text)

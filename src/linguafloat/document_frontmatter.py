@@ -31,11 +31,18 @@ def plan_frontmatter(page):
             ordered=sorted(lines,key=lambda l:l['box'][1]); starts=[ordered.index(l) for l in affiliations]
             for i,k in enumerate(starts):
                 group=dict(ordered[k]);end=starts[i+1] if i+1<len(starts) else len(ordered)
+                size=max(s['size'] for s in ordered[k]['spans'])
                 for row in ordered[k+1:end]:
                     rect=fitz.Rect(row['box']);prev=fitz.Rect(group['box']);height=fitz.Rect(ordered[k]['box']).height
-                    if (not -1.5<=rect.y0-prev.y1<=height*.65 or abs(rect.x0-prev.x0)>3
-                            or re.match(r'^[*#\d]|https?://',row['text']) or '@' in row['text']
-                            or abs(rect.height-height)>2 or (i+1==len(starts) and not group['text'].rstrip().endswith((',', ' of',' and')))):
+                    # 居中排版的续行与上一行中心对齐，左边并不对齐。
+                    same_center=centered and abs((rect.x0+rect.x1)/2-(prev.x0+prev.x1)/2)<3
+                    # 地址可以用门牌号开头；单位编号紧贴单位名，且会命中单位关键词。
+                    street=(group['text'].rstrip().endswith(',') and re.match(r'^\d+[A-Za-z]?\s+[A-Z]',row['text'])
+                            and not any(row['text'] == l['text'] for l in affiliations))
+                    same_size=abs(max(s['size'] for s in row['spans'])-size)<=.5
+                    if (not -1.5<=rect.y0-prev.y1<=height*.65 or (abs(rect.x0-prev.x0)>3 and not same_center)
+                            or (re.match(r'^[*#\d]|https?://',row['text']) and not street) or '@' in row['text']
+                            or (abs(rect.height-height)>2 and not same_size) or (i+1==len(starts) and not group['text'].rstrip().endswith((',', ' of',' and')))):
                         if i+1<len(starts):groups=[];break
                         break
                     group=dict(text=group['text']+' '+row['text'],box=list(prev|rect),spans=group['spans']+row['spans'])
@@ -54,7 +61,8 @@ def plan_frontmatter(page):
             l = authors[0]
             plans.append(dict(kind="authors", box=[left, l["box"][1]-1, right, l["box"][3]+1], lines=[l]))
         top, bottom = min(l["box"][1] for l in affiliations), max(l["box"][3] for l in affiliations)
-        next_y = min((l["box"][1] for l in lines if l["box"][1] > bottom+1), default=bottom+5)
+        # 下一行的边框可能与单位末行略有重叠（如收稿日期），按行中心判断先后。
+        next_y = min((l["box"][1] for l in lines if (l["box"][1]+l["box"][3])/2 > bottom+1), default=bottom+5)
         prev_y=max((l['box'][3] for l in lines if l['box'][3]<top),default=top-2)
         plans.append(dict(kind="affiliations", box=[left, max(top-1,(prev_y+top)/2), right, min((next_y+bottom)/2,bottom+5)],
                           lines=sorted(affiliations, key=lambda l:l["box"][1])))
@@ -201,6 +209,16 @@ def centered_overlay(page, plan, texts, target, control, font_pair=("", "")):
 
 
 def repair_frontmatter(source, page, translator):
+    # 用完还原位置，否则后面的校对请求会被误记成“作者单位”。
+    previous = getattr(translator, 'location', None)
+    try:
+        return _repair_frontmatter(source, page, translator)
+    finally:
+        if previous is not None:
+            translator.location = previous
+
+
+def _repair_frontmatter(source, page, translator):
     import pymupdf as fitz
     from linguafloat.document_core import DocumentError
     records = []
