@@ -2,7 +2,7 @@
 import pytest
 
 from linguafloat.document_scan_ir import ScanBlock
-from linguafloat.document_scan_reflow import _Rejected, _rejoin_names, _translate_block, _validate
+from linguafloat.document_scan_reflow import _Rejected, _rejoin_names, _translate_block, _unify_terms, _validate
 
 
 def _block(text):
@@ -40,3 +40,14 @@ def test_误译后带提示重译():
 def test_人名里的换行连字符():
     source = "So-nin points out, and the de Haas-van Alphen effect in a Drude-type model"
     assert _rejoin_names(source, "So-nin 指出，Drude-type 模型的 de Haas-van Alphen 效应") == "Sonin 指出，Drude-type 模型的 de Haas-van Alphen 效应"
+
+
+@pytest.mark.parametrize("source,value,wanted", [
+    ("The Néel transition", "奈尔转变", "Néel 转变"),
+    ("above the Néel temperature", "在尼尔温度以上，Néel 温度", "在 Néel 温度以上，Néel 温度"),
+    ("B. Spin-flip transition", "B. 自旋翻转跃迁", "B. 自旋翻转转变"),
+    ("an electronic transition of a molecule", "分子的电子跃迁", "分子的电子跃迁"),
+    ("an electron spin flip", "自旋翻转跃迁", "自旋翻转跃迁"),
+])
+def test_同一术语统一写法(source, value, wanted):
+    assert _unify_terms(source, value) == wanted

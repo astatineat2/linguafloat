@@ -153,7 +153,8 @@ def _classify(page, lines, areas, refs):
             kind = "title" if r.y0 < .2*height and r.width > .3*width else "heading"
         elif label == "heading" or text.upper() == "CONTENTS":
             kind = "heading"
-        elif _NUMBER.search(text) and _display(text) and r.x1 > width*.4:
+        elif _NUMBER.search(text) and not text.endswith("(0)") and _display(text) and r.x1 > width*.4:
+            # 公式不会编号为 0，χ₀(0) 末尾的括号是自变量。
             kind = "display_equation"
         else:
             kind = "paragraph"
@@ -406,7 +407,7 @@ _EDGE_MARKS = ".,;:()[]\"“”‘’'"
 # 扫描论文正文里不会出现的图形符号（q̂ 读成 ♀）。
 _PICTOGRAPH = re.compile(r"[\u2600-\u27bf]")
 # 句中变量后面直接连着的英文虚词（S3/S1and）。
-_FUSED = re.compile(r"(?<=[A-Z]\d)(?=(?:and|or|is|are|in|of|for|to|at|with|the)\b)")
+_FUSED = re.compile(r"(?<=[A-Z]\d)(?=\(?(?:and|or|is|are|in|of|for|to|at|with|the)\b)")
 # 表注序号：行首一个小写字母，后面是大写开头的作者名。
 _NOTE_LABEL = re.compile(r"[a-z](?=\s?[A-Z][a-z]+\b)")
 _NOTE = re.compile(r"[A-Z][a-z]+\b[\w .,]*\(\d{4}\)\.")
@@ -773,7 +774,11 @@ class _Ink:
             return self._words
         if len(tokens) < 3:
             # 一两个词的短行无法统计比例，只在词间空白的个数正好相符时对位。
-            breaks = [i for i, (p, q) in enumerate(zip(segments, segments[1:]), 1) if q[0]-p[1] > .3*self.h]
+            gaps = [q[0]-p[1] for p, q in zip(segments, segments[1:])]
+            breaks = [i for i, gap in enumerate(gaps, 1) if gap > .3*self.h]
+            if len(tokens) == 2 and not breaks and gaps and max(gaps) > .22*self.h and (
+                    sum(gap > .6*max(gaps) for gap in gaps) == 1):
+                breaks = [gaps.index(max(gaps))+1]  # 排得紧的行，唯一明显的空隙就是词距
             if len(tokens) == 1 and len(self.text) > 3:
                 breaks = []  # 单个式子内部的空隙不是词间空白
             if len(breaks) == len(tokens)-1:
@@ -1146,6 +1151,12 @@ class _Ink:
         """很长的等式按等号分段，各段单独判断，免得把数值也裁成图。"""
         word = self.text[start:stop]
         compound = re.match(r"[a-z]{3,}-(?=[A-Z][a-z]?\W*$)", word)
+        if re.match(r"[∆Δ]\d-[a-z]{3}", word):
+            # ∆5-symmetry：只看连字符前的变量。
+            dash = next((p for p in sorted(parts) if p[3]-p[1] < .18*self.h and p[1] > self.base-.35*self.h
+                         and p[3] < self.base-.08*self.h), None)
+            before = [p for p in parts if dash and p[2] <= dash[0]+1]
+            return [(start, start+2, before)] if before else [(start, stop, parts)]
         if compound:
             # single-Qz：连字符前是要翻译的单词，只看后面的变量。
             dash = [p for p in parts if p[3]-p[1] < .15*self.h and .15*self.h < p[2]-p[0] < .5*self.h
@@ -1218,12 +1229,17 @@ class _Ink:
                 continue
             # 与英文单词连写的不裁，否则会把该翻译的词留成原文；结尾的运算符说明后面还有内容。
             # 短的“单词”也可能是带下标的变量（T_N0 读成 Tvo），由墨迹决定。
-            doubtful = prose[i] and len(core) <= 4 and re.match(r"[A-Zα-ωΑ-Ω]", core) and core[-1].isalpha() or (
+            doubtful = prose[i] and re.fullmatch(r"[∆Δ][A-Za-z0-9]", core) or prose[i] and len(core) <= 4 and re.match(r"[A-Zα-ωΑ-Ω]", core) and core[-1].isalpha() or (
                 prose[i] and _SHORT_VARIABLE.fullmatch(core)) or (
                 prose[i] and re.fullmatch(r"[A-Z][{}]", word.rstrip(".,;:")))
             if (core in ("Eq", "Eqs") or _SHORT_WORD.fullmatch(core) or prose[i] and not doubtful
                     or re.search(r"(?!exp|sin|cos|tan|log|max|min|d[xyz]{2}\b)[a-z]{3,}", word)
                     or word[-1] in "×±+−-=<>≈~"):
+                continue
+            if re.fullmatch(r"[α-ω][A-Za-z0-9]", core) and len(parts) == 1 and parts[0][2]-parts[0][0] > .8*self.h:
+                # 字母与下标粘连成一块（ψ_k），比单个字母宽得多。
+                box = self.bounds(parts)
+                yield start, start+len(word.rstrip(".,;:")), word.rstrip(".,;:"), box, [box]
                 continue
             # 整个位于基线以下的是下一行的墨迹。
             parts = sorted(p for p in parts if p[1] < self.base+.06*self.h)
@@ -1239,12 +1255,20 @@ class _Ink:
                 parts += [p for p in words[i+1][2] if -2 <= p[0]-end < .2*self.h
                           and self.base-.31*self.h < p[1] < self.base and p[3] > self.base+.09*self.h][:1]
 
+            def dotted(p):
+                """上方有点的是下标 i、j；分号由文字判断。"""
+                return ";" not in word and any(
+                    max(q[2]-q[0], q[3]-q[1]) < .15*self.h and 0 <= p[1]-q[3] < .12*self.h
+                    and p[0]-1 <= (q[0]+q[2])/2 <= p[2]+.06*self.h for q in parts)
+
             def comma(p):
+                if dotted(p):
+                    return False
                 # 逗号高约 .24 行高，下标 1 高约 .38；小号 c 与逗号一样矮，文字里没有逗号时较宽的才算下标。
                 return self._comma(p) and p[3]-p[1] < .33*self.h and (p[2]-p[0] < .18*self.h or bool(re.search(r"[,;](?=.)", word))
                                          or p is parts[-1] and word[-1] in ",;")
             # 扫描行略有倾斜，下沉量以本词正文字符的底边为准。
-            feet = [p[3] for p in parts if .5*self.h < p[3]-p[1] < .75*self.h and p[2]-p[0] > .3*self.h
+            feet = [p[3] for p in parts if .48*self.h < p[3]-p[1] < .75*self.h and p[2]-p[0] > .3*self.h
                     and abs(p[3]-self.base) < .1*self.h]
             foot = min(self.base, median(feet)) if feet else self.base
             # 上下标粘连成一块、比任何字母都高（E_k^μ）。
@@ -1252,7 +1276,8 @@ class _Ink:
                      and p[3] > self.base+.12*self.h and .24*self.h < p[2]-p[0] < .45*self.h]
             scripts = fused if re.search(r"[₀-₉]", word) and not re.search(r"[A-Za-z]\d", word) else fused+[
                 p for p in parts if p[1] > self.base-.34*self.h and p[3] > foot+.09*self.h
-                and .24*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .09*self.h and not comma(p)]
+                and (.24*self.h < p[3]-p[1] < .5*self.h or p[3]-p[1] < .6*self.h and p[3] > foot+.2*self.h)  # 下标 f 较高
+                and p[2]-p[0] > .09*self.h and not comma(p)]
             if not re.search(r"[⁰¹²³⁴-⁹]", word):
                 scripts += [p for p in parts if p[3] < self.base-.2*self.h and p not in raised
                             and .28*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .1*self.h]

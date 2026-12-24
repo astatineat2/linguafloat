@@ -81,3 +81,20 @@ def test_页首页码不参与衔接且方括号开头可以接上():
     two = _page(1, _block(1, 0, "252"), _block(1, 1, "[110] to give a single state. The results follow."))
     assert _texts(join_across_pages(None, one, two))[0].endswith("applied along [110] to give a single state.")
     assert _texts(join_across_pages(one, two, None)) == ["252", "The results follow."]
+
+
+def test_未选的相邻页只借来半句补全本页():
+    one = _page(0, _block(0, 0, LONG+"At [MATH_001] the moment is", maths=("[MATH_001]",)))
+    two = _page(1, _block(1, 0, "close to [MATH_001]. Above it nothing remains.", maths=("[MATH_001]",)))
+    # 只译第一页：借来下一页的半句。
+    assert _texts(join_across_pages(None, one, two, borrow_after=True)) == [
+        LONG+"At [MATH_001] the moment is close to [MATH_002]."]
+    # 只译第二页：开头的半句不能丢，改为借来上一页的前半句。
+    assert _texts(join_across_pages(one, two, None, borrow_before=True)) == [
+        "At [MATH_002] the moment is close to [MATH_001]. Above it nothing remains."]
+
+
+def test_下一页没有句末时未选页不会带走本页文字():
+    one = _page(0, _block(0, 0, LONG+"Following Pynn we write"))
+    two = _page(1, _block(1, 0, "the free energy"))
+    assert _texts(join_across_pages(None, one, two, borrow_after=True)) == [LONG+"Following Pynn we write"]

@@ -48,6 +48,24 @@ def _rejoin_names(source, value):
     return _BROKEN_NAME.sub(lambda m: m[1]+m[2] if m[0] in source else m[0], value)
 
 
+# 同一术语只用一种写法：(原文, 模型用过的其他译法, 统一写法)。
+_UNIFIED_TERMS = (
+    (r"N[ée]el", r"(?:奈尔|尼尔|奈耳|内尔)", "Néel"),
+    (r"spin[- ]flip\s+transition", r"自旋翻转跃迁", "自旋翻转转变"),
+)
+
+
+def _unify_terms(source, value):
+    """逐段翻译时同一术语会有几种译法，译后统一。"""
+    for term, variants, wanted in _UNIFIED_TERMS:
+        if re.search(term, source, re.I):
+            value = re.sub(variants, wanted, value)
+            if re.match("[A-Z]", wanted):  # 西文与汉字之间留空格
+                value = re.sub(rf"(?<=[\u4e00-\u9fff]){wanted}", f" {wanted}", value)
+                value = re.sub(rf"{wanted}(?=[\u4e00-\u9fff])", f"{wanted} ", value)
+    return value
+
+
 def _validate(block, value):
     valid, detail = _validate_translation(block, value)
     if not valid:
@@ -96,7 +114,8 @@ def _translate_block(block, translator):
             # A shared in-flight answer may never have invoked our callback.
             if checked is None or checked != value:
                 validate(value)
-            block.translated_text = _rejoin_names(block.source_text, value.strip())
+            block.translated_text = _unify_terms(
+                block.source_text, _rejoin_names(block.source_text, value.strip()))
             if review:
                 block.evidence["quantity_review"] = review
             return
@@ -234,7 +253,11 @@ class _Font:
 
 
 # Keep a decimal, exponent, identifier or hyphenated word together whenever it fits.
-_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-z0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+(?:[.,'/+-][A-Za-z0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+)*|.")
+# 带重音的字母也算词内字符，否则 Néel、Ström 会从中间断开。
+_TOKENS = re.compile(MATH_TOKEN_RE.pattern + r"|\n|[^\S\n]+|[A-Za-zÀ-ÖØ-öø-ɏ\u0300-\u036f0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+(?:[.,'/+-][A-Za-zÀ-ÖØ-öø-ɏ\u0300-\u036f0-9_⁰¹²³⁴-⁹⁺⁻₀-₉]+)*|.")
+# 避头尾：收尾标点不落在行首，起始括号不落在行尾。
+_CLOSING = frozenset("，。、；：！？）】》〉」』”’%),.;:!?]")
+_OPENING = frozenset("（【《〈「『“‘([")
 
 
 @dataclass
@@ -281,8 +304,34 @@ def _wrap(font, size, maths, width, hanging):
         runs, used, limit = [], 0., width - hanging
         return line
 
-    for match in _TOKENS.finditer(font.text):
-        token = match[0]
+    def measure(token):
+        crop = crops.get(token)
+        if not crop:
+            return font.width(token, size)
+        if crop.width_pt <= 0 or crop.height_pt <= 0:
+            return 0.
+        return crop.width_pt*min(1., max(size*1.9, 16)/crop.height_pt) + 2
+
+    def blank(token):
+        return token.isspace() and token != "\n"
+
+    tokens = [match[0] for match in _TOKENS.finditer(font.text)]
+    glued = 0
+    for index, token in enumerate(tokens):
+        if index >= glued:
+            # 起始括号、正文和紧随的收尾标点作为一组换行；一整行也放不下时照旧逐个排。
+            end = index
+            while end < len(tokens)-1 and (tokens[end] in _OPENING or end > index and blank(tokens[end])):
+                end += 1
+            end += 1
+            while end < len(tokens) and (tokens[end] in _CLOSING or blank(tokens[end])
+                                         and end+1 < len(tokens) and tokens[end+1] in _CLOSING):
+                end += 1
+            glued = end
+            if end-index > 1 and runs and "\n" not in tokens[index:end]:
+                group = sum(measure(t) for t in tokens[index:end])
+                if used + group > limit and group <= width - hanging:
+                    yield finish()
         if token == "\n":
             if runs:
                 yield finish()
@@ -656,7 +705,9 @@ def translate_scan_page_reflow(source, number, kind, analyzer, digest, translato
 
     data = observe(number)
     if isinstance(data, ScanPageIR):
-        ir = join_across_pages(neighbour(number-1), data, neighbour(number+1))
+        borrowed = getattr(analyzer, "borrowed_pages", ())
+        ir = join_across_pages(neighbour(number-1), data, neighbour(number+1),
+                               borrow_before=number-1 in borrowed, borrow_after=number+1 in borrowed)
         for old in [index for index in seen or () if index < number]:
             del seen[old]
         if ir.blocks:

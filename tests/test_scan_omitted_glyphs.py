@@ -483,6 +483,25 @@ def test_英文短词不当作带下标的变量(word, skipped):
     assert bool(_SHORT_WORD.fullmatch(word)) is skipped
 
 
+@pytest.mark.parametrize("before,base,script,after,text", [
+    ("elastic moduli ", "C", "ii", " show only small changes", "elastic moduli Cii show only small changes"),
+    ("the Fourier term ", "M", "Q", " of the wave is small", "the Fourier term MQ of the wave is small"),
+    ("with energy ", "E", "f", " and momentum of the neutron", "with energy Ef and momentum of the neutron"),
+    ("the strain wave ", "A", "2", " and the density wave", "the strain wave A2 and the density wave"),
+])
+def test_句中变量的下标按原图裁出(page, before, base, script, after, text):
+    right = draw(page, [before+base, ("sub", script), after])
+    block = read(page, text, right)
+    assert block.source_text == before+"[MATH_001]"+after
+
+
+@pytest.mark.parametrize("text", ["samples of Ni and Co are used in this work", "the state of He is stable in all fields",
+                                  "in Fig; it is shown that Ti dissolves well"])
+def test_没有下标的短词不裁(page, text):
+    right = draw(page, [text])
+    assert read(page, text, right).source_text == text
+
+
 def test_line_missed_by_text_detection_is_read_again(page):
     lines, areas = column(page, ["coexistent, but the second phase disap-", "pears for large angles.",
                                  "Measurements of the magnetic torque"])

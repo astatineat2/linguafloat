@@ -116,11 +116,21 @@ def _across(previous, following):
     return _plan(a[-1], b[0]) if a and b else None
 
 
-def join_across_pages(previous: ScanPageIR | None, ir: ScanPageIR, following: ScanPageIR | None) -> ScanPageIR:
-    """只改本页；相邻两页各自按同一份计划处理，文字既不重复也不丢失。"""
+def join_across_pages(previous: ScanPageIR | None, ir: ScanPageIR, following: ScanPageIR | None, *,
+                      borrow_before: bool = False, borrow_after: bool = False) -> ScanPageIR:
+    """只改本页；相邻两页各自按同一份计划处理，文字既不重复也不丢失。
+
+    borrow_* 表示那一页不在本次翻译范围内：只借来半句补全本页，本页文字不移走。
+    """
     before, after = _across(previous, ir), _across(ir, following)
     blocks = {b.id: b for b in ir.blocks}
     # 先处理段尾，再处理段首：两处可能是同一段，段首的位置不受段尾影响，反之则会。
+    if after and borrow_after and not after.back:
+        after = None
+    if before and borrow_before:
+        first = next(b for b in previous.blocks if b.id == before.first)
+        cuts = [cut for cut in _stops(first.source_text.rstrip()) if cut < len(first.source_text.rstrip())]
+        before = _Move(before.first, before.second, False, cuts[-1]) if cuts else None
     fresh = _highest(ir)+1
     skipped = 0
     if before and before.back:
