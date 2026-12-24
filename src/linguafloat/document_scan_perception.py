@@ -1129,7 +1129,7 @@ class _Ink:
         pairs = [(min(p[0], q[0]), max(p[2], q[2])) for p in bars for q in bars
                  if 0 < q[1]-p[1] < .3*self.h and abs(p[0]-q[0])+abs(p[2]-q[2]) < .18*self.h]
         signs = [i for i, c in enumerate(word) if c == "="]
-        if len(word) <= 14 or not signs or len(pairs) != len(signs):
+        if len(word) <= 14 and not word.endswith("=") or not signs or len(pairs) != len(signs):
             return [(start, stop, parts)]
         out, a, left = [], 0, float("-inf")
         for i, (x0, x1) in zip([*signs, len(word)], [*sorted(pairs), (float("inf"), 0)]):
@@ -1215,8 +1215,15 @@ class _Ink:
                 # 逗号高约 .24 行高，下标 1 高约 .38；小号 c 与逗号一样矮，文字里没有逗号时较宽的才算下标。
                 return self._comma(p) and p[3]-p[1] < .33*self.h and (p[2]-p[0] < .18*self.h or bool(re.search(r"[,;](?=.)", word))
                                          or p is parts[-1] and word[-1] in ",;")
-            scripts = [] if re.search(r"[₀-₉]", word) else [
-                p for p in parts if p[1] > self.base-.31*self.h and p[3] > self.base+.09*self.h
+            # 扫描行略有倾斜，下沉量以本词正文字符的底边为准。
+            feet = [p[3] for p in parts if .5*self.h < p[3]-p[1] < .75*self.h and p[2]-p[0] > .3*self.h
+                    and abs(p[3]-self.base) < .1*self.h]
+            foot = min(self.base, median(feet)) if feet else self.base
+            # 上下标粘连成一块、比任何字母都高（E_k^μ）。
+            fused = [p for p in parts[1:] if re.fullmatch(r"(?!Eq)[A-Z][a-z]", core) and p[1] < self.base-.5*self.h
+                     and p[3] > self.base+.12*self.h and .24*self.h < p[2]-p[0] < .45*self.h]
+            scripts = fused if re.search(r"[₀-₉]", word) and not re.search(r"[A-Za-z]\d", word) else fused+[
+                p for p in parts if p[1] > self.base-.34*self.h and p[3] > foot+.09*self.h
                 and .24*self.h < p[3]-p[1] < .5*self.h and p[2]-p[0] > .09*self.h and not comma(p)]
             if not re.search(r"[⁰¹²³⁴-⁹]", word):
                 scripts += [p for p in parts if p[3] < self.base-.2*self.h and p not in raised
@@ -1232,6 +1239,16 @@ class _Ink:
                 body, parts = self._unpunctuated(start, stop, parts)
                 yield start, start+len(body), body, self.bounds(self._with_accents(parts)), [
                     self.bounds([p]) for p in scripts]
+
+    def trailing_marker(self):
+        """行末整个漏掉的图例标记（“neutrons; ■”）；只认圆和方。"""
+        parts = sorted(p for p in self.parts if self._on_line(p))
+        if len(parts) < 4 or not re.search(r"[a-z)][;,]?$", self.text):
+            return
+        last, before = parts[-1], max(p[2] for p in parts[:-1])
+        if (.3*self.h < last[3]-last[1] < .9*self.h and last[0]-before > .2*self.h
+                and self._marker(last) != _UNKNOWN_GLYPH):
+            yield len(self.text), self._marker(last), self.bounds([last])
 
     def missing_markers(self):
         # OCR may leave only the comma after a legend marker. Require both an
@@ -1274,7 +1291,7 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     line = {**line, "text": text}
     hits = [r for r in detections if _covers(fitz.Rect(line["box"]), r)]
     matches = list(_EXPR.finditer(text))
-    if (not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
+    if (not caption and not matches and not hits and not _OMITTED.search(text) and not _SCRIPTED.search(text)
             and not _LETTER.search(text) and not _EMPTY_PAREN.search(text)
             and not _EXPONENT.search(text) and not _SPLIT_MINUS.search(text)
             and not re.search(r"[8=(↓{}]", text) and not _NOTE_LABEL.match(text)
@@ -1319,6 +1336,10 @@ def _inline(page, line, detections, caption, maths, origins, unresolved, ids):
     for start, stop, raw, box in ink.note_label():
         spans = [s for s in spans if s[1] <= start or s[0] >= stop]
         spans.append((start, stop, raw, box, "script_geometry"))
+    if caption:
+        for idx, marker, box in ink.trailing_marker():
+            if not any(_covers(s[3], box) for s in spans):
+                spans.append((idx, idx, marker, box, "omitted_glyph"))
     for hit in hits:
         # A detector may join several operands. Never take a free-form OCR
         # substring just because a prediction intersects a neighbouring word.

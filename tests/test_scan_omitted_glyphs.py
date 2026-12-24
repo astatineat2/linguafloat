@@ -470,7 +470,7 @@ def test_fully_read_page_and_figures_trigger_no_second_reading(page):
 @pytest.mark.skipif(not (PDF.is_file() and DB.is_file()), reason="本机没有私有离线语料")
 def test_real_scan_recovers_glyphs_across_pages():
     digest = hashlib.sha256(PDF.read_bytes()).hexdigest()
-    expected = {7: 7, 13: 4, 17: 1, 21: 2, 27: 1, 30: 1, 33: 1, 38: 7, 44: 2,
+    expected = {7: 7, 13: 4, 17: 1, 21: 3, 27: 1, 30: 1, 33: 1, 38: 7, 44: 2,
                 61: 2, 51: 3, 53: 1, 59: 1, 60: 1}
     db = sqlite3.connect(DB.as_uri()+"?mode=ro&immutable=1", uri=True)
     try:
