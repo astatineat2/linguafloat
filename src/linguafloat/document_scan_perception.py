@@ -414,6 +414,8 @@ _NOTE = re.compile(r"[A-Z][a-z]+\b[\w .,]*\(\d{4}\)\.")
 _SHORT_VARIABLE = re.compile(
     r"(?!(?:of|to|in|is|it|as|at|by|be|we|or|an|on|no|so|do|if|up|us|he|me|my|go|et|al|vs|am|co|ca|cf|de|la|le|en|ed|ly|"
     r"re|un|st|nd|rd|th|cm|mm|nm|kg|ms|ns|[bcdfglmnprst]y)$)[a-z]{2}|d[xyz]{2}")
+# y 的下伸笔画像下标；He、To 等不列入，它们常是 H_c、T_0 的误读。
+_SHORT_WORD = re.compile(r"By|My|Any|May|Why|They|Many|Only|Very")
 _SUPERSCRIPT = str.maketrans("0123456789-−–", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻", " ")
 
 
@@ -679,6 +681,11 @@ class _Ink:
             if opening is None:
                 return []
             heads = [i for i in range(opening) if self._main(parts[i])]
+            # 上下标粘连成一块（C_i^μ），比任何大写字母都高：首字母是紧挨在前面的那个。
+            while re.match(r"[A-PR-Z]", raw) and len(heads) > 1 and heads[-1]-heads[-2] == 1 and (
+                    parts[heads[-1]][1] < self.base-.5*self.h and parts[heads[-1]][3] > self.base+.09*self.h
+                    and parts[heads[-1]][0]-parts[heads[-2]][2] < .12*self.h):
+                heads.pop()
             return parts[heads[-1]:] if heads else []
         number = re.search(r"[=≈≡≤≥]\s*(\d+(?:\.\d+)?)$", raw)
         if number:
@@ -687,10 +694,12 @@ class _Ink:
             if not bars:
                 return []
             edge = max(p[2] for p in bars)
-            digits = [p for p in parts if p[0] >= edge-1 and self._main(p)]
+            # 数字粘连时块数会变少，不能拿后面的乘号凑数。
+            digits = [p for p in parts if p[0] >= edge-1 and self._main(p) and not self._cross(p)]
             wanted = sum(c.isdigit() for c in number[1])
             for p in rest:
-                if len(digits) < wanted and digits and p[0] >= digits[-1][2]-1 and p[0]-parts[-1][2] < .2*self.h:
+                if (len(digits) < wanted and digits and not self._cross(p) and p[0] >= digits[-1][2]-1
+                        and p[0]-parts[-1][2] < .2*self.h):
                     parts.append(p)
                     digits += [p] if self._main(p) else []
             if len(digits) != wanted:
@@ -1212,7 +1221,7 @@ class _Ink:
             doubtful = prose[i] and len(core) <= 4 and re.match(r"[A-Zα-ωΑ-Ω]", core) and core[-1].isalpha() or (
                 prose[i] and _SHORT_VARIABLE.fullmatch(core)) or (
                 prose[i] and re.fullmatch(r"[A-Z][{}]", word.rstrip(".,;:")))
-            if (core in ("Eq", "Eqs") or prose[i] and not doubtful
+            if (core in ("Eq", "Eqs") or _SHORT_WORD.fullmatch(core) or prose[i] and not doubtful
                     or re.search(r"(?!exp|sin|cos|tan|log|max|min|d[xyz]{2}\b)[a-z]{3,}", word)
                     or word[-1] in "×±+−-=<>≈~"):
                 continue

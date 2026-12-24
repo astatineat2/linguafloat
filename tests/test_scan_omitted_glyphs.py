@@ -8,7 +8,7 @@ import pymupdf as fitz
 import pytest
 
 from linguafloat.document_scan_layout import recover_unread_lines
-from linguafloat.document_scan_perception import LocalOnnxPerception, _Ink, _SCALE
+from linguafloat.document_scan_perception import LocalOnnxPerception, _Ink, _SCALE, _SHORT_WORD
 
 FONT = "tiro"
 
@@ -453,6 +453,34 @@ def test_倾斜行的裁片只含本行墨迹(own, stray):
     assert ink.bounds(parts+[(*p, 50) for p in stray]) == ink.bounds(parts)
     assert ink.bounds(parts).y0*_SCALE == pytest.approx(min(p[1] for p in own))
     assert ink.bounds(parts).y1*_SCALE == pytest.approx(max(p[3] for p in own))
+
+
+@pytest.mark.parametrize("gap,kept", [(0, 5), (12, 4)])
+def test_粘连的上下标不当作首字母(gap, kept):
+    ink = object.__new__(_Ink)
+    ink.h, ink.base = 48., 52.
+    # C、粘成一块的 ᵢμ、(、k、)；隔开一个词距时前面的字母属于上一个词。
+    parts = [(12-gap, 27, 37-gap, 52, 234), (37, 26, 55, 59, 160), (57, 26, 64, 54, 94),
+             (69, 27, 90, 53, 309), (95, 26, 103, 55, 95)]
+    ink.parts = parts
+    assert ink._complete("C(k)", parts) == parts[-kept:]
+    assert ink._complete("β(k)", parts) == parts[-4:]  # β 本身就这么高
+
+
+def test_粘连数字后的乘号不算数字(monkeypatch):
+    ink = object.__new__(_Ink)
+    ink.h, ink.base = 48., 55.
+    cross = (171, 36, 196, 59, 182)
+    monkeypatch.setattr(_Ink, "_cross", lambda self, p: [p] if p == cross else None)
+    # χ = 1、粘成一块的 60、×
+    ink.parts = parts = [(49, 34, 72, 60, 208), (77, 43, 104, 47, 80), (78, 50, 104, 53, 78),
+                         (114, 32, 124, 58, 148), (129, 31, 165, 57, 443), cross]
+    assert ink._complete("χ = 160", parts) == []
+
+
+@pytest.mark.parametrize("word,skipped", [("By", True), ("They", True), ("Tvo", False), ("He", False), ("To", False)])
+def test_英文短词不当作带下标的变量(word, skipped):
+    assert bool(_SHORT_WORD.fullmatch(word)) is skipped
 
 
 def test_line_missed_by_text_detection_is_read_again(page):
