@@ -432,8 +432,9 @@ class LayoutPolicy:
         if source:
             import pymupdf
             with pymupdf.open(source) as document:
-                from linguafloat.document_running_header import recurring_footers
+                from linguafloat.document_running_header import recurring_footers, recurring_imprints
                 self.recurring_footers = recurring_footers(document)
+                imprints = recurring_imprints(document)
                 field_names = None
                 last_contents = -2
                 for number, page in enumerate(document):
@@ -491,6 +492,8 @@ class LayoutPolicy:
                     self.source_page_sizes[number] = (page.rect.width,page.rect.height)
                     for footer_box, _ in self.recurring_footers.get(number, ()):
                         self.source_structures[number]['preserve'].append(dict(kind='recurring_footer', box=list(footer_box)))
+                    for header_box, _ in imprints.get(number, ()):
+                        self.source_structures[number]['preserve'].append(dict(kind='recurring_header', box=list(header_box)))
                     for region in self.source_structures[number]['preserve']:
                         x0,y0,x1,y1=region['box']
                         self.retained_regions[number].append(dict(box=[x0,height-y1,x1,height-y0],
@@ -1249,6 +1252,8 @@ class LayoutPolicy:
                            passthrough_copy=LazyPassthroughInstruction.__dict__.get("__deepcopy__"))
         policy = self
         locations = ParagraphIdMap(policy.identities)
+        removed_headers = {}
+        from linguafloat.document_running_header import numbered_paragraphs
 
         def relocate(unit, x, y, scale):
             result = policy._saved["relocate"](unit, x, y, scale)
@@ -1369,6 +1374,11 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_structures(page, structure))
                 exclude_graphic_glyphs(page, policy.graphic_regions.get(page.page_number, []))
                 exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind'] in {'identifier', 'recurring_footer'}])
+                before = list(page.pdf_paragraph)
+                exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind'] == 'recurring_header'])
+                left = {policy.pid(p) for p in page.pdf_paragraph}
+                removed_headers[page.page_number] = [{policy.pid(q) for q in before[i+1:]} for i, p in enumerate(before)
+                                                     if policy.pid(p) not in left]
                 exclude_graphic_glyphs(page, policy.frontmatter.get(page.page_number, ()))
                 policy.exclude_frontmatter(page)
                 from linguafloat.document_references import filter_layout_paragraphs
@@ -1381,8 +1391,8 @@ class LayoutPolicy:
                     repair_split_captions(page, policy.caption_words.get(page.page_number,
                                           policy.source_words.get(page.page_number, [])),
                                           policy.native_blocks.get(page.page_number, [])))
-                for index, paragraph in enumerate(page.pdf_paragraph):
-                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+                for index, paragraph in numbered_paragraphs(page.pdf_paragraph, removed_headers.get(page.page_number, ()), policy.pid):
+                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index}"
             translator = policy.scientific.translator if policy.scientific else None
             if translator and hasattr(translator, "set_source_context"):
                 from linguafloat.document_context import SourceBlock
@@ -1405,11 +1415,11 @@ class LayoutPolicy:
                 if count:
                     policy.geometry_repairs.append(dict(page=page.page_number+1, kind='author_identity_anchors', count=count))
             for page in docs.page:
-                for index, paragraph in enumerate(page.pdf_paragraph):
+                for index, paragraph in numbered_paragraphs(page.pdf_paragraph, removed_headers.get(page.page_number, ()), policy.pid):
                     policy.paragraph_pages[policy.pid(paragraph)] = page
                     policy.original_boxes[policy.pid(paragraph)] = copy.copy(paragraph.box)
                     policy.source_texts[policy.pid(paragraph)] = paragraph.unicode or ""
-                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index}"
             from linguafloat.document_pipeline_invariants import check_page_invariants
             for page in docs.page:
                 policy.invariant_violations.extend(

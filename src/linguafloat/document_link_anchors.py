@@ -122,6 +122,24 @@ def _text_lines(page):
     return lines
 
 
+class _PageText:
+    """补链接时反复查找同一页文字，整页只解析一次；插入链接不改变文字。"""
+
+    def __init__(self, page):
+        self.page, self._search, self._box = page, None, None
+
+    def search_for(self, text, clip):
+        if self._search is None:
+            self._search = self.page.get_textpage(flags=pdf.TEXTFLAGS_SEARCH)
+        area = pdf.Rect(clip)+(-1, -1, 1, 1)
+        return [r for r in self.page.search_for(text, textpage=self._search) if area.contains(r)]
+
+    def get_textbox(self, rect):
+        if self._box is None:
+            self._box = self.page.get_textpage()
+        return self.page.get_textbox(rect, textpage=self._box)
+
+
 def _wrapped_match(lines, term, clip, existing):
     """锚文字被换行拆成上下两段时，返回这两段；找不到或不止一处时返回空。
 
@@ -159,15 +177,15 @@ def _wrapped_match(lines, term, clip, existing):
 def restore(source, target, offset=(0,0)):
     if source.rotation or target.rotation or source.cropbox.x0 or source.cropbox.y0:return 0
     dx,dy=offset;panel=source.rect+(dx,dy,dx,dy);existing=target.get_links()
-    added=0;lines=None
+    added=0;lines=None;words=_PageText(target);source_words=_PageText(source)
     for link in source.get_links():
         uri=link.get('uri','');box=pdf.Rect(link['from']) & source.rect
         if not re.match(r'^(?:https?://\S+|mailto:[^\s@]+@\S+)$',uri,re.I) or box.is_empty:continue
-        region=box+(dx,dy,dx,dy);src=' '.join(source.get_textbox(box).split())
+        region=box+(dx,dy,dx,dy);src=' '.join(source_words.get_textbox(box).split())
         src_compact=re.sub(r'\s+','',src);wrapped=[]
         # Identical native artwork or text at the same position: do not attach
         # links to unrelated translated text merely because a box overlaps it.
-        if src and src==' '.join(target.get_textbox(region).split()):
+        if src and src==' '.join(words.get_textbox(region).split()):
             a=source.get_pixmap(matrix=pdf.Matrix(2,2).pretranslate(dx,dy),clip=box);b=target.get_pixmap(matrix=pdf.Matrix(2,2),clip=region)
             same=(a.width,a.height,a.samples)==(b.width,b.height,b.samples)
         elif not src:
@@ -192,7 +210,7 @@ def restore(source, target, offset=(0,0)):
                 for literal in terms:
                     lit_compact=re.sub(r'\s+','',literal)
                     if lit_compact.casefold() not in src_compact.casefold():continue
-                    matches=target.search_for(literal,clip=panel)
+                    matches=words.search_for(literal,clip=panel)
                     unlinked=[m for m in matches if not any(l.get('uri')==uri and _meaningful_overlap(l['from'],m) for l in existing)]
                     if len(unlinked)==1:
                         found=unlinked;break
@@ -208,7 +226,7 @@ def restore(source, target, offset=(0,0)):
                 if not found and re.match(r'^https?://refhub\.elsevier\.com/[^/]+/sref\d+$',uri,re.I):
                     author=re.match(r'^(.{8,170}?\((?:19|20)\d{2}[a-z]?\))',src)
                     if author and re.match(r'^[A-ZÀ-Ž]',author[1]) and ',' in author[1]:
-                        found=target.search_for(author[1],clip=panel)
+                        found=words.search_for(author[1],clip=panel)
             if not found and not wrapped and src:
                 # Localized prose cross-reference anchor (e.g. "Fig. S1" -> "附图 S1" / "图 S1",
                 # "online supplementary material" -> "在线补充材料") within bounded vertical & horizontal range.
@@ -233,10 +251,10 @@ def restore(source, target, offset=(0,0)):
                 anchor_terms = _translated_anchor_terms(src)
                 # Pass 1: try ALL candidate terms within the column-bounded local_band without mutating dx_limit.
                 for anchor_term, anchor_kind in anchor_terms:
-                    raw_matches = _merge_search_rects(target.search_for(anchor_term, clip=local_band))
+                    raw_matches = _merge_search_rects(words.search_for(anchor_term, clip=local_band))
                     valid_matches = [
                         m for m in raw_matches
-                        if _valid_anchor_match(target, m, anchor_term, anchor_kind, panel)
+                        if _valid_anchor_match(words, m, anchor_term, anchor_kind, panel)
                     ]
                     unlinked = [m for m in valid_matches if not any(_meaningful_overlap(l['from'], m) for l in existing)]
                     picked = _pick_closest(unlinked, region, max_dx=dx_limit)
@@ -249,10 +267,10 @@ def restore(source, target, offset=(0,0)):
                     for anchor_term, anchor_kind in anchor_terms:
                         if anchor_kind != 'numbered':
                             continue
-                        raw_matches = _merge_search_rects(target.search_for(anchor_term, clip=wide_band))
+                        raw_matches = _merge_search_rects(words.search_for(anchor_term, clip=wide_band))
                         valid_matches = [
                             m for m in raw_matches
-                            if _valid_anchor_match(target, m, anchor_term, anchor_kind, panel)
+                            if _valid_anchor_match(words, m, anchor_term, anchor_kind, panel)
                         ]
                         unlinked = [m for m in valid_matches if not any(_meaningful_overlap(l['from'], m) for l in existing)]
                         if len(unlinked) == 1:
@@ -283,7 +301,7 @@ def restore(source, target, offset=(0,0)):
                     and 'http' not in src.lower()
                     and '@' not in src
                 )
-                if is_margin_label and target.get_textbox(region).strip():
+                if is_margin_label and words.get_textbox(region).strip():
                     pass
                 elif is_badge:
                     b = target.get_pixmap(matrix=pdf.Matrix(2,2), clip=region, colorspace=pdf.csGRAY, alpha=False)

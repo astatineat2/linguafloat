@@ -642,13 +642,23 @@ def _single_parts(paragraph):
 
 
 def release_blank_formulas(paragraph):
-    """只含空格的“公式”还给正文；留着它会让整段放弃整句翻译。"""
+    """不是公式的“公式”还给正文：只含空格的，以及修饰后面单词的单个约等号。
+
+    前者会让整段放弃整句翻译；后者（“expect ∼ a single event”）藏在标记里，模型不知道它是“约”。
+    """
     from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
     result, count = [], 0
-    for part in paragraph.pdf_paragraph_composition:
+    source = paragraph.pdf_paragraph_composition
+    for index, part in enumerate(source):
         f = part.pdf_formula
-        if f and f.pdf_character and not f.pdf_curve and not f.pdf_form and all(
-                c.char_unicode and not c.char_unicode.strip() for c in f.pdf_character):
+        text = ''.join(c.char_unicode or '\ufffc' for c in f.pdf_character) if f and not f.pdf_curve and not f.pdf_form else '\ufffc'
+        follow = ''
+        if text.strip() in {'~', '∼', '≈'}:
+            for later in source[index+1:index+12]:
+                if later.pdf_formula:
+                    break
+                follow += ''.join(c.char_unicode or '' for c in composition_chars(later))
+        if text and not text.strip() or re.match(r'\s*(?:a|an|the|[A-Za-z]{3,})\s', follow):
             result.extend(Part(pdf_character=c) for c in f.pdf_character)
             count += 1
         else:
@@ -850,7 +860,7 @@ def release_edge_brackets(paragraph, words=frozenset()):
 
 
 def join_bracketed_runs(paragraph):
-    """同一行、同一对括号内只隔着逗号的公式并成一个，如 C₄z(1/2, 1/2, 1/4)。"""
+    """同一对括号内只隔着逗号的公式并成一个，如 C₄z(1/2, 1/2, 1/4)；中间最多换一次行。"""
     from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
     from linguafloat.document_geometry import union
     size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
@@ -860,12 +870,34 @@ def join_bracketed_runs(paragraph):
     text = lambda p: ''.join(c.char_unicode or '' for c in composition_chars(p))
     usable = lambda p: (p.pdf_formula and p.pdf_formula.box and not p.pdf_formula.pdf_form
                         and not getattr(p.pdf_formula, '_lf_caption_marker', False))
+    frame = paragraph.box
+
+    def wrapped(last, box):
+        """下一块是否从下一行行首接着上一行行末。"""
+        return bool(frame and frame.x2-last.x2 < size*1.5 and box.x-frame.x < size*1.5
+                    and size*.5 < (last.y+last.y2-box.y-box.y2)/2 < size*2)
+
+    def last_line(formula):
+        """已经跨行的公式返回下半行的外框，否则返回 None。"""
+        chars = [c for c in formula.pdf_character if c.box and (c.char_unicode or '').strip()]
+        turns = [i for i in range(1, len(chars)) if frame and chars[i-1].box.x-chars[i].box.x > (frame.x2-frame.x)*.55]
+        return union([c.box for c in chars[turns[0]:]]) if len(turns) == 1 else None
+
+    def unfolds(formula):
+        """跨行并成的公式只有排版时确实能接回一行才可用，否则会横跨整栏。"""
+        from types import SimpleNamespace
+        from linguafloat.document_formula_boundaries import unfold_inline_wrap
+        unit = SimpleNamespace(formular=formula)
+        return unfold_inline_wrap(unit, paragraph, size) is not unit
+
     result, count, i = [], 0, 0
     while i < len(parts):
-        part, stop = parts[i], None
+        part, stop, turned = parts[i], None, False
         if usable(part):
             depth = text(part).count('(')-text(part).count(')')
-            last, xobj, commas = part.pdf_formula.box, {c.xobj_id for c in composition_chars(part) if (c.char_unicode or '').strip()}, 0
+            lower = last_line(part.pdf_formula)
+            turned = lower is not None
+            last, xobj, commas = lower or part.pdf_formula.box, {c.xobj_id for c in composition_chars(part) if (c.char_unicode or '').strip()}, 0
             for j in range(i+1, min(len(parts), i+48) if depth > 0 else 0):
                 p, value = parts[j], text(parts[j])
                 box = p.pdf_formula.box if p.pdf_formula else p.pdf_character.box if p.pdf_character else None
@@ -873,7 +905,9 @@ def join_bracketed_runs(paragraph):
                     break
                 if value.strip():
                     if not (-size*.5 < box.x-last.x2 < size*.8 and min(box.y2, last.y2) > max(box.y, last.y)-size*.3):
-                        break
+                        if turned or not wrapped(last, box):
+                            break
+                        turned = True
                     xobj.update(c.xobj_id for c in composition_chars(p) if (c.char_unicode or '').strip())
                     last = box
                 if len(xobj) > 1:
@@ -881,7 +915,7 @@ def join_bracketed_runs(paragraph):
                 commas += value.count(',')
                 depth += value.count('(')-value.count(')')
                 if depth <= 0:
-                    stop = j if depth == 0 and (usable(p) or value == ')') and commas else None
+                    stop = j if depth == 0 and (usable(p) or value == ')') and (commas or turned) else None
                     break
         if stop is None:
             result.append(part)
@@ -894,6 +928,10 @@ def join_bracketed_runs(paragraph):
         joined.pdf_curve = [c for p in group if p.pdf_formula for c in p.pdf_formula.pdf_curve or ()]
         joined.box = union([p.pdf_formula.box if p.pdf_formula else p.pdf_character.box for p in group])
         joined.y_offset = (part.pdf_formula.y_offset or 0) + joined.box.y - part.pdf_formula.box.y
+        if turned and not unfolds(joined):
+            result.append(part)
+            i += 1
+            continue
         result.append(Part(pdf_formula=joined))
         count += 1
         i = stop+1
@@ -1171,6 +1209,21 @@ def _speed_as_direction(output, placeholders):
     return False
 
 
+def _stranded_modifier(translate_input, output, placeholders):
+    """“∼ a single event”的约等号修饰后面的词，译文不能写成“∼，单次事件”。
+
+    有的字体没有文字编码，只能认出“单个无名符号 + a/an + 单词”。
+    """
+    source, text = STYLE_TAG.sub('', translate_input.unicode), STYLE_TAG.sub('', output)
+    for p in placeholders:
+        glyphs = [c.char_unicode or '' for c in p.formula.pdf_character if (c.char_unicode or '').strip()] if getattr(p, 'formula', None) else []
+        if (len(glyphs) == 1 and (glyphs[0] in '~∼≈' or glyphs[0].startswith('(cid:'))
+                and re.match(r'\s*an?\s+[A-Za-z]{3,}', source.partition(p.placeholder)[2])
+                and re.match(r'\s*(?:[，。；：、,;:]|$)', text.partition(p.placeholder)[2])):
+            return True
+    return False
+
+
 def _formula_boundary_problem(translate_input, output, *, reordered=False):
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     placeholders = [p for p in translate_input.placeholders if isinstance(p, FormulaPlaceholder)]
@@ -1193,6 +1246,8 @@ def _formula_boundary_problem(translate_input, output, *, reordered=False):
         return '相邻的两个公式标记是同一个等式的两半，中间不能插入文字'
     if _speed_as_direction(output, placeholders):
         return '公式是速率而不是方向，应译为“以……的速率”，不能用“沿”'
+    if _stranded_modifier(translate_input, output, placeholders):
+        return '公式标记是“约”一类的符号，修饰后面的词，后面不能直接接标点'
     for slot, tail in _percentage_continuations(translate_input):
         if not output.partition(slot)[2].startswith(tail):
             return '公式末尾整数与后续百分数的小数部分不匹配'
@@ -2101,7 +2156,9 @@ class ScientificLayout:
                     reattach_hats(paragraph)
                     # 先合并再归还：“Pool(h₀, …)”的左括号属于公式，不能先拆走。
                     join_bracketed_runs(paragraph)
-                    release_edge_brackets(paragraph, words)
+                    if release_edge_brackets(paragraph, words):
+                        # “∼ a single”拆出冠词后，剩下的约等号才看得出是修饰单词。
+                        release_blank_formulas(paragraph)
         if pending:
             def translate(item):
                 ref, parts, page_number, number = item

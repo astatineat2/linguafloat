@@ -22,6 +22,58 @@ def recurring_headers(source):
     return result
 
 
+def recurring_imprints(source):
+    """至少三页同一位置逐字重复、带年份的页眉（如“Natl Sci Rev, 2025, Vol. 12, nwaf066”）。
+
+    这类刊名、卷期和日期保留原文：逐页翻译会时译时不译，译文还常比原来的一行长。
+    紧挨着的几行（“week ending / 23 JUNE 2006”）视为一组，整组都在页眉内才保留。
+    """
+    found = defaultdict(list)
+    for pg in source:
+        if pg.rotation or pg.cropbox.x0 or pg.cropbox.y0:
+            continue
+        band = pdf.Rect(0, 0, pg.rect.width, pg.rect.height*.12)
+        groups = []
+        for b in pg.get_text('dict', clip=band, flags=0)['blocks']:
+            for line in b.get('lines', []):
+                text = ' '.join(''.join(s['text'] for s in line['spans']).split())
+                if not text:
+                    continue
+                box = (pdf.Rect(line['bbox'])+(-1, -1, 1, 1)) & pg.rect
+                plain = line['dir'] == (1, 0) and box.height <= 16.5
+                near = [g for g in groups if any(box.intersects(area) for area, _, _ in g)]
+                groups = [g for g in groups if g not in near] + [[row for g in near for row in g]+[(box, text, plain)]]
+        for group in groups:
+            box = pdf.Rect(group[0][0])
+            for area, _, _ in group[1:]:
+                box |= area
+            text = ' '.join(t for _, t, _ in sorted(group, key=lambda r: (round(r[0].y0), r[0].x0)))
+            if (len(group) > 3 or not all(plain for _, _, plain in group) or box.y1 > pg.rect.height*.08 or len(text) < 12
+                    or not re.search(r'\b(?:18|19|20)\d{2}\b', text) or not re.search(r'[A-Za-z]{2}', text)):
+                continue
+            found[text, round(box.x0/2), round(box.y0/2), round(box.x1/2)].append((pg.number, box, text))
+    result = defaultdict(list)
+    for rows in found.values():
+        if len({r[0] for r in rows}) >= 3:
+            for number, box, text in rows:
+                result[number].append((box, text))
+    return result
+
+
+def numbered_paragraphs(paragraphs, removed, pid):
+    """逐段给出编号；保留原文而移走的页眉仍占原来的号。
+
+    译文缓存按段落编号查找，页眉移走后若整体前移，整篇旧译文都会失效。
+    removed 是每个被移走段落“后面各段”的编号集合。
+    """
+    shift, waiting = 0, list(removed)
+    for index, paragraph in enumerate(paragraphs, 1):
+        passed = [after for after in waiting if pid(paragraph) in after]
+        waiting = [after for after in waiting if after not in passed]
+        shift += len(passed)
+        yield index+shift, paragraph
+
+
 def recurring_footers(source):
     """Detect verbatim recurring bottom-margin journal imprint footers across >= 3 pages.
 

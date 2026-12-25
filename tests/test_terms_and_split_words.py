@@ -384,3 +384,82 @@ def test_跨行公式接回后基线不抬高():
     unit = NS(formular=formula(chars).pdf_formula, box_cache=1, height_cache=1, width_cache=1)
     result = unfold_inline_wrap(unit, paragraph(box=Box(0, -30, 190, 20)), 10).formular
     assert result.y_offset == pytest.approx(-2.5) and result.pdf_character[0].box.y-result.box.y+result.y_offset == pytest.approx(0)
+
+
+def test_断词后的标点随整词交给前一段():
+    assert split(columns('comprises four main compo-', 'nents: crystal data', 'components')) == [
+        'comprises four main components:', 'crystal data', 'components']
+    # 小数、文件名里的点不是断词后的标点。
+    assert split(columns('the file na-', 'me.cif is read', 'name'))[1] == '.cif is read'
+
+
+@pytest.mark.parametrize('mark,follow,released', [
+    ('∼', ' a single event', 1), ('∼', 'Gaussian shape', 1), ('∼', '10 nm', 0), ('=', ' a single event', 0), ('∼', ' x of', 0)])
+def test_修饰单词的约等号还给正文(mark, follow, released):
+    p = paragraph(*body('that ', 0), formula([char(mark, 30, 37, font='math')]), *body(follow, 40))
+    assert release_blank_formulas(p) == released and text_of(p) == 'that '+mark+follow
+
+
+def broken_bracket(second_y):
+    """“M(1/2, | 1/2)”：括号在栏边换行，右括号留在正文里。"""
+    upper = [char('M', 160, 168), char('(', 168, 172), char('1', 173, 176, y=4, size=7), char('2', 173, 176, y=-4, size=7), char(',', 178, 180)]
+    lower = [char('1', 0, 3, y=second_y+4, size=7), char('2', 0, 3, y=second_y-4, size=7)]
+    return paragraph(formula(upper+lower), Part(pdf_character=char(')', 5, 9, y=second_y)), *[Part(pdf_character=c) for c in [char('a', 14, 19, y=second_y)]],
+                     box=Box(0, -30, 190, 20))
+
+
+def test_跨行公式把落在外面的右括号接回来():
+    p = broken_bracket(-12)
+    assert join_bracketed_runs(p) == 1 and values(p) == ['M(12,12)'] and text_of(p) == 'M(12,12)a'
+    # 行距不像相邻两行时排版接不回一行，保持原样。
+    assert not join_bracketed_runs(broken_bracket(-60))
+
+
+def imprint_pages(headers, body_top=120):
+    doc = pymupdf.open()
+    for rows in headers:
+        page = doc.new_page(width=600, height=780)
+        for x, y, text in rows:
+            page.insert_text((x, y), text, fontsize=8)
+        page.insert_text((60, body_top), 'Body text of 2025 begins here.', fontsize=10)
+    return doc
+
+
+def test_逐页重复的刊名页眉保留原文():
+    from linguafloat.document_running_header import recurring_imprints
+    with imprint_pages([[(240, 40, 'Natl Sci Rev, 2025, Vol. 12')]]*3) as doc:
+        assert [[t for _, t in recurring_imprints(doc)[n]] for n in range(3)] == [['Natl Sci Rev, 2025, Vol. 12']]*3
+    with imprint_pages([[(480, 30, 'week ending'), (480, 38, '23 JUNE 2006')]]*3) as doc:
+        assert recurring_imprints(doc)[0][0][1] == 'week ending 23 JUNE 2006'
+
+
+def test_不重复或连着正文的页眉不保留():
+    from linguafloat.document_running_header import recurring_imprints
+    with imprint_pages([[(240, 40, f'Section {n} of the 2025 report')] for n in range(3)]) as doc:
+        assert not recurring_imprints(doc)
+    with imprint_pages([[(240, 40, 'Natl Sci Rev, 2025, Vol. 12')]]*2) as doc:
+        assert not recurring_imprints(doc)
+    with imprint_pages([[(60, 40+9*n, 'Repeated paragraph line 2025') for n in range(5)]]*3) as doc:
+        assert not recurring_imprints(doc)
+
+
+@pytest.mark.parametrize('glyph', ['∼', '(cid:2)'])
+def test_修饰单词的约等号不能孤零零接标点(glyph):
+    ti = slots('one can expect that{v1} a single event contributes.', v1='x')
+    ti.placeholders[0].formula.pdf_character[0].char_unicode = glyph
+    assert not check_formula_tokens(ti, '可以预期{v1}，单次事件就有贡献。')
+    assert check_formula_tokens(ti, '可以预期，{v1}单次事件就有贡献。')
+
+
+def test_普通变量后面可以接标点():
+    assert check_formula_tokens(slots('for{v1} a single event contributes.', v1='x'), '对于{v1}，单次事件就有贡献。')
+
+
+def test_移走页眉后其余段落编号不变():
+    from linguafloat.document_running_header import numbered_paragraphs
+    number = lambda rows, removed: [n for n, _ in numbered_paragraphs(rows, removed, lambda p: p)]
+    assert number(['b', 'c'], [{'b', 'c'}]) == [2, 3]
+    assert number(['a', 'c'], [{'c'}]) == [1, 3]
+    assert number(['a', 'b'], [set()]) == [1, 2] == number(['a', 'b'], [])
+    # 两个相邻的页眉都移走。
+    assert number(['c'], [{'b', 'c'}, {'c'}]) == [3]

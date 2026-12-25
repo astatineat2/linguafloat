@@ -85,11 +85,41 @@ def _barrier(parts, pos):
     return min(a.y2,b.y2) < max(a.y,b.y) or max(a.x-b.x2,b.x-a.x2) > height
 
 
+def release_leading_commas(engine, page):
+    """公式开头的逗号先拆成正文。
+
+    BabelDOC 按逗号拆公式时会丢掉前面没有内容的逗号，“ψ₁, ψ₂”就成了“ψ₁ ψ₂”。
+    """
+    from babeldoc.format.pdf.document_il import PdfFormula, PdfLine, PdfParagraphComposition
+    for paragraph in page.pdf_paragraph or ():
+        result, changed = [], False
+        for part in paragraph.pdf_paragraph_composition or ():
+            formula = part.pdf_formula
+            chars = formula.pdf_character if formula else []
+            if (len(chars) < 2 or chars[0].char_unicode != ',' or chars[1].char_unicode == ','
+                    or formula.pdf_curve or formula.pdf_form or not engine.should_split_formula(formula)):
+                result.append(part)
+                continue
+            line = PdfLine(pdf_character=chars[:1])
+            engine.update_line_data(line)
+            rest = PdfFormula(pdf_character=chars[1:], line_id=formula.line_id)
+            engine.update_formula_data(rest)
+            result += [PdfParagraphComposition(pdf_line=line), PdfParagraphComposition(pdf_formula=rest)]
+            changed = True
+        if changed:
+            paragraph.pdf_paragraph_composition = result
+
+
 @contextmanager
 def formula_boundaries():
     from babeldoc.format.pdf.document_il.midend.styles_and_formulas import StylesAndFormulas
 
     original = StylesAndFormulas.merge_overlapping_formulas
+    split_commas = StylesAndFormulas.process_comma_formulas
+
+    def commas(engine, page):
+        release_leading_commas(engine, page)
+        split_commas(engine, page)
 
     def scoped(engine, page):
         paragraphs = []
@@ -119,7 +149,9 @@ def formula_boundaries():
                 (group if isinstance(group, list) else group.pdf_paragraph_composition)]
 
     StylesAndFormulas.merge_overlapping_formulas = scoped
+    StylesAndFormulas.process_comma_formulas = commas
     try:
         yield
     finally:
         StylesAndFormulas.merge_overlapping_formulas = original
+        StylesAndFormulas.process_comma_formulas = split_commas

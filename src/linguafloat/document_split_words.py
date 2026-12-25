@@ -4,7 +4,9 @@ from __future__ import annotations
 import re
 
 _TAIL = re.compile(r"(?<![A-Za-z-])([A-Za-z]{2,})[-\u2010]$")
-_HEAD = re.compile(r"^([a-z]{2,})(?![A-Za-z])")
+# 紧跟在后半个词后面的标点随整词交给前一段，否则后一段会以“：”开头。
+_HEAD = re.compile(r"^([a-z]{2,})(?![A-Za-z])([,;:.]?)(?!\S)")
+_HEAD_ONLY = re.compile(r"^([a-z]{2,})(?![A-Za-z])()")
 
 
 def _columns_after(page, paragraph, body):
@@ -35,14 +37,15 @@ def find_split_words(pages):
                 if following:
                     left = min(p.box.x for p in following)
                     target = max((p for p in following if p.box.x-left < 40), key=lambda p: p.box.y2)
-            head = _HEAD.match((target.unicode or "").strip()) if target is not None else None
+            following = (target.unicode or "").strip() if target is not None else ""
+            head = _HEAD.match(following) or _HEAD_ONLY.match(following)
             if not head:
                 continue
             # 全文里出现过连写形式才去掉连字符，避免把 spin-orbit 拼成一个词。
             whole = tail[1]+head[1]
             if not re.search(rf"\b{whole}\b", everything, re.I):
                 whole = tail[1]+"-"+head[1]
-            changes.extend([(paragraph, ("tail", tail[0], whole)), (target, ("head", head[1], ""))])
+            changes.extend([(paragraph, ("tail", tail[0], whole+head[2])), (target, ("head", head[1]+head[2], ""))])
     return changes
 
 
