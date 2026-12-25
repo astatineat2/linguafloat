@@ -1496,6 +1496,8 @@ class LayoutPolicy:
             from linguafloat.document_terms import unify_terms
             if isinstance(translated_text,str):
                 translated_text=unify_terms(translate_input.unicode,translated_text)
+            from linguafloat.document_richtext import lift_formulas_from_styles
+            translated_text=lift_formulas_from_styles(translate_input,translated_text)
             translated_text=bind_phase_adjective(translate_input,translated_text)
             from linguafloat.document_scientific import translate_formula_segments, attach_measurement_nucleus, restore_percentage_continuations
             translator = policy.scientific.translator if policy.scientific else None
@@ -1513,6 +1515,7 @@ class LayoutPolicy:
                     try:
                         translated_text = translate_formula_segments(translate_input, translator)
                         translated_text = unify_terms(translate_input.unicode,translated_text)
+                        translated_text = lift_formulas_from_styles(translate_input,translated_text)
                         translated_text = bind_phase_adjective(translate_input,translated_text)
                         translated_text = attach_measurement_nucleus(translate_input,translated_text)
                     finally:

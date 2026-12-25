@@ -17,7 +17,8 @@ def normalize_formula_baseline(formula, size):
     if not formula.box or not size or formula.box.y2 - formula.box.y > size * 1.6:
         return
     bases = [c.box.y for c in formula.pdf_character
-             if c.box and c.pdf_style and (c.char_unicode or "").strip()
+             # ˆ 画得比字母高，不能拿来当基线。
+             if c.box and c.pdf_style and (c.char_unicode or "").strip() and c.char_unicode != "ˆ"
              and c.pdf_style.font_size and .85 * size <= c.pdf_style.font_size <= 1.15 * size]
     if not bases:
         return  # Standalone superscripts/subscripts keep their intentional shift.
@@ -626,25 +627,135 @@ def _formula_with(formula, chars):
     from linguafloat.document_geometry import union
     result = copy.copy(formula)
     result.pdf_character = list(chars)
-    result.box = union([b for c in chars for b in (c.box, c.visual_bbox.box if c.visual_bbox else None) if b])
+    result.box = union([b for c in chars for b in (c.box, c.visual_bbox.box if c.visual_bbox else None) if b]
+                       + [c.box for c in formula.pdf_curve or () if c.box])
     result.y_offset = (formula.y_offset or 0) + result.box.y - formula.box.y
     return result
 
 
-def release_edge_brackets(paragraph):
-    """公式两端多带的正文括号还给正文。
+def _single_parts(paragraph):
+    """正文拆成单字，公式保持整体，便于按字移动。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    return [child for part in paragraph.pdf_paragraph_composition for child in (
+        [Part(pdf_character=c) for c in composition_chars(part)]
+        if not part.pdf_formula and composition_chars(part) else [part])]
+
+
+def release_blank_formulas(paragraph):
+    """只含空格的“公式”还给正文；留着它会让整段放弃整句翻译。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    result, count = [], 0
+    for part in paragraph.pdf_paragraph_composition:
+        f = part.pdf_formula
+        if f and f.pdf_character and not f.pdf_curve and not f.pdf_form and all(
+                c.char_unicode and not c.char_unicode.strip() for c in f.pdf_character):
+            result.extend(Part(pdf_character=c) for c in f.pdf_character)
+            count += 1
+        else:
+            result.append(part)
+    if count:
+        paragraph.pdf_paragraph_composition = result
+    return count
+
+
+def reattach_hats(paragraph):
+    """把 ˆ 放回它压着的字母上，如 v̂、Ê。
+
+    有的 PDF 先写完一行再补画 ˆ，读出来的顺序与字母相隔很远，只能按坐标认领。
+    找不到唯一的字母时原样不动。
+    """
+    from babeldoc.format.pdf.document_il import PdfFormula, PdfParagraphComposition as Part
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical or not any(
+            c.char_unicode == 'ˆ' for p in paragraph.pdf_paragraph_composition for c in composition_chars(p)):
+        return 0
+    parts, count = _single_parts(paragraph), 0
+    hats = [c for p in parts for c in composition_chars(p) if c.char_unicode == 'ˆ' and c.box]
+    for hat in hats:
+        order = [(p, c) for p in parts for c in composition_chars(p)]
+        at = next(i for i, (_, c) in enumerate(order) if c is hat)
+        middle, owners = (hat.box.x+hat.box.x2)/2, []
+        for i, (p, c) in enumerate(order):
+            if (not c.box or c.vertical or c.xobj_id != hat.xobj_id or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
+                    or c.char_unicode == 'ˆ'):
+                continue
+            em = c.pdf_style.font_size if c.pdf_style and c.pdf_style.font_size else size
+            if (abs((c.box.x+c.box.x2)/2-middle) <= max(em*.2, (c.box.x2-c.box.x)*.45)
+                    and -em*.1 <= hat.box.y-c.box.y <= em*.45):
+                owners.append((i, p, c))
+        if len(owners) != 1:
+            continue
+        i, owner, base = owners[0]
+        home = order[at][0]
+        if home is owner and owner.pdf_formula and i == at+1:
+            continue
+        if any(p.pdf_formula and (p.pdf_formula.pdf_form or getattr(p.pdf_formula, '_lf_caption_marker', False)) for p in (home, owner)):
+            continue
+        # 补画造成的跨栏大空格一并去掉，否则公式外框会被撑到整栏宽。
+        gaps = [c for j, (p, c) in enumerate(order) if abs(j-at) == 1 and p is home and c.box
+                and not (c.char_unicode or '').strip() and c.box.x2-c.box.x > size*1.5]
+        if home.pdf_formula:
+            left = [c for c in home.pdf_formula.pdf_character if c is not hat and not any(c is g for g in gaps)]
+            if any((c.char_unicode or '').strip() for c in left):
+                home.pdf_formula = _formula_with(home.pdf_formula, left)
+            elif home is not owner:
+                position = next(k for k, p in enumerate(parts) if p is home)
+                parts[position:position+1] = [Part(pdf_character=c) for c in left]
+        else:
+            position = next(k for k, p in enumerate(parts) if p is home)
+            blank = lambda k: 0 <= k < len(parts) and parts[k].pdf_character and not (parts[k].pdf_character.char_unicode or '').strip()
+            del parts[position:position+2 if blank(position-1) and blank(position+1) else position+1]
+        if owner.pdf_formula:
+            chars = [c for c in owner.pdf_formula.pdf_character if c is not hat]
+            k = next(k for k, c in enumerate(chars) if c is base)
+            owner.pdf_formula = _formula_with(owner.pdf_formula, chars[:k]+[hat]+chars[k:])
+        else:
+            formula = PdfFormula(box=copy.copy(base.box), pdf_character=[base], x_offset=0, y_offset=0, x_advance=0)
+            owner.pdf_formula, owner.pdf_character = _formula_with(formula, [hat, base]), None
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = parts
+    return count
+
+
+def page_words(page):
+    """本页完整出现过的单词（不含断词的两半），用来确认断词能接成什么。"""
+    text = ' '.join(p.unicode or '' for p in page.pdf_paragraph)
+    return frozenset(w.lower() for w in re.findall(r'(?<![A-Za-z-])[A-Za-z]{5,}(?![A-Za-z-])', text))
+
+
+def _closes_in_prose(parts, style):
+    """后文中与多出的左括号配对的右括号是否属于正文。
+
+    公式末尾的正文字体右括号稍后也会还给正文，两端须同进同退。
+    """
+    depth = 1
+    for part in parts:
+        chars = [c for c in composition_chars(part) if (c.char_unicode or '').strip()]
+        for c in chars:
+            depth += {'(': 1, ')': -1}.get(c.char_unicode, 0)
+            if not depth:
+                return not part.pdf_formula or c is chars[-1] and bool(c.pdf_style) and c.pdf_style.font_id == style.font_id
+    return False
+
+
+def release_edge_brackets(paragraph, words=frozenset()):
+    """公式两端误收的正文字符还给正文：括号、逗号、冠词 a、“(i.e.”的“(i”和行末断词。
 
     “along ŷ [Fig. 2(b)]”里的“[”若留在公式 ŷ 内，译文一换语序括号就错位。
-    只处理与正文同字体、同字号且在公式内部配不上对的括号。
+    只处理与正文同字体、同字号的字符；words 是本页出现过的单词，用来确认断词。
     """
     from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    from linguafloat.document_terms import CONNECTIVES
     style = paragraph.pdf_style
     if style is None or not style.font_size:
         return 0
     pairs, count, result = {')': '(', ']': '['}, 0, []
-    for part in paragraph.pdf_paragraph_composition:
+    operators = {'=', '+', '-', '−', '(', ')', ',', '<', '>', '/', '*'}
+    source = paragraph.pdf_paragraph_composition
+    for index, part in enumerate(source):
         f = part.pdf_formula
-        if (not f or not f.box or f.pdf_curve or f.pdf_form or getattr(f, '_lf_caption_marker', False)
+        if (not f or not f.box or f.pdf_form or getattr(f, '_lf_caption_marker', False)
                 or any(c.vertical or not c.box or not c.char_unicode for c in f.pdf_character)):
             result.append(part)
             continue
@@ -658,34 +769,73 @@ def release_edge_brackets(paragraph):
                 else:
                     loose.add(i)
         loose.update(stack)
+        follow = ''
+        for later in source[index+1:]:
+            if later.pdf_formula or len(follow) > 40:
+                break
+            follow += ''.join(c.char_unicode or '' for c in composition_chars(later))
         prose = lambda i: (chars[i].pdf_style and chars[i].pdf_style.font_id == style.font_id
                            and abs((chars[i].pdf_style.font_size or 0)-style.font_size) < style.font_size*.05)
         blank = lambda i: not chars[i].char_unicode.strip()
-        start, end = 0, len(chars)
-        # 公式前端只可能多出收尾括号，后端则两种都可能；其间的空格随括号走。
+        whole = ''.join(c.char_unicode for c in chars).strip()
+        if (re.fullmatch(r'[A-Za-z]{1,12}-', whole) and all(blank(i) or prose(i) for i in range(len(chars)))
+                and (tail := re.match(r'\s*([a-z]{2,})', follow)) and (whole[:-1]+tail[1]).lower() in CONNECTIVES | words):
+            # 行末断开的单词（Al-|though）被当成了元素符号。
+            result.extend(Part(pdf_character=c) for c in chars)
+            count += 1
+            continue
+        start, end, head, tail = 0, len(chars), False, False
+        # 公式前端多出的收尾括号；其间的空格随括号走。
         while start < end and (blank(start) or start in loose and chars[start].char_unicode in pairs and prose(start)):
+            head |= not blank(start)
             start += 1
-        while end > start and (blank(end-1) or end-1 in loose and prose(end-1)):
+        # 多出的左括号只有在右括号落在正文里时才属于正文，如“(E_g = 1.5 eV at 80 K)”。
+        if start < end and start in loose and chars[start].char_unicode == '(' and prose(start) and _closes_in_prose(source[index+1:], style):
+            start, head = start+1, True
+        start = start if head else 0
+        while end > start:
+            i = end-1
+            before = next((k for k in range(i-1, start-1, -1) if not blank(k)), None)
+            if blank(i):
+                pass
+            elif i in loose and prose(i):
+                tail = True
+            elif chars[i].char_unicode in ',;' and prose(i) and before is not None and re.match(r'\s*[A-Za-z]', follow):
+                tail = True
+            elif (chars[i].char_unicode == 'a' and prose(i) and before is not None and before < i-1
+                  and chars[before].char_unicode not in operators-{',', ')'} and re.match(r'\s*[a-z]{3,}', follow)):
+                # “∼ a single …”：公式末尾单独的正文字体 a 是冠词。
+                tail = True
+            elif (re.match(r'\.?[a-z]', follow) and (k := max((k for k in stack if k < i and k >= start), default=None)) is not None
+                  and all(prose(j) and (chars[j].char_unicode.islower() or j == k) for j in range(k, len(chars)))):
+                end, tail = k, True
+                continue
+            else:
+                break
             end -= 1
-        head, tail = range(start), range(end, len(chars))
-        start = start if any(i in loose for i in head) else 0
-        # 冠词 a 与变量 a 的区别：正文字体，后面隔着空格接近似号。
+        end = end if tail else len(chars)
+        # 冠词 a 与变量 a 的区别：正文字体，后面隔着空格接近似号或另一种字体。
         lead = next((i for i in range(start, end) if not blank(i)), end)
         if (lead+2 < end and chars[lead].char_unicode == 'a' and prose(lead) and blank(lead+1)
-                and not chars[lead+2].char_unicode.isalnum() and chars[lead+2].char_unicode not in {'=', '+', '-', '(', ')', ',', '<', '>'}
-                and chars[lead+2].box.x-chars[lead].box.x2 < style.font_size*.4):
-            start = lead+2
-        end = end if any(i in loose for i in tail) else len(chars)
-        if start >= end and any(i in loose for i in range(len(chars))):
-            # 整个“公式”只有括号和空格，全部还给正文。
+                and (k := next((k for k in range(lead+1, end) if not blank(k)), None)) is not None
+                and chars[k].char_unicode not in operators and (not chars[k].char_unicode.isalnum() or not prose(k))
+                and chars[k].box.x-chars[lead].box.x2 < style.font_size*.6):
+            start = k
+        if start >= end and any(not blank(i) for i in range(len(chars))) and (head or tail):
+            # 整个“公式”只有正文字符和空格，全部还给正文。
             result.extend(Part(pdf_character=c) for c in chars)
             count += 1
             continue
         if start >= end or (start, end) == (0, len(chars)):
             result.append(part)
             continue
+        kept = _formula_with(f, chars[start:end])
+        glyphs = [c.box for c in chars[start:end]]
+        if any(not c.box or c.box.x < min(b.x for b in glyphs)-1 or c.box.x2 > max(b.x2 for b in glyphs)+1 for c in f.pdf_curve or ()):
+            result.append(part)  # 横线跨到了要拆出的字符上，不拆
+            continue
         result.extend(Part(pdf_character=c) for c in chars[:start])
-        result.append(Part(pdf_formula=_formula_with(f, chars[start:end])))
+        result.append(Part(pdf_formula=kept))
         result.extend(Part(pdf_character=c) for c in chars[end:])
         count += 1
     if count:
@@ -698,13 +848,11 @@ def join_bracketed_runs(paragraph):
     from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
     from linguafloat.document_geometry import union
     size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
-    parts = [child for part in paragraph.pdf_paragraph_composition for child in (
-        [Part(pdf_character=c) for c in composition_chars(part)]
-        if not part.pdf_formula and composition_chars(part) else [part])]
+    parts = _single_parts(paragraph)
     if not size:
         return 0
     text = lambda p: ''.join(c.char_unicode or '' for c in composition_chars(p))
-    usable = lambda p: (p.pdf_formula and p.pdf_formula.box and not p.pdf_formula.pdf_curve and not p.pdf_formula.pdf_form
+    usable = lambda p: (p.pdf_formula and p.pdf_formula.box and not p.pdf_formula.pdf_form
                         and not getattr(p.pdf_formula, '_lf_caption_marker', False))
     result, count, i = [], 0, 0
     while i < len(parts):
@@ -712,10 +860,10 @@ def join_bracketed_runs(paragraph):
         if usable(part):
             depth = text(part).count('(')-text(part).count(')')
             last, xobj, commas = part.pdf_formula.box, {c.xobj_id for c in composition_chars(part) if (c.char_unicode or '').strip()}, 0
-            for j in range(i+1, min(len(parts), i+16) if depth > 0 else 0):
+            for j in range(i+1, min(len(parts), i+48) if depth > 0 else 0):
                 p, value = parts[j], text(parts[j])
                 box = p.pdf_formula.box if p.pdf_formula else p.pdf_character.box if p.pdf_character else None
-                if not (usable(p) or value and not value.strip(', ')) or box is None:
+                if not (usable(p) or value and not value.strip(',.… ') or value == ')') or box is None:
                     break
                 if value.strip():
                     if not (-size*.5 < box.x-last.x2 < size*.8 and min(box.y2, last.y2) > max(box.y, last.y)-size*.3):
@@ -727,7 +875,7 @@ def join_bracketed_runs(paragraph):
                 commas += value.count(',')
                 depth += value.count('(')-value.count(')')
                 if depth <= 0:
-                    stop = j if depth == 0 and usable(p) and commas else None
+                    stop = j if depth == 0 and (usable(p) or value == ')') and commas else None
                     break
         if stop is None:
             result.append(part)
@@ -737,6 +885,7 @@ def join_bracketed_runs(paragraph):
         chars = [c for p in group for c in composition_chars(p)]
         joined = copy.copy(part.pdf_formula)
         joined.pdf_character = chars
+        joined.pdf_curve = [c for p in group if p.pdf_formula for c in p.pdf_formula.pdf_curve or ()]
         joined.box = union([p.pdf_formula.box if p.pdf_formula else p.pdf_character.box for p in group])
         joined.y_offset = (part.pdf_formula.y_offset or 0) + joined.box.y - part.pdf_formula.box.y
         result.append(Part(pdf_formula=joined))
@@ -1907,10 +2056,14 @@ class ScientificLayout:
                     protect_math(paragraph, fonts)
             attach_formula_rules(page)
             # 上一步会按位置重新合并公式，边界整理必须放在它之后。
+            words = page_words(page)
             for paragraph in page.pdf_paragraph:
                 if paragraph.layout_label != "reference":
-                    release_edge_brackets(paragraph)
+                    release_blank_formulas(paragraph)
+                    reattach_hats(paragraph)
+                    # 先合并再归还：“Pool(h₀, …)”的左括号属于公式，不能先拆走。
                     join_bracketed_runs(paragraph)
+                    release_edge_brackets(paragraph, words)
         if pending:
             def translate(item):
                 ref, parts, page_number, number = item

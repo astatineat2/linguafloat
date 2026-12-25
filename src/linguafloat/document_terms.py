@@ -7,14 +7,14 @@ import re
 UNIFIED_TERMS = (
     (r"N[ée]el", r"(?:奈尔|尼尔|奈耳|内尔)", "Néel"),
     (r"spin[- ]flip\s+transition", r"自旋翻转跃迁", "自旋翻转转变"),
-    (r"alter-?\s*magnet", r"交替磁", "交错磁"),
+    (r"alter-?\s*magnet", r"交(?:替|变)磁(?!场)", "交错磁"),
     # odd 在这里是时间反演的奇偶性，不是“奇异”。
-    (r"\bodd\s+(?:\w+\s+)?spin[- ]\s*(?:current|conductivit|polari)", r"奇(?:异|数)(?=(?:的)?(?:横向|纵向)?自旋(?:流|电流|电导|极化))", "奇"),
+    (r"\bodd\s+(?:\w+\s+)?spin[- ]\s*(?:current|conductivit|polari)", r"奇(?:异|数|对称)(?=(?:的)?(?:横向|纵向)?自旋(?:流|电流|电导|极化))", "奇"),
 )
 
 # 成对概念：(原文甲, 译文甲, 原文乙, 译文乙, 提示)。甲少了、乙多了，就是把甲译成了乙。
 _CONFUSED_PAIRS = (
-    (r"alter-?\s*magnet", r"交[错替]磁", r"anti-?\s*ferro-?\s*magnet|\bAFMs?\b", r"反铁磁|\bAFMs?\b",
+    (r"alter-?\s*magnet", r"交[错替]磁|交变磁(?!场)", r"anti-?\s*ferro-?\s*magnet|\bAFMs?\b", r"反铁磁|\bAFMs?\b",
      "altermagnet 是“交错磁体”，不是“反铁磁体”"),
     (r"\bCurie\b", r"居里|\bCurie\b", r"\bN[ée]el\b", r"奈尔|尼尔|奈耳|内尔|N[ée]el",
      "Curie temperature 是“居里温度”，不是“Néel 温度”"),
@@ -67,13 +67,13 @@ def english_residue(source, value):
     return ""
 
 
-_CONNECTIVES = {"although", "however", "therefore", "because", "furthermore", "moreover", "nevertheless", "whereas", "while", "since"}
+CONNECTIVES = {"although", "however", "therefore", "because", "furthermore", "moreover", "nevertheless", "whereas", "while", "since"}
 
 
 def split_connective(source, value):
     """行末拆开的连词只译了后半，前半 Al- 留在译文里。"""
     for head, tail in re.findall(r"\b([A-Za-z]+)-\s+([a-z]+)", source):
-        if (head+tail).lower() in _CONNECTIVES and re.search(rf"(?<![A-Za-z]){head}-\s*(?=[\u3400-\u9fff])", value):
+        if (head+tail).lower() in CONNECTIVES and re.search(rf"(?<![A-Za-z]){head}-\s*(?=[\u3400-\u9fff])", value):
             return head+"-"
     return ""
 

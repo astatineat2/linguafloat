@@ -971,6 +971,8 @@ def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
             if (re.fullmatch(r'(?:page\s*)?\d+(?:[-–]\d+)?(?:\s+of\s+\d+)?', printed, re.I)
                     and (box.y1 <= max(68, source.rect.height * .06) or box.y0 >= source.rect.height - max(68, source.rect.height * .06))):
                 glyphs.append(box)
+            elif abs(line["dir"][1]) > .9 and (box.x0 >= source.rect.width*.9 or box.x1 <= source.rect.width*.1):
+                glyphs.append(box)  # 页边竖排的下载水印整行保留，不留半截
             else:
                 glyphs.extend(fitz.Rect(c["bbox"]) for c in chars)
 
@@ -1049,7 +1051,8 @@ def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
             target.delete_link(item)
     for item in source.get_links():
         box = fitz.Rect(item['from'])
-        if any(a.contains(box) for a in areas) and (uri := external_web_uri(source, item)):
+        # 与上面的删除用同一判据，压在分界线上的链接不会只删不补。
+        if any(a.contains((box.tl+box.br)*.5) for a in areas) and (uri := external_web_uri(source, item)):
             target.insert_link(dict(kind=fitz.LINK_URI, uri=uri, **{'from': box+shift}))
 
 

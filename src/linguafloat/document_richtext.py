@@ -364,6 +364,35 @@ def style_structure_matches(source, output, *, fragments=False):
     return before is not None and before == after
 
 
+def lift_formulas_from_styles(translate_input, output):
+    """模型把公式写进文字标签时移到标签外；解析器会丢掉标签内的公式。
+
+    标签留给较长的一段文字，另一段用正文字体；标签内还有标签时不处理。
+    """
+    from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder, RichTextPlaceholder
+    if not isinstance(output, str):
+        return output
+    slots = [p.placeholder for p in translate_input.placeholders if isinstance(p, FormulaPlaceholder)]
+    if not slots:
+        return output
+    slot = re.compile('(' + '|'.join(re.escape(s) for s in slots) + ')')
+    for p in translate_input.placeholders:
+        if not isinstance(p, RichTextPlaceholder):
+            continue
+        left, right = p.left_placeholder, p.right_placeholder
+        source = re.search(re.escape(left) + '(.*?)' + re.escape(right), translate_input.unicode, re.S)
+        match = re.search(re.escape(left) + '(.*?)' + re.escape(right), output, re.S)
+        if not source or slot.search(source[1]) or not match or not slot.search(match[1]) or re.search(r'</?[A-Za-z]', match[1]):
+            continue
+        pieces = slot.split(match[1])
+        keep = max(range(0, len(pieces), 2), key=lambda i: len(pieces[i].strip()))
+        if not pieces[keep].strip():
+            continue
+        pieces[keep] = left + pieces[keep] + right
+        output = output[:match.start()] + ''.join(pieces) + output[match.end():]
+    return output
+
+
 def validate_styles(translate_input, output):
     from babeldoc.format.pdf.document_il.midend.il_translator import RichTextPlaceholder
     tokens = [token for p in translate_input.placeholders if isinstance(p, RichTextPlaceholder)

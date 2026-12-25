@@ -9,7 +9,9 @@ from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
 from linguafloat.document_geometry import drop_false_spaces
 from linguafloat.document_layout import keep_chemical_units_together
 from linguafloat.document_references import retain_pdf_tail
-from linguafloat.document_scientific import composition_chars, join_bracketed_runs, release_edge_brackets
+from linguafloat.document_richtext import lift_formulas_from_styles
+from linguafloat.document_scientific import (composition_chars, join_bracketed_runs, reattach_hats, release_blank_formulas,
+                                             release_edge_brackets)
 from linguafloat.document_split_words import apply_split_word, find_split_words
 from linguafloat.document_terms import confused_term, term_problem, unify_terms
 
@@ -211,3 +213,132 @@ def test_跨行公式的分数线跟着数字移动(rule, joined):
         assert upper.box.x == 173 and not upper.relocation_transform
         assert lower.box.x == digit.box.x and lower.box.y == pytest.approx(1)
         assert f.pdf_curve[1].box.x == 0 and not f.pdf_curve[1].relocation_transform  # 原对象不改
+
+
+def values(p):
+    return [''.join(c.char_unicode for c in part.pdf_formula.pdf_character).strip() for part in p.pdf_paragraph_composition if part.pdf_formula]
+
+
+def body(text, x):
+    return [Part(pdf_character=c) for c in line(text, x)]
+
+
+@pytest.mark.parametrize('glyphs,follow,wanted,words', [
+    ([('T', 'math'), ('(', 'body'), ('i', 'body')], '.e., the', 'T', ()),        # (i.e. 被切开
+    ([('x', 'math'), (',', 'body')], ' and so', 'x', ()),
+    ([('~', 'math'), (' ', 'body'), ('a', 'body'), (' ', 'body')], 'single event', '~', ()),
+    ([('A', 'body'), ('l', 'body'), ('-', 'body')], 'though it', None, ()),
+    ([('c', 'body'), ('o', 'body'), ('m', 'body'), ('-', 'body')], 'pared to', None, {'compared'}),
+])
+def test_公式末尾误收的正文还给正文(glyphs, follow, wanted, words):
+    chars = [char(c, i*5, i*5+5, font=font) for i, (c, font) in enumerate(glyphs)]
+    p = paragraph(formula(chars), *body(follow, len(chars)*5))
+    before = text_of(p)
+    assert release_edge_brackets(p, frozenset(words)) == 1
+    assert text_of(p) == before and values(p) == ([wanted] if wanted else [])
+
+
+@pytest.mark.parametrize('glyphs,follow', [
+    ([('F', 'body'), ('e', 'body'), ('-', 'body')], 'based alloy'),                # 元素符号加连字符
+    ([('x', 'math'), (',', 'math')], ' and so'),                                   # 数学字体的逗号
+    ([('x', 'math'), (',', 'body')], ' {}'),                                       # 后面不是正文
+    ([('b', 'math'), ('=', 'math'), (' ', 'body'), ('a', 'body')], ' where it'),   # 等号后的变量 a
+    ([('f', 'math'), ('(', 'math'), ('i', 'math')], ' and so'),
+])
+def test_公式自己的字符不外还(glyphs, follow):
+    p = paragraph(formula([char(c, i*5, i*5+5, font=font) for i, (c, font) in enumerate(glyphs)]), *body(follow, len(glyphs)*5))
+    assert not release_edge_brackets(p) and len(values(p)) == 1
+
+
+def test_左括号按右括号的归属决定去留():
+    def row(second):
+        return paragraph(formula([char('(', 0, 5), char('E', 5, 10, font='math')]), *body(' at 80 K', 10), second)
+    prose = row(Part(pdf_character=char(')', 60, 65)))
+    owned = row(formula([char('x', 60, 65, font='math'), char(')', 65, 70, font='math')]))
+    both = row(formula([char('x', 60, 65, font='math'), char(')', 65, 70)]))
+    release_edge_brackets(prose)
+    assert values(prose) == ['E'] and text_of(prose) == '(E at 80 K)'
+    assert not release_edge_brackets(owned)
+    assert release_edge_brackets(both) == 2 and values(both) == ['E', 'x']
+
+
+def test_带帽字母按字母对齐基线():
+    from linguafloat.document_scientific import normalize_formula_baseline
+    f = formula([char('ˆ', 0, 5, y=2.5), char('A', 0, 7, font='math')]).pdf_formula
+    normalize_formula_baseline(f, 10)
+    assert f.y_offset == 0
+
+
+def test_分离的帽子符号回到所压的字母上():
+    hat = char('ˆ', 101, 106, y=2)
+    p = paragraph(Part(pdf_character=hat), *body('is ', 80), Part(pdf_character=char('v', 101, 106, font='math')), *body(' speed', 106))
+    assert reattach_hats(p) == 1 and values(p) == ['ˆv'] and text_of(p) == 'is ˆv speed'
+    assert not reattach_hats(p)  # 再处理一次不变
+
+
+@pytest.mark.parametrize('x,y', [(300, 2), (101, 40)])
+def test_找不到所压字母的帽子符号不动(x, y):
+    p = paragraph(Part(pdf_character=char('ˆ', x, x+5, y=y)), Part(pdf_character=char('v', 101, 106)))
+    assert not reattach_hats(p) and text_of(p) == 'ˆv'
+
+
+def test_帽子移走时跨栏空格一并去掉():
+    p = paragraph(formula([char('ˆ', 0, 5, y=2), char(' ', 5, 200), char('j', 0, 5, font='math'), char('=', 6, 11, font='math'), char('ˆ', 200, 205, y=2)]),
+                  *body(' or ', 180), formula([char('A', 199, 206, font='math')]))
+    assert reattach_hats(p) == 2 and values(p) == ['ˆj=', 'ˆA']
+    assert p.pdf_paragraph_composition[0].pdf_formula.box.x2 <= 11
+
+
+def test_带分数线的公式也能并成一个():
+    first, last = formula(line('C(1')), formula(line('2)', 25))
+    first.pdf_formula.pdf_curve = [NS(box=Box(10, 4, 15, 4.4))]
+    p = paragraph(first, *body(', ', 15), last)
+    assert join_bracketed_runs(p) == 1 and len(p.pdf_paragraph_composition[0].pdf_formula.pdf_curve) == 1
+
+
+def test_空白公式还给正文():
+    p = paragraph(formula(line('  ')), *body('ab', 10))
+    assert release_blank_formulas(p) == 1 and not values(p) and text_of(p) == '  ab'
+
+
+def styled(source, slots=('{v3}',)):
+    from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder, RichTextPlaceholder
+    marks = [FormulaPlaceholder.__new__(FormulaPlaceholder) for _ in slots]
+    for mark, slot in zip(marks, slots):
+        mark.placeholder = slot
+    rich = RichTextPlaceholder.__new__(RichTextPlaceholder)
+    rich.left_placeholder, rich.right_placeholder = "<style id='4'>", '</style>'
+    return NS(unicode=source, placeholders=[*marks, rich])
+
+
+def test_写进文字标签的公式移到标签外():
+    ti = styled("<style id='4'>. The structure of</style>{v3}is shown")
+    assert lift_formulas_from_styles(ti, "<style id='4'>。{v3}的晶体结构</style>如图") == "。{v3}<style id='4'>的晶体结构</style>如图"
+    for same in ("{v3}<style id='4'>的晶体结构</style>如图", "<style id='4'>{v3}</style>", "<style id='4'>甲</style>{v3}"):
+        assert lift_formulas_from_styles(ti, same) == same
+    inside = styled("<style id='4'>of {v3} type</style>")
+    assert lift_formulas_from_styles(inside, "<style id='4'>{v3}型</style>") == "<style id='4'>{v3}型</style>"
+
+
+def test_交变磁与奇对称统一而交变磁场不动():
+    assert unify_terms('Altermagnetic NdB2C2', '交变磁性材料') == '交错磁性材料'
+    assert unify_terms('altermagnet in an ac magnetic field', '交错磁体置于交变磁场中') == '交错磁体置于交变磁场中'
+    assert unify_terms('the odd transverse spin currents', '奇对称横向自旋流') == '奇横向自旋流'
+    assert unify_terms('odd function', '奇对称函数') == '奇对称函数'
+
+
+def test_压在分界线上的链接和页边水印完整保留():
+    with pymupdf.open() as source:
+        page = source.new_page(width=612, height=792)
+        page.insert_text((330, 300), '[1] A. Author, Phys. Rev. 1, 2 (2000).', fontsize=8)
+        page.insert_text((595, 600), 'Downloaded from example', fontsize=8, rotate=90)
+        for y, uri in ((296, 'https://example.org/cut'), (120, 'https://example.org/above')):
+            page.insert_link(dict(kind=pymupdf.LINK_URI, uri=uri, **{'from': pymupdf.Rect(330, y, 400, y+10)}))
+        data = source.tobytes()
+    # 新插入的链接存盘重开后才读得到。
+    with pymupdf.open(stream=data) as source, pymupdf.open(stream=data) as target:
+        retain_pdf_tail(target[0], source[0], dict(boxes=[[306, 298, 612, 560]]))
+        result = target.tobytes()
+    with pymupdf.open(stream=result) as saved:
+        assert sorted(l['uri'] for l in saved[0].get_links()) == ['https://example.org/above', 'https://example.org/cut']
+        assert saved[0].get_text().count('Downloaded from example') == 1
