@@ -67,6 +67,32 @@ def keep_decimal_units_together(units):
     return comparison
 
 
+_CHEMICAL = re.compile(r'(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Z][a-z]?\d)(?:[A-Z][a-z]?\d*){2,}(?![A-Za-z0-9])')
+
+
+def keep_chemical_units_together(units):
+    """化学式一部分是文字、一部分是公式时，不在中间换行（如 Nb | 2FeB2）。"""
+    from linguafloat.document_scientific import _ELEMENT
+    chunks, owners = [], []
+    for index, unit in enumerate(units):
+        text, formula = unit.try_get_unicode(), unit.formular
+        if not text and formula and not (formula.pdf_curve or formula.pdf_form):
+            text = ''.join(c.char_unicode or '' for c in formula.pdf_character)
+        text = text or '\ufffc'
+        chunks.append(text)
+        owners.extend([index] * len(text))
+    joined = False
+    for match in _CHEMICAL.finditer(''.join(chunks)):
+        if not re.fullmatch(rf'(?:{_ELEMENT}\d*)+', match[0]):
+            continue
+        members = sorted(set(owners[match.start():match.end()]))
+        if len(members) > 1 and any(units[i].formular for i in members):
+            for i in members:
+                units[i].can_break_line_cache = False
+            joined = True
+    return joined
+
+
 def emails_fit_lines(placed, addresses):
     from itertools import groupby
     lines = [''.join(u.try_get_unicode() or '\ufffc' for u in group)
@@ -385,6 +411,7 @@ class LayoutPolicy:
         self.source_page_sizes = {}
         self.frontmatter = {}
         self.recurring_footers = {}
+        self.split_words = {}
         self.graphic_regions = {}
         self.before_layout = None
         self.scientific = None
@@ -826,7 +853,7 @@ class LayoutPolicy:
         units = self.normalize_dropcap(units, paragraph, page) if apply_layout else units
         from linguafloat.document_formula_boundaries import unfold_inline_wrap
         units = [unfold_inline_wrap(u, paragraph, getattr(paragraph.pdf_style, 'font_size', 0)) if u.formular else u for u in units]
-        if keep_decimal_units_together(units):
+        if keep_decimal_units_together(units) | keep_chemical_units_together(units):
             use_english_line_break = True
         addresses = keep_email_units_together(units) if '@' in (paragraph.unicode or '') else []
         original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
@@ -1309,7 +1336,7 @@ class LayoutPolicy:
             for page in docs.page:
                 from linguafloat.document_geometry import (
                     split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles,
-                    repair_edge_clipped_words, normalize_spacing_diacritics,
+                    repair_edge_clipped_words, normalize_spacing_diacritics, drop_false_spaces,
                 )
                 from linguafloat.document_native_blocks import repair_linked_rows
                 policy.geometry_repairs.extend(
@@ -1319,6 +1346,9 @@ class LayoutPolicy:
                 diacritic_count = normalize_spacing_diacritics(page)
                 if diacritic_count:
                     policy.geometry_repairs.append(dict(page=page.page_number+1, kind="normalized_spacing_diacritics", count=diacritic_count))
+                false_spaces = drop_false_spaces(page)
+                if false_spaces:
+                    policy.geometry_repairs.append(dict(page=page.page_number+1, kind="dropped_false_spaces", count=false_spaces))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
@@ -1385,6 +1415,8 @@ class LayoutPolicy:
                 policy.invariant_violations.extend(
                     check_page_invariants(page, stage="pre_translate_layout", failed_ids=policy.failed_paragraphs)
                 )
+            from linguafloat.document_split_words import find_split_words
+            policy.split_words = {policy.pid(p): change for p, change in find_split_words(docs.page)}
             references = policy.scientific.detach_references(docs) if policy.scientific else []
             preserved = policy.formula_subscripts(docs)
             source_pairs = ParagraphIdMap(policy.identities)
@@ -1447,9 +1479,11 @@ class LayoutPolicy:
             from linguafloat.document_scientific import (check_formula_tokens, added_ellipsis, order_approved,
                                                         missing_body_translation, missing_plural_identifiers, lost_elevated_comparison)
             from linguafloat.document_richtext import validate_styles, caption_brackets_match
+            from linguafloat.document_terms import term_problem
             return (isinstance(text,str) and check_formula_tokens(translate_input, text, reordered=order_approved(
                             translate_input, text, getattr(getattr(policy.scientific,'translator',None),'store',None))) and validate_styles(translate_input, text)
                         and not added_ellipsis(translate_input.unicode, text)
+                        and not term_problem(translate_input.unicode, text)
                         and not assess(translate_input.unicode,text)[0]
                         and caption_brackets_match(translate_input, text)
                         and not missing_plural_identifiers(translate_input.unicode,text)
@@ -1459,6 +1493,9 @@ class LayoutPolicy:
                             policy.scientific.translator.job.target)))
         def post_translate_impl(engine, paragraph, tracker, translate_input, translated_text):
             from linguafloat.document_scientific import bind_phase_adjective
+            from linguafloat.document_terms import unify_terms
+            if isinstance(translated_text,str):
+                translated_text=unify_terms(translate_input.unicode,translated_text)
             translated_text=bind_phase_adjective(translate_input,translated_text)
             from linguafloat.document_scientific import translate_formula_segments, attach_measurement_nucleus, restore_percentage_continuations
             translator = policy.scientific.translator if policy.scientific else None
@@ -1475,6 +1512,7 @@ class LayoutPolicy:
                     translator.location = locations.get(policy.pid(paragraph), "段落 " + str(paragraph.debug_id))
                     try:
                         translated_text = translate_formula_segments(translate_input, translator)
+                        translated_text = unify_terms(translate_input.unicode,translated_text)
                         translated_text = bind_phase_adjective(translate_input,translated_text)
                         translated_text = attach_measurement_nucleus(translate_input,translated_text)
                     finally:
@@ -1564,6 +1602,7 @@ class LayoutPolicy:
             BabelDocPatchTransaction, add_cmap_range_guards, add_diacritic_formula_guards,
         )
         from linguafloat.document_richtext import styled_translate_input
+        from linguafloat.document_split_words import apply_split_word
         tx = BabelDocPatchTransaction()
         add_cmap_range_guards(tx)
         add_diacritic_formula_guards(tx)
@@ -1580,8 +1619,9 @@ class LayoutPolicy:
         tx.add(ILTranslatorLLMOnly, "translate", lambda engine, docs: translated(engine, docs, "translate_llm"))
         tx.add(ILTranslator, "post_translate_paragraph", post_translate)
         tx.add(ILTranslator, "pre_translate_paragraph", pre_translate)
-        tx.add(ILTranslator, "get_translate_input", lambda engine, paragraph, *a, **kw: styled_translate_input(
-            engine, paragraph, policy._saved["translate_input"], *a, **kw))
+        tx.add(ILTranslator, "get_translate_input", lambda engine, paragraph, *a, **kw: apply_split_word(
+            styled_translate_input(engine, paragraph, policy._saved["translate_input"], *a, **kw),
+            policy.split_words.get(policy.pid(paragraph))))
         tx.add(ILTranslator, "translate_paragraph", lambda engine, paragraph, *a, **kw: located(engine, paragraph, *a, **kw))
         tx.add(ILTranslatorLLMOnly, "translate_paragraph", lambda engine, batch_paragraph, *a, **kw: located(engine, batch_paragraph, *a, batch=True, **kw))
         self._patch_tx = tx.apply()

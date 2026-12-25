@@ -621,6 +621,132 @@ def merge_formula_runs(parts, size):
     return result
 
 
+def _formula_with(formula, chars):
+    """沿用原公式，只换字形并重算外框与基线偏移。"""
+    from linguafloat.document_geometry import union
+    result = copy.copy(formula)
+    result.pdf_character = list(chars)
+    result.box = union([b for c in chars for b in (c.box, c.visual_bbox.box if c.visual_bbox else None) if b])
+    result.y_offset = (formula.y_offset or 0) + result.box.y - formula.box.y
+    return result
+
+
+def release_edge_brackets(paragraph):
+    """公式两端多带的正文括号还给正文。
+
+    “along ŷ [Fig. 2(b)]”里的“[”若留在公式 ŷ 内，译文一换语序括号就错位。
+    只处理与正文同字体、同字号且在公式内部配不上对的括号。
+    """
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    style = paragraph.pdf_style
+    if style is None or not style.font_size:
+        return 0
+    pairs, count, result = {')': '(', ']': '['}, 0, []
+    for part in paragraph.pdf_paragraph_composition:
+        f = part.pdf_formula
+        if (not f or not f.box or f.pdf_curve or f.pdf_form or getattr(f, '_lf_caption_marker', False)
+                or any(c.vertical or not c.box or not c.char_unicode for c in f.pdf_character)):
+            result.append(part)
+            continue
+        chars, stack, loose = f.pdf_character, [], set()
+        for i, c in enumerate(chars):
+            if c.char_unicode in {'(', '['}:
+                stack.append(i)
+            elif c.char_unicode in pairs:
+                if stack and chars[stack[-1]].char_unicode == pairs[c.char_unicode]:
+                    stack.pop()
+                else:
+                    loose.add(i)
+        loose.update(stack)
+        prose = lambda i: (chars[i].pdf_style and chars[i].pdf_style.font_id == style.font_id
+                           and abs((chars[i].pdf_style.font_size or 0)-style.font_size) < style.font_size*.05)
+        blank = lambda i: not chars[i].char_unicode.strip()
+        start, end = 0, len(chars)
+        # 公式前端只可能多出收尾括号，后端则两种都可能；其间的空格随括号走。
+        while start < end and (blank(start) or start in loose and chars[start].char_unicode in pairs and prose(start)):
+            start += 1
+        while end > start and (blank(end-1) or end-1 in loose and prose(end-1)):
+            end -= 1
+        head, tail = range(start), range(end, len(chars))
+        start = start if any(i in loose for i in head) else 0
+        # 冠词 a 与变量 a 的区别：正文字体，后面隔着空格接近似号。
+        lead = next((i for i in range(start, end) if not blank(i)), end)
+        if (lead+2 < end and chars[lead].char_unicode == 'a' and prose(lead) and blank(lead+1)
+                and not chars[lead+2].char_unicode.isalnum() and chars[lead+2].char_unicode not in {'=', '+', '-', '(', ')', ',', '<', '>'}
+                and chars[lead+2].box.x-chars[lead].box.x2 < style.font_size*.4):
+            start = lead+2
+        end = end if any(i in loose for i in tail) else len(chars)
+        if start >= end and any(i in loose for i in range(len(chars))):
+            # 整个“公式”只有括号和空格，全部还给正文。
+            result.extend(Part(pdf_character=c) for c in chars)
+            count += 1
+            continue
+        if start >= end or (start, end) == (0, len(chars)):
+            result.append(part)
+            continue
+        result.extend(Part(pdf_character=c) for c in chars[:start])
+        result.append(Part(pdf_formula=_formula_with(f, chars[start:end])))
+        result.extend(Part(pdf_character=c) for c in chars[end:])
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = result
+    return count
+
+
+def join_bracketed_runs(paragraph):
+    """同一行、同一对括号内只隔着逗号的公式并成一个，如 C₄z(1/2, 1/2, 1/4)。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    from linguafloat.document_geometry import union
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    parts = [child for part in paragraph.pdf_paragraph_composition for child in (
+        [Part(pdf_character=c) for c in composition_chars(part)]
+        if not part.pdf_formula and composition_chars(part) else [part])]
+    if not size:
+        return 0
+    text = lambda p: ''.join(c.char_unicode or '' for c in composition_chars(p))
+    usable = lambda p: (p.pdf_formula and p.pdf_formula.box and not p.pdf_formula.pdf_curve and not p.pdf_formula.pdf_form
+                        and not getattr(p.pdf_formula, '_lf_caption_marker', False))
+    result, count, i = [], 0, 0
+    while i < len(parts):
+        part, stop = parts[i], None
+        if usable(part):
+            depth = text(part).count('(')-text(part).count(')')
+            last, xobj, commas = part.pdf_formula.box, {c.xobj_id for c in composition_chars(part) if (c.char_unicode or '').strip()}, 0
+            for j in range(i+1, min(len(parts), i+16) if depth > 0 else 0):
+                p, value = parts[j], text(parts[j])
+                box = p.pdf_formula.box if p.pdf_formula else p.pdf_character.box if p.pdf_character else None
+                if not (usable(p) or value and not value.strip(', ')) or box is None:
+                    break
+                if value.strip():
+                    if not (-size*.5 < box.x-last.x2 < size*.8 and min(box.y2, last.y2) > max(box.y, last.y)-size*.3):
+                        break
+                    xobj.update(c.xobj_id for c in composition_chars(p) if (c.char_unicode or '').strip())
+                    last = box
+                if len(xobj) > 1:
+                    break
+                commas += value.count(',')
+                depth += value.count('(')-value.count(')')
+                if depth <= 0:
+                    stop = j if depth == 0 and usable(p) and commas else None
+                    break
+        if stop is None:
+            result.append(part)
+            i += 1
+            continue
+        group = parts[i:stop+1]
+        chars = [c for p in group for c in composition_chars(p)]
+        joined = copy.copy(part.pdf_formula)
+        joined.pdf_character = chars
+        joined.box = union([p.pdf_formula.box if p.pdf_formula else p.pdf_character.box for p in group])
+        joined.y_offset = (part.pdf_formula.y_offset or 0) + joined.box.y - part.pdf_formula.box.y
+        result.append(Part(pdf_formula=joined))
+        count += 1
+        i = stop+1
+    if count:
+        paragraph.pdf_paragraph_composition = result
+    return count
+
+
 def _enzyme_prefixes(translate_input):
     anchors = {}
     for p in translate_input.placeholders:
@@ -1004,6 +1130,9 @@ def _formula_fragment_problem(source, text, tokens):
         return "片段格式标签丢失、增加或嵌套关系变化"
     if added_ellipsis(source, text):
         return "片段用省略号代替了未译内容"
+    from linguafloat.document_terms import term_problem
+    if problem := term_problem(source, text):
+        return problem
     problem, _ = assess_quantities(source, text)
     if problem:
         return problem
@@ -1777,6 +1906,11 @@ class ScientificLayout:
                 if paragraph.layout_label != "reference":
                     protect_math(paragraph, fonts)
             attach_formula_rules(page)
+            # 上一步会按位置重新合并公式，边界整理必须放在它之后。
+            for paragraph in page.pdf_paragraph:
+                if paragraph.layout_label != "reference":
+                    release_edge_brackets(paragraph)
+                    join_bracketed_runs(paragraph)
         if pending:
             def translate(item):
                 ref, parts, page_number, number = item

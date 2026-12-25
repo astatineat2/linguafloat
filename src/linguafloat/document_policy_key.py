@@ -27,6 +27,8 @@ CORE_POLICY_MODULES = (
     "document_formula_index",
     "document_running_header",
     "document_rotated_tables",
+    "document_split_words",
+    "document_terms",
 )
 
 

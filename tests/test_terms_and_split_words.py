@@ -1,0 +1,213 @@
+"""术语误译、残留英文、跨栏断词、假空格、化学式与括号边界、页码恢复。"""
+from types import SimpleNamespace as NS
+
+import pymupdf
+import pytest
+from babeldoc.format.pdf.document_il import Box, Page, PdfCharacter, PdfFormula, PdfLine, PdfParagraph, PdfStyle
+from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+
+from linguafloat.document_geometry import drop_false_spaces
+from linguafloat.document_layout import keep_chemical_units_together
+from linguafloat.document_references import retain_pdf_tail
+from linguafloat.document_scientific import composition_chars, join_bracketed_runs, release_edge_brackets
+from linguafloat.document_split_words import apply_split_word, find_split_words
+from linguafloat.document_terms import confused_term, term_problem, unify_terms
+
+
+@pytest.mark.parametrize('source,wrong,right', [
+    ('The discovery of altermagnetic materials is hard.', '反铁磁材料的发现很难。', '交错磁性材料的发现很难。'),
+    ('only 148 al- termagnetic materials', '仅有 148 种反铁磁材料', '仅有 148 种交替磁性材料'),
+    ('metals with a high Curie temperature', '高尼尔温度的金属', '高居里温度的金属'),
+])
+def test_成对概念译反会被拦住(source, wrong, right):
+    assert confused_term(source, wrong)
+    assert not confused_term(source, right)
+
+
+@pytest.mark.parametrize('source,value', [
+    ('Altermagnets differ from antiferromagnets.', '交错磁体不同于反铁磁体。'),
+    ('Collinear antiferromagnets are common.', '共线反铁磁体很常见。'),
+    ('This altermagnet is new, and it differs.', '该材料是新的，与之不同。'),
+    ('Emerging altermagnetism and AFMs', 'Emerging altermagnetism 与反铁磁体'),
+    ('a high Neel temperature', '高 Néel 温度'),
+])
+def test_正常译文不误报(source, value):
+    assert not confused_term(source, value)
+
+
+def test_术语统一写法():
+    assert unify_terms('altermagnetic order', '交替磁性序') == '交错磁性序'
+    assert unify_terms('the odd spin currents', '奇异自旋流与奇数自旋流') == '奇自旋流与奇自旋流'
+    assert unify_terms('a strange spin current', '奇异自旋流') == '奇异自旋流'
+    assert unify_terms('odd spin current and exotic matter', '奇自旋流与奇异物质') == '奇自旋流与奇异物质'
+
+
+def test_残留英文要重译():
+    source = 'We build the encoder module {v1} to construct the encoder module, whose link is given.'
+    assert '残留' in term_problem(source, '我们构建编码器模块{v1}to construct the encoder module，其链接已给出。')
+    assert not term_problem(source, '我们构建编码器模块{v1}，其链接已给出。')
+    assert '残留' in term_problem('patterns. Al- though 161 materials', '模式。Al-尽管已有 161 种材料')
+    assert not term_problem('an Al- based alloy', 'Al-基合金')
+    assert 'et al' in term_problem('by Dudarev et al. [85]', 'Dudarev 等人提出的 et al. [85]')
+    assert not term_problem('by Dudarev et al. [85]', 'Dudarev et al. [85] 提出')
+    # 软件全名、拉丁短语照抄是正常的。
+    assert not term_problem('using the Vienna ab initio simulation package', '采用 Vienna ab initio simulation package 计算')
+
+
+def char(c, x, x2, y=0, font='body', size=10):
+    box = Box(x, y, x2, y+size)
+    return PdfCharacter(char_unicode=c, box=box, visual_bbox=NS(box=box), xobj_id=0, vertical=False, advance=x2-x,
+                        pdf_style=PdfStyle(font_id=font, font_size=size))
+
+
+def line(text, x=0, gap=0):
+    result = []
+    for c in text:
+        result.append(char(c, x, x+5))
+        x += 5+gap
+    return result
+
+
+def paragraph(*parts, text='', box=None, label='plain text', debug='p'):
+    return PdfParagraph(box=box or Box(0, 0, 200, 20), unicode=text, pdf_paragraph_composition=list(parts),
+                        pdf_style=PdfStyle(font_id='body', font_size=10), layout_label=label, debug_id=debug, vertical=False)
+
+
+def text_of(p):
+    return ''.join(c.char_unicode for part in p.pdf_paragraph_composition for c in composition_chars(part))
+
+
+@pytest.mark.parametrize('gap,wanted', [(0, 'wil'), (.3, 'wil'), (1.4, 'w il'), (3, 'w il')])
+def test_只删紧挨着的假空格(gap, wanted):
+    glyphs = [char('w', 0, 7), char(' ', 7, 10), char('i', 7+gap, 9+gap), char('l', 9+gap, 11+gap)]
+    p = paragraph(*[Part(pdf_line=PdfLine(box=c.box, pdf_character=[c])) for c in glyphs])
+    drop_false_spaces(NS(pdf_paragraph=[p]))
+    assert text_of(p) == wanted
+
+
+def formula(chars):
+    from linguafloat.document_geometry import union
+    return Part(pdf_formula=PdfFormula(box=union([c.box for c in chars]), pdf_character=chars, x_offset=0, y_offset=0, x_advance=0))
+
+
+def test_公式两端的正文括号还给正文():
+    chars = [char('y', 0, 5, font='math'), char(' ', 5, 7), char('[', 7, 10)]
+    p = paragraph(formula(chars))
+    assert release_edge_brackets(p) == 1 and text_of(p) == 'y ['
+    kept = [part.pdf_formula for part in p.pdf_paragraph_composition if part.pdf_formula]
+    assert [''.join(c.char_unicode for c in f.pdf_character) for f in kept] == ['y']
+
+
+@pytest.mark.parametrize('text,font', [('(x)', 'body'), ('[8]', 'body'), ('x)', 'math'), ('ab', 'body')])
+def test_成对括号和数学字体括号不动(text, font):
+    p = paragraph(formula([char(c, i*5, i*5+5, font=font if c in '()[]' else 'math') for i, c in enumerate(text)]))
+    assert not release_edge_brackets(p) and len(p.pdf_paragraph_composition) == 1
+
+
+def test_只有空白的公式不出错():
+    p = paragraph(formula(line('  ')))
+    assert not release_edge_brackets(p) and text_of(p) == '  '
+
+
+@pytest.mark.parametrize('second,wanted', [('~', 1), ('=', 0), ('+', 0)])
+def test_冠词还给正文而变量留在公式里(second, wanted):
+    p = paragraph(formula([char('a', 0, 5), char(' ', 5, 7), char(second, 7, 12, font='math'), char('3', 12, 17)]))
+    assert release_edge_brackets(p) == wanted
+
+
+def test_同一括号内被逗号隔开的公式并成一个():
+    p = paragraph(formula(line('C(1')), *[Part(pdf_character=c) for c in line(', ', 15)], formula(line('2)', 25)))
+    assert join_bracketed_runs(p) == 1 and len(p.pdf_paragraph_composition) == 1 and text_of(p) == 'C(1, 2)'
+
+
+def test_括号内有正文或跨行时不合并():
+    prose = paragraph(formula(line('C(1')), *[Part(pdf_character=c) for c in line('or', 15)], formula(line('2)', 25)))
+    lower = [char(c, 25+i*5, 30+i*5, y=-14) for i, c in enumerate('2)')]
+    wrapped = paragraph(formula(line('C(1')), *[Part(pdf_character=c) for c in line(', ', 15)], formula(lower))
+    assert not join_bracketed_runs(prose) and not join_bracketed_runs(wrapped)
+
+
+def units(*values):
+    return [NS(try_get_unicode=lambda v=v: v if isinstance(v, str) else None, can_break_line_cache=None,
+               formular=None if isinstance(v, str) else NS(pdf_curve=[], pdf_form=[], pdf_character=[NS(char_unicode=c) for c in v[0]]))
+            for v in values]
+
+
+def test_化学式的文字和公式部分不拆行():
+    row = units('材', '料', 'N', 'b', ('2FeB2',), '的')
+    assert keep_chemical_units_together(row)
+    assert [u.can_break_line_cache for u in row] == [None, None, False, False, False, None]
+    for other in (units('图', 'S', ('2',)), units('A', 'I', ('x=2',)), units('第', ('22',))):
+        assert not keep_chemical_units_together(other)
+
+
+def columns(left, right, more='', page_two=None):
+    def body(text, x, y=0):
+        return paragraph(text=text, box=Box(x, y, x+200, y+100))
+    first = Page(page_number=0, pdf_paragraph=[body(left, 0)] + ([body(right, 220)] if right else []))
+    second = Page(page_number=1, pdf_paragraph=[body(page_two, 0)] if page_two else [])
+    if more:
+        first.pdf_paragraph.append(paragraph(text=more, label='title', box=Box(0, 300, 200, 310)))
+    return [first, second]
+
+
+def split(pages):
+    changes = {id(p): c for p, c in find_split_words(pages)}
+    return [apply_split_word(NS(unicode=p.unicode), changes.get(id(p))).unicode for page in pages for p in page.pdf_paragraph]
+
+
+def test_跨页和跨栏断词交给前一段():
+    assert split(columns('cannot be directly com-', '', 'compared data', 'pared without additional information.'))[0] == 'cannot be directly compared'
+    assert split(columns('cannot be directly com-', '', '', 'pared without additional information.'))[-1] == 'without additional information.'
+    assert split(columns('scattering pro-', 'cesses since, unlike', 'processes'))[:2] == ['scattering processes', 'since, unlike']
+
+
+def test_复合词保留连字符且普通结尾不动():
+    assert split(columns('the spin-', 'orbit coupling is weak'))[0] == 'the spin-orbit'
+    assert split(columns('the end.', 'pared text here')) == ['the end.', 'pared text here']
+    assert split(columns('directly com-', 'Results are shown')) == ['directly com-', 'Results are shown']
+
+
+@pytest.mark.parametrize('folio', ['246601-4', 'Page 4 of 18', '12'])
+def test_参考文献右栏不切断页码(folio):
+    with pymupdf.open() as source, pymupdf.open() as target:
+        page = source.new_page(width=612, height=792)
+        page.insert_text((288, 746), folio, fontsize=10)
+        page.insert_text((330, 300), '[1] A. Author, Phys. Rev. 1, 2 (2000).', fontsize=8)
+        target.insert_pdf(source)
+        retain_pdf_tail(target[0], page, dict(boxes=[[306, 200, 612, 792]]))
+        assert target[0].get_text().count(folio) == 1
+
+
+@pytest.mark.parametrize('lower_top,joined', [(-8, True), (-5, False)])
+def test_跨行公式下半行只有分数时也能接回(lower_top, joined):
+    from linguafloat.document_formula_boundaries import unfold_inline_wrap
+    chars = [char('M', 160, 168), char('(', 168, 172), char('1', 173, 176, y=4, size=7), char('2', 173, 176, y=-4, size=7), char(',', 178, 180),
+             char('1', 0, 3, y=lower_top, size=7), char('2', 0, 3, y=-16, size=7)]
+    f = formula(chars).pdf_formula
+    unit = NS(formular=f, box_cache=1, height_cache=1, width_cache=1)
+    result = unfold_inline_wrap(unit, paragraph(box=Box(0, -30, 190, 20)), 10)
+    assert (result is not unit) == joined
+    if joined:
+        moved = result.formular.pdf_character
+        assert [round(c.box.y) for c in moved[-2:]] == [4, -4] and moved[-1].box.x > 178
+        assert result.formular.box.x2-result.formular.box.x < 40
+
+
+@pytest.mark.parametrize('rule,joined', [((0, 3, -11), True), ((0, 60, -11), False), ((90, 93, -11), False)])
+def test_跨行公式的分数线跟着数字移动(rule, joined):
+    from linguafloat.document_formula_boundaries import unfold_inline_wrap
+    chars = [char('M', 160, 168), char('(', 168, 172), char('1', 173, 176, y=4, size=7), char('2', 173, 176, y=-4, size=7), char(',', 178, 180),
+             char('1', 0, 3, y=-8, size=7), char('2', 0, 3, y=-16, size=7)]
+    f = formula(chars).pdf_formula
+    x, x2, y = rule
+    f.pdf_curve = [NS(box=Box(173, 1, 176, 1.4), relocation_transform=[]), NS(box=Box(x, y, x2, y+.4), relocation_transform=[])]
+    unit = NS(formular=f, box_cache=1, height_cache=1, width_cache=1)
+    result = unfold_inline_wrap(unit, paragraph(box=Box(0, -30, 190, 20)), 10)
+    assert (result is not unit) == joined
+    if joined:
+        upper, lower = result.formular.pdf_curve
+        digit = result.formular.pdf_character[-1]
+        assert upper.box.x == 173 and not upper.relocation_transform
+        assert lower.box.x == digit.box.x and lower.box.y == pytest.approx(1)
+        assert f.pdf_curve[1].box.x == 0 and not f.pdf_curve[1].relocation_transform  # 原对象不改

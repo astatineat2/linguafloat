@@ -34,6 +34,8 @@ class _Rejected(DocumentError):
 
 
 # 模型反复译错的近形术语：(原文, 译文里的误译, 原文确有此义的依据, 正确译法)。
+from linguafloat.document_terms import confused_term, unify_terms as _unify_terms
+
 _CONFUSED_TERMS = (
     (r"muffin[- ]?tin", r"平面波", r"plane[- ]wave", "muffin-tin 是“松饼锡（势）”，不是缀加平面波"),
     (r"commensurate|commensura", r"共格", r"coheren", "commensurate/incommensurate 是“公度/非公度”"),
@@ -48,24 +50,6 @@ def _rejoin_names(source, value):
     return _BROKEN_NAME.sub(lambda m: m[1]+m[2] if m[0] in source else m[0], value)
 
 
-# 同一术语只用一种写法：(原文, 模型用过的其他译法, 统一写法)。
-_UNIFIED_TERMS = (
-    (r"N[ée]el", r"(?:奈尔|尼尔|奈耳|内尔)", "Néel"),
-    (r"spin[- ]flip\s+transition", r"自旋翻转跃迁", "自旋翻转转变"),
-)
-
-
-def _unify_terms(source, value):
-    """逐段翻译时同一术语会有几种译法，译后统一。"""
-    for term, variants, wanted in _UNIFIED_TERMS:
-        if re.search(term, source, re.I):
-            value = re.sub(variants, wanted, value)
-            if re.match("[A-Z]", wanted):  # 西文与汉字之间留空格
-                value = re.sub(rf"(?<=[\u4e00-\u9fff]){wanted}", f" {wanted}", value)
-                value = re.sub(rf"{wanted}(?=[\u4e00-\u9fff])", f"{wanted} ", value)
-    return value
-
-
 def _validate(block, value):
     valid, detail = _validate_translation(block, value)
     if not valid:
@@ -74,6 +58,8 @@ def _validate(block, value):
         if (re.search(term, block.source_text, re.I) and re.search(wrong, value)
                 and not re.search(allowed, block.source_text, re.I)):
             raise _Rejected(f"术语误译：{hint}")
+    if hint := confused_term(block.source_text, value):
+        raise _Rejected(f"术语误译：{hint}")
     return detail
 
 

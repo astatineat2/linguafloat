@@ -2,10 +2,15 @@
 from collections import Counter, defaultdict
 import json
 import re
+import sys
+from pathlib import Path
 
 import pymupdf as pdf
 
 from check_pdf_sample import compare
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+from linguafloat.document_terms import confused_term
 
 HEADER = re.compile(r'Original (\d+)\s*\|\s*Translation (\d+)/(\d+)')
 PROSE = re.compile(r'\b(?:we (?:found|used|observed)|were (?:used|measured|determined)|results (?:showed|suggest))\b', re.I)
@@ -512,6 +517,8 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics
                 flag('acceptance-date-changed', page, date_issue)
             if total == 1 and (issue := added_ellipsis(orig_text, target_text)):
                 flag('added-ellipsis', page, issue)
+            if total == 1 and (issue := confused_term(orig_text, target_text)):
+                flag('confused-term', page, issue)
             if total == 1 and (issue := interrupted_probability(orig_text, target_text)):
                 flag('interrupted-probability',page,issue)
             if total == 1:

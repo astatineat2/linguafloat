@@ -966,7 +966,10 @@ def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
             # A running page number is one logical item, not separate clipped
             # digits on either side of the column gutter.
             box = fitz.Rect(line["bbox"])
-            if text.isdigit() and (box.y1 <= source.rect.height * .06 or box.y0 >= source.rect.height * .94):
+            # 页码常带刊号或页数（246601-4、Page 4 of 18），也按整行保留。
+            printed = "".join(c["c"] for span in line["spans"] for c in span["chars"]).strip()
+            if (re.fullmatch(r'(?:page\s*)?\d+(?:[-–]\d+)?(?:\s+of\s+\d+)?', printed, re.I)
+                    and (box.y1 <= max(68, source.rect.height * .06) or box.y0 >= source.rect.height - max(68, source.rect.height * .06))):
                 glyphs.append(box)
             else:
                 glyphs.extend(fitz.Rect(c["bbox"]) for c in chars)

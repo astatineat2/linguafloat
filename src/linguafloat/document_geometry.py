@@ -1023,6 +1023,8 @@ _DIACRITIC_COMBINE = {
                "c": "ć", "n": "ń", "s": "ś", "z": "ź",
                "A": "Á", "E": "É", "I": "Í", "O": "Ó", "U": "Ú", "Y": "Ý", "C": "Ć"},
     "\u00b8": {"c": "ç", "C": "Ç", "s": "ş", "S": "Ş"},
+    "\u02c7": {"c": "č", "e": "ě", "n": "ň", "r": "ř", "s": "š", "z": "ž",
+               "C": "Č", "E": "Ě", "N": "Ň", "R": "Ř", "S": "Š", "Z": "Ž"},
 }
 
 
@@ -1075,6 +1077,50 @@ def normalize_spacing_diacritics(page):
                     run.box = union([c.box for c in out if c.box is not None])
         if changed:
             paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
+    return count
+
+
+def drop_false_spaces(page):
+    """删掉词中、数字中和化学式中的假空格，如 90 0 0 0、wi l l、Nb 2 Fe B 2。
+
+    有的 PDF 在相邻字形之间写入空格字符，前后两个字其实紧挨着。真正的词距不小于
+    字号的 0.12 倍，因此只删两侧都是字母或数字、间距不到 0.06 倍的空格。
+    """
+    count = 0
+    for paragraph in getattr(page, "pdf_paragraph", None) or ():
+        if paragraph.vertical:
+            continue
+        runs = []
+        for part in paragraph.pdf_paragraph_composition:
+            run = part.pdf_line or part.pdf_formula or part.pdf_same_style_characters
+            if run:
+                runs.append(run)
+        chars = [c for run in runs for c in run.pdf_character]
+        false = set()
+        for i, c in enumerate(chars[1:-1], 1):
+            if c.char_unicode != ' ':
+                continue
+            a, b = chars[i-1], chars[i+1]
+            if not (a.box and b.box and a.pdf_style and b.pdf_style and (a.char_unicode or '').isalnum()
+                    and (b.char_unicode or '').isalnum()) or a.xobj_id != b.xobj_id:
+                continue
+            size = max(a.pdf_style.font_size or 0, b.pdf_style.font_size or 0)
+            if size and -.1*size < b.box.x-a.box.x2 < .06*size and abs(a.box.y-b.box.y) < .5*size:
+                false.add(id(c))
+        if not false:
+            continue
+        parts = []
+        for part in paragraph.pdf_paragraph_composition:
+            run = part.pdf_line or part.pdf_formula or part.pdf_same_style_characters
+            if run and any(id(c) in false for c in run.pdf_character):
+                run.pdf_character = [c for c in run.pdf_character if id(c) not in false]
+                # 假空格常自成一段，删空后整段不要。
+                if not run.pdf_character and not (part.pdf_formula and (run.pdf_curve or run.pdf_form)):
+                    continue
+            parts.append(part)
+        paragraph.pdf_paragraph_composition = parts
+        count += len(false)
+        paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
     return count
 
 

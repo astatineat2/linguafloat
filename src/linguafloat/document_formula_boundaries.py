@@ -10,7 +10,7 @@ def unfold_inline_wrap(unit, paragraph, size):
     f=unit.formular; frame=paragraph.box
     if (not f or not f.box or not frame or not size or paragraph.vertical
             or paragraph.layout_label not in {'plain text', 'table_caption', 'figure_caption'}
-            or f.pdf_curve or f.pdf_form or f.box.x2-f.box.x < (frame.x2-frame.x)*.85):
+            or f.pdf_form or f.box.x2-f.box.x < (frame.x2-frame.x)*.85):
         return unit
     chars=f.pdf_character
     if len(chars)<4 or any(c.vertical or not c.box or not c.visual_bbox or not c.visual_bbox.box for c in chars):
@@ -30,13 +30,37 @@ def unfold_inline_wrap(unit, paragraph, size):
               and .9*size<=c.pdf_style.font_size<=1.1*size]
         if len(data)>=2 and max(data)-min(data)<size*.28: return sorted(data)[len(data)//2]
     upper,lower=baseline(left),baseline(right)
+    if upper is not None and lower is None:
+        # 下半行只有一个小号分数时，用上半行同样结构的分数推算行差。
+        def levels(cs):
+            small=[c.box.y for c in cs if (c.char_unicode or '').strip()]
+            return max(small),min(small),len(small)
+        scripts=[c for c in left if (c.char_unicode or '').strip() and c.pdf_style and (c.pdf_style.font_size or size)<.9*size]
+        above=[c for c in scripts if c.box.y>upper+size*.2]; below=[c for c in scripts if c.box.y<upper-size*.2]
+        top,bottom,count=levels(right) if any((c.char_unicode or '').strip() for c in right) else (0,0,0)
+        if above and below and count>=2:
+            high,low=max(c.box.y for c in above),min(c.box.y for c in below)
+            if abs((high-low)-(top-bottom))<size*.05: lower=upper-(high-top)
     if upper is None or lower is None or not size*.85<upper-lower<size*1.85: return unit
+    # 分数线跟着自己那半行走；不是短横线、归属不清或已移动过的一律不动。
+    moved_rules=[]
+    for curve in f.pdf_curve:
+        c=getattr(curve,'box',None)
+        if not c or c.y2-c.y>size*.1 or c.x2-c.x>size*3 or curve.relocation_transform:return unit
+        def on(area):return area.x-size*.3<=c.x and c.x2<=area.x2+size*.3 and area.y-size*.3<=c.y<=area.y2+size*.3
+        if on(a)==on(b):return unit
+        moved_rules.append(on(b))
     dx=a.x2+size*.16-b.x; dy=upper-lower
     def shifted(box): return Box(box.x+dx,box.y+dy,box.x2+dx,box.y2+dy)
     new_chars=list(left)
     for c in right:
         clone=copy(c); clone.box=shifted(c.box); clone.visual_bbox=copy(c.visual_bbox); clone.visual_bbox.box=shifted(c.visual_bbox.box); new_chars.append(clone)
-    new=copy(f);new.pdf_character=new_chars;new.box=union([v for c in new_chars for v in (c.box,c.visual_bbox.box)])
+    curves=[]
+    for curve,move in zip(f.pdf_curve,moved_rules):
+        if move:
+            curve=copy(curve);curve.box=shifted(curve.box);curve.relocation_transform=[1.0,0.0,0.0,1.0,dx,dy]
+        curves.append(curve)
+    new=copy(f);new.pdf_character=new_chars;new.pdf_curve=curves;new.box=union([v for c in new_chars for v in (c.box,c.visual_bbox.box)])
     new.y_offset=min(0,min(c.box.y for c in new_chars)-upper); new.x_offset=0; new.x_advance=0; new.is_corner_mark=False
     clone=copy(unit); clone.formular=new;clone.box_cache=clone.height_cache=clone.width_cache=None
     return clone
