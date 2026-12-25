@@ -111,15 +111,60 @@ def _valid_anchor_match(target, rect, term, kind, panel):
     return True
 
 
+def _text_lines(page):
+    """整页的横排文字行：(行框, 去空白小写文字, 字符)。"""
+    lines = []
+    for block in page.get_text('rawdict', flags=pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES)['blocks']:
+        for line in block.get('lines', ()):
+            chars = [c for span in line['spans'] for c in span['chars'] if c['c'].strip()]
+            if chars and abs(line['dir'][1]) < .01:
+                lines.append((pdf.Rect(line['bbox']), ''.join(c['c'] for c in chars).casefold(), chars))
+    return lines
+
+
+def _wrapped_match(lines, term, clip, existing):
+    """锚文字被换行拆成上下两段时，返回这两段；找不到或不止一处时返回空。
+
+    只认“上一行的行尾 + 下一行的行首”正好拼成锚文字的情况。
+    """
+    wanted = re.sub(r'\s+', '', term).casefold()
+    lines = [line for line in lines if clip.contains((line[0].tl + line[0].br) / 2)]
+
+    def area(chars):
+        box = pdf.Rect(chars[0]['bbox'])
+        for char in chars[1:]:
+            box |= pdf.Rect(char['bbox'])
+        return box
+
+    pairs = []
+    for top, head, upper in lines:
+        for cut in range(1, len(wanted)):
+            if not head.endswith(wanted[:cut]):
+                continue
+            first = area(upper[-cut:])
+            rest = wanted[cut:]
+            for low, tail, lower in lines:
+                height = max(first.height, 1)
+                if not (height * .5 < low.y0 - first.y0 < height * 2.2 and low.x0 < first.x0 and low.x1 > top.x0):
+                    continue
+                # “图 S1”不能认成“图 S10”的前半截。
+                if not tail.startswith(rest) or re.match(r'[0-9a-z]{2}', tail[len(rest) - 1:]):
+                    continue
+                parts = [first, area(lower[:len(rest)])]
+                if not any(_meaningful_overlap(l['from'], part) for l in existing for part in parts):
+                    pairs.append(parts)
+    return pairs[0] if len(pairs) == 1 else []
+
+
 def restore(source, target, offset=(0,0)):
     if source.rotation or target.rotation or source.cropbox.x0 or source.cropbox.y0:return 0
     dx,dy=offset;panel=source.rect+(dx,dy,dx,dy);existing=target.get_links()
-    added=0
+    added=0;lines=None
     for link in source.get_links():
         uri=link.get('uri','');box=pdf.Rect(link['from']) & source.rect
         if not re.match(r'^(?:https?://\S+|mailto:[^\s@]+@\S+)$',uri,re.I) or box.is_empty:continue
         region=box+(dx,dy,dx,dy);src=' '.join(source.get_textbox(box).split())
-        src_compact=re.sub(r'\s+','',src)
+        src_compact=re.sub(r'\s+','',src);wrapped=[]
         # Identical native artwork or text at the same position: do not attach
         # links to unrelated translated text merely because a box overlaps it.
         if src and src==' '.join(target.get_textbox(region).split()):
@@ -157,11 +202,14 @@ def restore(source, target, offset=(0,0)):
                             found=[picked];break
                     if len(matches)==1:
                         found=matches;break
+                    if lines is None:lines=_text_lines(target)
+                    wrapped=_wrapped_match(lines,literal,panel,existing)
+                    if wrapped:break
                 if not found and re.match(r'^https?://refhub\.elsevier\.com/[^/]+/sref\d+$',uri,re.I):
                     author=re.match(r'^(.{8,170}?\((?:19|20)\d{2}[a-z]?\))',src)
                     if author and re.match(r'^[A-ZÀ-Ž]',author[1]) and ',' in author[1]:
                         found=target.search_for(author[1],clip=panel)
-            if not found and src:
+            if not found and not wrapped and src:
                 # Localized prose cross-reference anchor (e.g. "Fig. S1" -> "附图 S1" / "图 S1",
                 # "online supplementary material" -> "在线补充材料") within bounded vertical & horizontal range.
                 is_wide_caption = (region.x0 < panel.x0 + panel.width * 0.45 and region.x1 > panel.x0 + panel.width * 0.55)
@@ -209,8 +257,17 @@ def restore(source, target, offset=(0,0)):
                         unlinked = [m for m in valid_matches if not any(_meaningful_overlap(l['from'], m) for l in existing)]
                         if len(unlinked) == 1:
                             found = unlinked; break
+                if not found and anchor_terms:
+                    if lines is None:
+                        lines = _text_lines(target)
+                    for anchor_term, _ in anchor_terms:
+                        wrapped = _wrapped_match(lines, anchor_term, local_band, existing)
+                        if wrapped:
+                            break
             if len(found)==1:
                 region=found[0]
+            elif wrapped:
+                pass
             else:
                 # Fallback ONLY for fixed-position publisher badges (CrossMark) or
                 # non-URL journal masthead/footer labels in the extreme page margin.
@@ -234,7 +291,8 @@ def restore(source, target, offset=(0,0)):
                         continue
                 else:
                     continue
-        if any(_meaningful_overlap(region, l['from']) and l.get('uri')!=uri for l in existing):continue
-        if any(l.get('uri')==uri and _meaningful_overlap(l['from'], region) for l in existing):continue
-        record={'kind':pdf.LINK_URI,'from':region,'uri':uri};target.insert_link(record);existing.append(record);added+=1
+        for region in wrapped or [region]:
+            if any(_meaningful_overlap(region, l['from']) and l.get('uri')!=uri for l in existing):continue
+            if any(l.get('uri')==uri and _meaningful_overlap(l['from'], region) for l in existing):continue
+            record={'kind':pdf.LINK_URI,'from':region,'uri':uri};target.insert_link(record);existing.append(record);added+=1
     return added

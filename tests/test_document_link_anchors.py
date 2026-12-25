@@ -20,3 +20,38 @@ def test_restore_same_uri_at_two_proved_positions_but_not_at_changed_text():
         links = target[0].get_links()
         assert len(links) == 2 and all(link['uri'] == uri for link in links)
         assert sorted(round(link['from'].y0) for link in links) == [round(r.y0) for r in areas[:2]]
+
+
+def _restore_wrapped(literal, uri, lines):
+    """原稿一行写完的链接，译文里按 lines 分行排放；返回补上的链接文字。"""
+    with pdf.open() as source, pdf.open() as target:
+        original, rendered = source.new_page(), target.new_page()
+        original.insert_text((60, 100), literal)
+        original.insert_link({'kind': pdf.LINK_URI, 'uri': uri, 'from': original.search_for(literal)[0]})
+        for x, y, text in lines:
+            rendered.insert_text((x, y), text, fontname='china-s')
+        restore(source.reload_page(original), target.reload_page(rendered))
+        with pdf.open('pdf', target.tobytes()) as saved:
+            page = saved[0]
+            areas = sorted((link['from'] for link in page.get_links() if link['uri'] == uri), key=lambda r: r.y0)
+            return [page.get_textbox(r + (1, 3, -1, -3)).strip() for r in areas]
+
+
+def test_换行拆开的图号和网址仍能补上链接():
+    figure = 'https://example.org/supplementary-data'
+    assert _restore_wrapped('Fig. S1', figure, [(40, 110, '筛选过程见图'), (40, 125, 'S1。接下来')]) == ['图', 'S1']
+    code = 'https://github.com/someone/project'
+    assert _restore_wrapped(code, code, [(40, 110, '链接为 https://github.'), (40, 125, 'com/someone/project ，提交')]) == [
+        'https://github.', 'com/someone/project']
+
+
+def test_换行处文字不等于锚文字或有两处时不补链接():
+    figure = 'https://example.org/supplementary-data'
+    assert _restore_wrapped('Fig. S1', figure, [(40, 110, '筛选过程见图'), (40, 125, 'S10。接下来')]) == []
+    assert _restore_wrapped('Fig. S1', figure, [(40, 110, '筛选过程见图'), (40, 125, 'S1。接下来'),
+                                               (40, 160, '另外也见图'), (40, 175, 'S1。最后')]) == []
+
+
+def test_没有换行的图号仍只补一处():
+    figure = 'https://example.org/supplementary-data'
+    assert _restore_wrapped('Fig. S1', figure, [(40, 110, '筛选过程见图S1。接下来')]) == ['图S1']
