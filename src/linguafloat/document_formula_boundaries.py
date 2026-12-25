@@ -61,7 +61,7 @@ def unfold_inline_wrap(unit, paragraph, size):
             curve=copy(curve);curve.box=shifted(curve.box);curve.relocation_transform=[1.0,0.0,0.0,1.0,dx,dy]
         curves.append(curve)
     new=copy(f);new.pdf_character=new_chars;new.pdf_curve=curves;new.box=union([v for c in new_chars for v in (c.box,c.visual_bbox.box)])
-    new.y_offset=min(0,min(c.box.y for c in new_chars)-upper); new.x_offset=0; new.x_advance=0; new.is_corner_mark=False
+    new.y_offset=new.box.y-upper; new.x_offset=0; new.x_advance=0; new.is_corner_mark=False
     clone=copy(unit); clone.formular=new;clone.box_cache=clone.height_cache=clone.width_cache=None
     return clone
 

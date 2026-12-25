@@ -10,7 +10,7 @@ from linguafloat.document_geometry import drop_false_spaces
 from linguafloat.document_layout import keep_chemical_units_together
 from linguafloat.document_references import retain_pdf_tail
 from linguafloat.document_richtext import lift_formulas_from_styles
-from linguafloat.document_scientific import (composition_chars, join_bracketed_runs, reattach_hats, release_blank_formulas,
+from linguafloat.document_scientific import (check_formula_tokens, composition_chars, join_bracketed_runs, reattach_hats, release_blank_formulas,
                                              release_edge_brackets)
 from linguafloat.document_split_words import apply_split_word, find_split_words
 from linguafloat.document_terms import confused_term, term_problem, unify_terms
@@ -342,3 +342,45 @@ def test_压在分界线上的链接和页边水印完整保留():
     with pymupdf.open(stream=result) as saved:
         assert sorted(l['uri'] for l in saved[0].get_links()) == ['https://example.org/above', 'https://example.org/cut']
         assert saved[0].get_text().count('Downloaded from example') == 1
+
+
+def slots(source, **glyphs):
+    from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
+    marks = []
+    for name, text in glyphs.items():
+        mark = FormulaPlaceholder.__new__(FormulaPlaceholder)
+        mark.placeholder, mark.formula = '{'+name+'}', formula(line(text)).pdf_formula
+        marks.append(mark)
+    return NS(unicode=source, placeholders=marks)
+
+
+def test_同一等式的两半之间不能插字():
+    ti = slots('a pure spin current given by{v1}{v2}. Also', v1='K=', v2='-Bsin')
+    assert not check_formula_tokens(ti, '由{v1}给出的纯自旋流{v2}。此外', reordered=True)
+    assert check_formula_tokens(ti, '由{v1}{v2}给出的纯自旋流。此外', reordered=True)
+    apart = slots('position along{v1}{v2}.', v1='x', v2='(y=0)')
+    assert check_formula_tokens(apart, '沿{v1}方向的位置{v2}。', reordered=True)
+
+
+def test_速率不能译成方向():
+    ti = slots('electrons traveling initially{v1}.', v1='~1000 km/s')
+    assert not check_formula_tokens(ti, '电子最初沿{v1}运动。')
+    assert check_formula_tokens(ti, '电子最初以{v1}的速率运动。')
+    assert check_formula_tokens(slots('moving along{v1}.', v1='x'), '沿{v1}运动。')
+
+
+@pytest.mark.parametrize('lead,released', [('For Figs. 3(c) and', 1), ('we find that', 0)])
+def test_图号与后面的变量分开(lead, released):
+    chars = [char(c, 100+i*5, 105+i*5) for i, c in enumerate(' 3(d) ')] + [char('φ', 130, 135, font='math')]
+    p = paragraph(*body(lead, 0), formula(chars), *body(' is chosen', 135))
+    assert release_edge_brackets(p) == released and values(p) == (['φ'] if released else ['3(d) φ'])
+
+
+def test_跨行公式接回后基线不抬高():
+    from linguafloat.document_formula_boundaries import unfold_inline_wrap
+    chars = [char('>', 170, 174), char('=', 176, 184), char('<', 0, 4, y=-12), char('n', 4, 10, y=-12)]
+    for c in chars:
+        c.visual_bbox = NS(box=Box(c.box.x, c.box.y-2.5, c.box.x2, c.box.y2))
+    unit = NS(formular=formula(chars).pdf_formula, box_cache=1, height_cache=1, width_cache=1)
+    result = unfold_inline_wrap(unit, paragraph(box=Box(0, -30, 190, 20)), 10).formular
+    assert result.y_offset == pytest.approx(-2.5) and result.pdf_character[0].box.y-result.box.y+result.y_offset == pytest.approx(0)

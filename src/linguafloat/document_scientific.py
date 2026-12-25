@@ -793,6 +793,12 @@ def release_edge_brackets(paragraph, words=frozenset()):
         if start < end and start in loose and chars[start].char_unicode == '(' and prose(start) and _closes_in_prose(source[index+1:], style):
             start, head = start+1, True
         start = start if head else 0
+        # “Figs. 3(c) and 3(d) Δφ is chosen”：图号与后面的变量是两回事。
+        before = ''.join(c.char_unicode or '' for p in source[max(0, index-40):index] for c in composition_chars(p))
+        if (label := re.match(r'\s*\d+\s?\([a-z]\)\s+', ''.join(c.char_unicode if len(c.char_unicode) == 1 else '\ufffc' for c in chars))) \
+                and label.end() < end and re.search(r'\bFigs?\b[^A-Za-z]*(?:\([a-z]\)|\d|and|[\s.,])*$', before) \
+                and all(blank(i) or prose(i) for i in range(label.end())) and not prose(label.end()):
+            start, head = label.end(), True
         while end > start:
             i = end-1
             before = next((k for k in range(i-1, start-1, -1) if not blank(k)), None)
@@ -1137,6 +1143,34 @@ def check_formula_tokens(translate_input, output, *, reordered=False):
     return not _formula_boundary_problem(translate_input, output, reordered=reordered)
 
 
+def _split_equation(translate_input, output, placeholders):
+    """原文紧挨着的两段公式本是一个等式（K = | −B sin φ），译文不能在中间插字。"""
+    glyphs = {p.placeholder: [c.char_unicode or '' for c in p.formula.pdf_character if (c.char_unicode or '').strip()]
+              for p in placeholders if getattr(p, 'formula', None)}
+    source, text = STYLE_TAG.sub('', translate_input.unicode), STYLE_TAG.sub('', output)
+    for first, left in glyphs.items():
+        follow = re.match(r'\s*(\{[vV]\d+\})', source.partition(first)[2])
+        right = glyphs.get(follow[1]) if follow else None
+        if not left or not right:
+            continue
+        # 两边都是完整的量（x̂ 与 (y=0)）时可以分开；一边停在运算符上就不行。
+        whole = (left[-1].isalnum() or left[-1] in ')]}') and (right[0].isalnum() or right[0] in '([{')
+        if not whole and first in text and not re.match(r'\s*'+re.escape(follow[1]), text.partition(first)[2]):
+            return True
+    return False
+
+
+def _speed_as_direction(output, placeholders):
+    """“沿 ~1000 km/s 运动”：速率不是方向。"""
+    for p in placeholders:
+        glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character) if getattr(p, 'formula', None) else ''
+        # 有的字体把斜杠编码成等号。
+        if re.search(r'\d\s*[kcm]?m\s*[/=]\s*s\s*$', glyphs) and re.search(
+                r'沿着?\s*$', STYLE_TAG.sub('', output).partition(p.placeholder)[0]):
+            return True
+    return False
+
+
 def _formula_boundary_problem(translate_input, output, *, reordered=False):
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     placeholders = [p for p in translate_input.placeholders if isinstance(p, FormulaPlaceholder)]
@@ -1155,6 +1189,10 @@ def _formula_boundary_problem(translate_input, output, *, reordered=False):
         return '重组后的公式标记丢失、增加或顺序变化'
     if lost := _lost_glued_text(translate_input, output, placeholders):
         return f'与公式相连的 {lost} 丢失或分离'
+    if _split_equation(translate_input, output, placeholders):
+        return '相邻的两个公式标记是同一个等式的两半，中间不能插入文字'
+    if _speed_as_direction(output, placeholders):
+        return '公式是速率而不是方向，应译为“以……的速率”，不能用“沿”'
     for slot, tail in _percentage_continuations(translate_input):
         if not output.partition(slot)[2].startswith(tail):
             return '公式末尾整数与后续百分数的小数部分不匹配'
