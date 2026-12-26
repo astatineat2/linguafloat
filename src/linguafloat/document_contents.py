@@ -110,7 +110,7 @@ def printed_page_numbers(document):
 
 def split_contents(page, words, page_numbers):
     from babeldoc.format.pdf.document_il import Box
-    from linguafloat.document_geometry import union
+    from linguafloat.document_geometry import compose_spacing_diacritics, union
     from linguafloat.document_scientific import composition_chars
     rebuilt, changes = [], []
     toc_entries = []
@@ -178,10 +178,10 @@ def split_contents(page, words, page_numbers):
             rebuilt.append(paragraph); continue
         for i,(parts,frame) in enumerate(zip(buckets,frames)):
             clone=copy(paragraph);clone.pdf_paragraph_composition=parts;clone.box=frame;clone.first_line_indent=False
-            clone.unicode=' '.join(
+            clone.unicode=compose_spacing_diacritics(' '.join(
                 w[1] for _, row in groups[i] for w in row
                 if not detached_numbers or w[2][2] <= paragraph.box.x2 + 2.0
-            )
+            ))
             if clone.debug_id is not None: clone.debug_id=f'{clone.debug_id}-toc{i}'
             rebuilt.append(clone)
             toc_ids.add(id(clone))

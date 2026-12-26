@@ -83,6 +83,15 @@ def test_decimal_wrap_guard_joins_native_and_translated_units_without_marking_ci
     assert [u.can_break_line_cache for u in units] == [None, False, False, False, None, None, None, None]
 
 
+def test_带角标标记的整式末尾的小数不拆行():
+    from linguafloat.document_layout import keep_decimal_units_together
+    formula = NS(pdf_character=[NS(char_unicode=c) for c in 'αSH = 0'], pdf_curve=[], pdf_form=[], is_corner_mark=True)
+    units = [NS(try_get_unicode=lambda: None, formular=formula, can_break_line_cache=None),
+             *[NS(try_get_unicode=lambda c=c: c, formular=None, can_break_line_cache=None) for c in '.113 ']]
+    keep_decimal_units_together(units)
+    assert [u.can_break_line_cache for u in units] == [False]*5+[None]
+
+
 def test_protect_inequality_and_resistivity_unit_from_wrapping_apart():
     from types import SimpleNamespace as NS
     from linguafloat.document_layout import keep_decimal_units_together
@@ -131,8 +140,12 @@ def test_microscopic_word_space_is_not_a_formula_or_style_anchor():
     restore_source_styles(NS(pdf_paragraph=[p]))
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     engine = NS(process_formula=lambda f,i,p: FormulaPlaceholder(i,f,'{v1}',''))
-    value = styled_translate_input(engine, p, lambda *a: None)
-    assert value.unicode.startswith('of to') and len(value.placeholders) == 1
+    # 词间空格并回正文后不再有样式片段，由引擎原有路径处理；这里只核对片段。
+    untouched = object()
+    assert styled_translate_input(engine, p, lambda *a: untouched) is untouched
+    runs = [part for part in p.pdf_paragraph_composition if part.pdf_same_style_characters]
+    assert ''.join(c.char_unicode for c in runs[0].pdf_same_style_characters.pdf_character).startswith('of to')
+    assert sum(bool(part.pdf_formula) for part in p.pdf_paragraph_composition) == 1
 
 
 def test_journal_prefixes_never_enter_translated_title():

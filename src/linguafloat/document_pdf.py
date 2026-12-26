@@ -1489,6 +1489,13 @@ def assemble_layout_pdf(job, pages, rendered_path, output, continuation_indices,
                                             f"区域类型 {region.get('kind') or region.get('stage')}，原始框 {region['box']}，"
                                             f"原页 {tuple(original.rect)}。未发布不完整结果。")
                     draw_regions.append((region,rect))
+                # 刊名页眉没有送译，原位应当是空白：直接贴回原文，省去整页擦除。
+                from linguafloat.document_clip import show_source_region
+                for item in [r for r in draw_regions if r[0].get('preserve_reason') == 'recurring_header']:
+                    pixels = fragment[0].get_pixmap(clip=item[1], colorspace=fitz.csGRAY, alpha=False)
+                    if min(pixels.samples, default=0) == 255 and not fragment[0].get_textbox(item[1]).strip():
+                        show_source_region(fragment[0], item[1], source, number, actual_text=item[0].get('actual_text'))
+                        draw_regions.remove(item)
                 if draw_regions:
                     from linguafloat.document_clip import prepare_text_redaction
                     prepare_text_redaction(fragment[0])

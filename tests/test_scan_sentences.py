@@ -98,3 +98,29 @@ def test_下一页没有句末时未选页不会带走本页文字():
     one = _page(0, _block(0, 0, LONG+"Following Pynn we write"))
     two = _page(1, _block(1, 0, "the free energy"))
     assert _texts(join_across_pages(None, one, two, borrow_after=True)) == [LONG+"Following Pynn we write"]
+
+
+def _placed(order, text, y, y2, *, x=50, x2=250, kind="heading", col=0):
+    return ScanBlock(f"P1-B{order+1:02d}", 0, col, order, kind, (x, y, x2, y2), text, font_size_pt=9.)
+
+
+def test_分成几行的编号标题并回一个标题():
+    ir = join_within_page(_page(0, _placed(0, "2. Spin waves in the longitudinal", 100, 110),
+                                _placed(1, "and transverse phases", 111, 121), _placed(2, "of antiferromagnetic Cr", 121, 131)))
+    assert _texts(ir) == ["2. Spin waves in the longitudinal and transverse phases of antiferromagnetic Cr"]
+    assert ir.blocks[0].box == (50, 100, 250, 131)
+
+
+def test_相邻的两级标题和隔得远的标题不合并():
+    ir = _page(0, _placed(0, "IV. THEORY", 100, 110), _placed(1, "A. Model systems", 112, 122),
+               _placed(2, "Discussion of the model", 160, 170))
+    assert _texts(join_within_page(ir)) == _texts(ir)
+
+
+def test_句子中间切开的段落并回而完整段落保持独立():
+    cut = _page(0, _placed(0, LONG+"They evaluate the square of the mag-", 100, 180, kind="paragraph"),
+                _placed(1, "netic moment at zero field, by means of the equation", 168, 200, kind="paragraph"))
+    assert len(join_within_page(cut).blocks) == 1
+    whole = _page(0, _placed(0, LONG+"They evaluate the moment.", 100, 180, kind="paragraph"),
+                  _placed(1, "next we turn to the paramagnetic phase.", 181, 200, kind="paragraph"))
+    assert len(join_within_page(whole).blocks) == 2

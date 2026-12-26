@@ -49,9 +49,10 @@ def exclusion(glyph, form, clips):
     boxes = [_bounds(glyph.box), _bounds(getattr(glyph.visual_bbox, 'box', None))]
     if not _valid(outer) or not all(map(_valid, boxes)):
         return None
-    # Keep touching and near-edge ink. The path envelope is a superset of the
+    # Keep near-edge ink. The path envelope is a superset of the
     # actual clip, also for holes, Beziers and rotated Forms.
-    if _apart(boxes, outer):
+    # 图框是硬裁剪边界：露在框内不足 0.3pt 的字实际看不见（常见于截图式裁图下方的旧图题）。
+    if _apart(boxes, outer, margin=-.3):
         return 'form-bbox'
     if any(_apart(boxes, _clip_envelope(path, ctm)) for path,ctm,_ in clips):
         return 'path-bounds'

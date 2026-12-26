@@ -2,10 +2,15 @@
 from collections import Counter, defaultdict
 import json
 import re
+import sys
+from pathlib import Path
 
 import pymupdf as pdf
 
 from check_pdf_sample import compare
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+from linguafloat.document_terms import confused_term
 
 HEADER = re.compile(r'Original (\d+)\s*\|\s*Translation (\d+)/(\d+)')
 PROSE = re.compile(r'\b(?:we (?:found|used|observed)|were (?:used|measured|determined)|results (?:showed|suggest))\b', re.I)
@@ -29,6 +34,18 @@ def acceptance_date_mismatch(source, target):
     actual = tuple(map(int,dates[0]))
     if original and actual != original[:3]:
         return f'Accepted {month} {day}, {year}；译文接受日期 {actual[0]}年{actual[1]}月{actual[2]}日'
+
+
+_ELLIPSIS = re.compile(r'(?:[…⋯]\s*)+|\.(?:\s?\.){2,}|。{3,}')
+
+
+def added_ellipsis(source, target):
+    """译文比原文多出省略号，多半是模型拿它代替了没译出的内容。"""
+    before, after = len(_ELLIPSIS.findall(source)), len(_ELLIPSIS.findall(target))
+    if after <= before:
+        return ''
+    shown = [re.sub(r'\s+', ' ', target[max(0, m.start()-14):m.end()+14]) for m in _ELLIPSIS.finditer(target)][:5]
+    return f'原文 {before} 处省略号，译文 {after} 处：' + '；'.join(shown)
 
 
 def narrative(text):
@@ -498,6 +515,10 @@ def inspect(source, mono, dual, *, preserve_tables=False, selected=None, metrics
             target_text = target.get_text()
             if total == 1 and (date_issue := acceptance_date_mismatch(orig_text, target_text)):
                 flag('acceptance-date-changed', page, date_issue)
+            if total == 1 and (issue := added_ellipsis(orig_text, target_text)):
+                flag('added-ellipsis', page, issue)
+            if total == 1 and (issue := confused_term(orig_text, target_text)):
+                flag('confused-term', page, issue)
             if total == 1 and (issue := interrupted_probability(orig_text, target_text)):
                 flag('interrupted-probability',page,issue)
             if total == 1:

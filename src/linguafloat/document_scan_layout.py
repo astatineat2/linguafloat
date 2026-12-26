@@ -1079,7 +1079,10 @@ def translate_scan_page(source, number, kind, analyzer, digest, translator, emit
                 # A specialized validator can reject a scientific label even when
                 # quantities match. Never retry that as a numeric failure.
                 from linguafloat.document_quantities import assess
+                from linguafloat.document_scientific import added_ellipsis
                 error, _ = assess(text, rejected)
+                if not error and added_ellipsis(text, rejected):
+                    error = '译文用省略号代替了没有译出的内容，请完整译出'
                 if not error:
                     raise
                 detail = _describe_numeric_mismatch(text, rejected) or error

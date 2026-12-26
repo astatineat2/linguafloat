@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import unicodedata
 from linguafloat.document_quantities import STYLE, STYLE_TAG, assess as assess_quantities, numbers as prose_numbers
 from concurrent.futures import ThreadPoolExecutor
+
+
+_OVER_MARKS = 'ˆ~˜¯ˉ'
 
 
 def normalize_formula_baseline(formula, size):
@@ -15,9 +19,11 @@ def normalize_formula_baseline(formula, size):
         return
     if not formula.box or not size or formula.box.y2 - formula.box.y > size * 1.6:
         return
-    bases = [c.box.y for c in formula.pdf_character
-             if c.box and c.pdf_style and (c.char_unicode or "").strip()
-             and c.pdf_style.font_size and .85 * size <= c.pdf_style.font_size <= 1.15 * size]
+    full = [c for c in formula.pdf_character
+            if c.box and c.pdf_style and (c.char_unicode or "").strip() and c.char_unicode != "ˆ"
+            and c.pdf_style.font_size and .85 * size <= c.pdf_style.font_size <= 1.15 * size]
+    # ˆ、波浪号、Å 的圆圈画得比字母高或低，不能拿来当基线。
+    bases = [c.box.y for c in full if c.char_unicode not in _OVER_MARKS+"˚"] or [c.box.y for c in full]
     if not bases:
         return  # Standalone superscripts/subscripts keep their intentional shift.
     clusters = {}
@@ -620,6 +626,498 @@ def merge_formula_runs(parts, size):
     return result
 
 
+def _formula_with(formula, chars):
+    """沿用原公式，只换字形并重算外框与基线偏移。"""
+    from linguafloat.document_geometry import union
+    result = copy.copy(formula)
+    result.pdf_character = list(chars)
+    result.box = union([b for c in chars for b in (c.box, c.visual_bbox.box if c.visual_bbox else None) if b]
+                       + [c.box for c in formula.pdf_curve or () if c.box])
+    result.y_offset = (formula.y_offset or 0) + result.box.y - formula.box.y
+    return result
+
+
+def _single_parts(paragraph):
+    """正文拆成单字，公式保持整体，便于按字移动。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    return [child for part in paragraph.pdf_paragraph_composition for child in (
+        [Part(pdf_character=c) for c in composition_chars(part)]
+        if not part.pdf_formula and composition_chars(part) else [part])]
+
+
+def release_blank_formulas(paragraph):
+    """不是公式的“公式”还给正文：只含空格的，以及修饰后面单词的单个约等号。
+
+    前者会让整段放弃整句翻译；后者（“expect ∼ a single event”）藏在标记里，模型不知道它是“约”。
+    """
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    result, count = [], 0
+    source = paragraph.pdf_paragraph_composition
+    for index, part in enumerate(source):
+        f = part.pdf_formula
+        text = ''.join(c.char_unicode or '\ufffc' for c in f.pdf_character) if f and not f.pdf_curve and not f.pdf_form else '\ufffc'
+        follow = ''
+        if text.strip() in {'~', '∼', '≈'}:
+            for later in source[index+1:index+12]:
+                if later.pdf_formula:
+                    break
+                follow += ''.join(c.char_unicode or '' for c in composition_chars(later))
+        if text and not text.strip() or re.match(r'\s*(?:a|an|the|[A-Za-z]{3,})\s', follow):
+            result.extend(Part(pdf_character=c) for c in f.pdf_character)
+            count += 1
+        else:
+            result.append(part)
+    if count:
+        paragraph.pdf_paragraph_composition = result
+    return count
+
+
+def reattach_hats(paragraph):
+    """把 ˆ、波浪号、上横线放回它压着的字母上，如 v̂、Ê、Ṽ。
+
+    有的 PDF 先写完一行再补画 ˆ，读出来的顺序与字母相隔很远，只能按坐标认领。
+    找不到唯一的字母时原样不动。波浪号还可能是“约”，人名里也有 ñ，
+    所以 ˆ 以外的符号只认明显高于字母基线、且压在非正文字体变量上的；˚ 只认 A（单位 Å）。
+    """
+    from babeldoc.format.pdf.document_il import PdfFormula, PdfParagraphComposition as Part
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical or not any(
+            (c.char_unicode or ' ') in _OVER_MARKS+'˚' for p in paragraph.pdf_paragraph_composition for c in composition_chars(p)):
+        return 0
+    parts, count = _single_parts(paragraph), 0
+    hats = [c for p in parts for c in composition_chars(p) if (c.char_unicode or ' ') in _OVER_MARKS+'˚' and c.box]
+    for hat in hats:
+        order = [(p, c) for p in parts for c in composition_chars(p)]
+        at = next(i for i, (_, c) in enumerate(order) if c is hat)
+        middle, owners = (hat.box.x+hat.box.x2)/2, []
+        for i, (p, c) in enumerate(order):
+            if (not c.box or c.vertical or c.xobj_id != hat.xobj_id or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
+                    or c.char_unicode in _OVER_MARKS or hat.char_unicode == '˚' and c.char_unicode != 'A'):
+                continue
+            em = c.pdf_style.font_size if c.pdf_style and c.pdf_style.font_size else size
+            if hat.char_unicode not in 'ˆ˚' and (hat.box.y-c.box.y < em*.1 or not c.pdf_style
+                                            or c.pdf_style.font_id == paragraph.pdf_style.font_id):
+                continue
+            if (abs((c.box.x+c.box.x2)/2-middle) <= max(em*.2, (c.box.x2-c.box.x)*.45)
+                    and -em*(.25 if hat.char_unicode == '˚' else .1) <= hat.box.y-c.box.y <= em*.45):
+                owners.append((i, p, c))
+        if len(owners) != 1:
+            continue
+        i, owner, base = owners[0]
+        home = order[at][0]
+        if home is owner and owner.pdf_formula and i == at+1:
+            continue
+        if any(p.pdf_formula and (p.pdf_formula.pdf_form or getattr(p.pdf_formula, '_lf_caption_marker', False)) for p in (home, owner)):
+            continue
+        # 补画造成的跨栏大空格一并去掉，否则公式外框会被撑到整栏宽。
+        gaps = [c for j, (p, c) in enumerate(order) if abs(j-at) == 1 and p is home and c.box
+                and not (c.char_unicode or '').strip() and c.box.x2-c.box.x > size*1.5]
+        if home.pdf_formula:
+            left = [c for c in home.pdf_formula.pdf_character if c is not hat and not any(c is g for g in gaps)]
+            if any((c.char_unicode or '').strip() for c in left):
+                home.pdf_formula = _formula_with(home.pdf_formula, left)
+            elif home is not owner:
+                position = next(k for k, p in enumerate(parts) if p is home)
+                parts[position:position+1] = [Part(pdf_character=c) for c in left]
+        else:
+            position = next(k for k, p in enumerate(parts) if p is home)
+            blank = lambda k: 0 <= k < len(parts) and parts[k].pdf_character and not (parts[k].pdf_character.char_unicode or '').strip()
+            del parts[position:position+2 if blank(position-1) and blank(position+1) else position+1]
+        if owner.pdf_formula:
+            chars = [c for c in owner.pdf_formula.pdf_character if c is not hat]
+            k = next(k for k, c in enumerate(chars) if c is base)
+            owner.pdf_formula = _formula_with(owner.pdf_formula, chars[:k]+[hat]+chars[k:])
+        else:
+            formula = PdfFormula(box=copy.copy(base.box), pdf_character=[base], x_offset=0, y_offset=0, x_advance=0)
+            owner.pdf_formula, owner.pdf_character = _formula_with(formula, [hat, base]), None
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = parts
+    return count
+
+
+def attach_script_bases(paragraph):
+    """紧挨着公式的变量字母并入公式，如 H|pol、Q|ave、C₂ᵧ|tk|(Γ−Y)、O|k = k。
+
+    这些字母留在正文时，角标或等式就成了没有主人的公式：换行时与字母分开，
+    高低也无从对齐。只认与正文不同字体、至多三个字母的一小段；化学式等正文字体不动。
+    """
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical or not any(p.pdf_formula for p in paragraph.pdf_paragraph_composition):
+        return 0
+    body, parts, count = paragraph.pdf_style.font_id, _single_parts(paragraph), 0
+    plain = lambda f: f and f.box and f.pdf_character and not f.pdf_form and not getattr(f, '_lf_caption_marker', False)
+    for i in range(len(parts)-1, 0, -1):
+        f = parts[i].pdf_formula
+        first = next((c for c in f.pdf_character if (c.char_unicode or '').strip()), None) if plain(f) else None
+        if first is None or not first.box or first.vertical or not first.pdf_style:
+            continue
+        script = (first.pdf_style.font_size or size) < size*.85
+        if not script and (first.char_unicode not in '=≠<>≤≥≈∈(' or first.char_unicode == '(' and first.pdf_style.font_id == body):
+            continue
+        run, right, k = [], first, i-1
+        while k >= 0 and len(run) < 4:
+            c = parts[k].pdf_character
+            if (not c or not c.box or not c.pdf_style or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
+                    or c.pdf_style.font_id == body or abs((c.pdf_style.font_size or 0)-size) > size*.1
+                    or c.xobj_id != first.xobj_id
+                    or not -size*.3 < right.box.x-c.box.x2 < size*(.2 if script or run else .45)
+                    or abs(right.box.y-c.box.y) > size*.7):
+                break
+            run.insert(0, c)
+            right, k = c, k-1
+        if not run or len(run) > 3:
+            continue
+        joined = _formula_with(f, run+list(f.pdf_character))
+        # 字母左边也紧贴着公式（C₂ᵧ|tk）时，三段本是一个式子。
+        owner = parts[k].pdf_formula if k >= 0 else None
+        last = next((c for c in reversed(owner.pdf_character) if (c.char_unicode or '').strip()), None) if plain(owner) else None
+        if (last is not None and last.box and owner.pdf_character[-1] is last and last.xobj_id == first.xobj_id
+                and -size*.3 < run[0].box.x-last.box.x2 < size*.2 and abs(run[0].box.y-last.box.y) < size*.7):
+            joined.pdf_curve = [*owner.pdf_curve, *joined.pdf_curve]
+            joined = _formula_with(joined, [*owner.pdf_character, *joined.pdf_character])
+            parts[k].pdf_formula = None
+        parts[i].pdf_formula = joined
+        normalize_formula_baseline(joined, size)
+        for part in parts[k+1:i]:
+            part.pdf_character = None
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = [p for p in parts if p.pdf_formula or composition_chars(p)]
+    return count
+
+
+def anchor_lone_scripts(paragraph):
+    """单独成段的角标按紧邻的正常大小字符定高低，如 Co|₁/₄|TaSe₂。
+
+    引擎要求角标与邻字的字框重叠六成以上，找不到就把偏移记成 0，下标便被抬成上标。
+    """
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical:
+        return 0
+    order = [(p, c) for p in paragraph.pdf_paragraph_composition for c in composition_chars(p)
+             if c.box and (c.char_unicode or '').strip()]
+    count = 0
+    for part in paragraph.pdf_paragraph_composition:
+        f = part.pdf_formula
+        if not f or not f.box or f.pdf_form or f.pdf_curve or getattr(f, '_lf_caption_marker', False):
+            continue
+        at = [i for i, (p, _) in enumerate(order) if p is part]
+        if not at or any(not order[i][1].pdf_style or (order[i][1].pdf_style.font_size or size) >= size*.85 for i in at):
+            continue
+        near = []
+        for i, gap in ((at[0]-1, lambda c: order[at[0]][1].box.x-c.box.x2), (at[-1]+1, lambda c: c.box.x-order[at[-1]][1].box.x2)):
+            if 0 <= i < len(order):
+                c = order[i][1]
+                if (c.pdf_style and abs((c.pdf_style.font_size or 0)-size) <= size*.1 and c.xobj_id == order[at[0]][1].xobj_id
+                        and not c.vertical and c.char_unicode not in _OVER_MARKS+'˚' and -size*.3 < gap(c) < size*.25
+                        and abs(c.box.y-order[at[0]][1].box.y) < size*.7):
+                    near.append(c.box.y)
+        # 左右两边的基线不一致时说不准属于哪一边，不动。
+        if near and max(near)-min(near) < size*.1 and abs(f.box.y-near[0]-(f.y_offset or 0)) > size*.1:
+            f.y_offset = f.box.y-near[0]
+            count += 1
+    return count
+
+
+def join_function_calls(paragraph):
+    """“[a|sin|(φ_H)+b]”：函数名夹在两段公式之间时，把函数名、前面的变量和两段公式并成一个式子。
+
+    函数名印成正文字体，拆开后 a 与 sin 之间的间隔会丢掉，读成反正弦 asin。
+    """
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical or not any(p.pdf_formula for p in paragraph.pdf_paragraph_composition):
+        return 0
+    body, parts, count = paragraph.pdf_style.font_id, _single_parts(paragraph), 0
+    plain = lambda f: f and f.box and f.pdf_character and not f.pdf_form and not getattr(f, '_lf_caption_marker', False)
+    for i in range(len(parts)-1, 2, -1):
+        f = parts[i].pdf_formula
+        if not plain(f) or f.pdf_character[0].char_unicode != '(' or not f.pdf_character[0].box:
+            continue
+        first, k, right = f.pdf_character[0], i-1, f.pdf_character[0]
+        run = []
+
+        def take(prose):
+            nonlocal k, right
+            c = parts[k].pdf_character if k >= 0 else None
+            if (not c or not c.box or not c.pdf_style or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
+                    or (c.pdf_style.font_id == body) != prose or c.xobj_id != first.xobj_id
+                    or abs((c.pdf_style.font_size or 0)-size) > size*.1 or abs(c.box.y-first.box.y) > size*.1
+                    or not -size*.3 < right.box.x-c.box.x2 < size*.35):
+                return False
+            run.insert(0, c)
+            k, right = k-1, c
+            return True
+        while len(run) < 5 and take(True):
+            pass
+        if ''.join(c.char_unicode for c in run) not in {'sin', 'cos', 'tan', 'cot', 'sinh', 'cosh', 'tanh', 'exp', 'ln', 'log'}:
+            continue
+        name = len(run)
+        while len(run) < name+2 and take(False):
+            pass
+        # 前面没有变量（“as sin(θ)”）时本来就读得通，不动。
+        if len(run) == name:
+            continue
+        joined = _formula_with(f, run+list(f.pdf_character))
+        owner = parts[k].pdf_formula if k >= 0 else None
+        last = owner.pdf_character[-1] if plain(owner) else None
+        if (last is not None and last.box and (last.char_unicode or '').strip() and last.xobj_id == first.xobj_id
+                and -size*.3 < right.box.x-last.box.x2 < size*.35 and abs(last.box.y-first.box.y) < size*.7):
+            joined.pdf_curve = [*owner.pdf_curve, *joined.pdf_curve]
+            joined = _formula_with(joined, [*owner.pdf_character, *joined.pdf_character])
+            parts[k].pdf_formula = None
+        parts[i].pdf_formula = joined
+        normalize_formula_baseline(joined, size)
+        for part in parts[k+1:i]:
+            part.pdf_character = None
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = [p for p in parts if p.pdf_formula or composition_chars(p)]
+    return count
+
+
+def page_words(page):
+    """本页完整出现过的单词（不含断词的两半），用来确认断词能接成什么。"""
+    text = ' '.join(p.unicode or '' for p in page.pdf_paragraph)
+    return frozenset(w.lower() for w in re.findall(r'(?<![A-Za-z-])[A-Za-z]{5,}(?![A-Za-z-])', text))
+
+
+def _closes_in_prose(parts, style):
+    """后文中与多出的左括号配对的右括号是否属于正文。
+
+    公式末尾的正文字体右括号稍后也会还给正文，两端须同进同退。
+    """
+    depth = 1
+    for part in parts:
+        chars = [c for c in composition_chars(part) if (c.char_unicode or '').strip()]
+        for c in chars:
+            depth += {'(': 1, ')': -1}.get(c.char_unicode, 0)
+            if not depth:
+                return not part.pdf_formula or c is chars[-1] and bool(c.pdf_style) and c.pdf_style.font_id == style.font_id
+    return False
+
+
+def release_edge_brackets(paragraph, words=frozenset()):
+    """公式两端误收的正文字符还给正文：括号、逗号、冠词 a、“(i.e.”的“(i”和行末断词。
+
+    “along ŷ [Fig. 2(b)]”里的“[”若留在公式 ŷ 内，译文一换语序括号就错位。
+    只处理与正文同字体、同字号的字符；words 是本页出现过的单词，用来确认断词。
+    """
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    from linguafloat.document_terms import CONNECTIVES
+    style = paragraph.pdf_style
+    if style is None or not style.font_size:
+        return 0
+    pairs, count, result = {')': '(', ']': '['}, 0, []
+    operators = {'=', '+', '-', '−', '(', ')', ',', '<', '>', '/', '*'}
+    source = paragraph.pdf_paragraph_composition
+    for index, part in enumerate(source):
+        f = part.pdf_formula
+        if (not f or not f.box or f.pdf_form or getattr(f, '_lf_caption_marker', False)
+                or any(c.vertical or not c.box or not c.char_unicode for c in f.pdf_character)):
+            result.append(part)
+            continue
+        chars, stack, loose = f.pdf_character, [], set()
+        for i, c in enumerate(chars):
+            if c.char_unicode in {'(', '['}:
+                stack.append(i)
+            elif c.char_unicode in pairs:
+                if stack and chars[stack[-1]].char_unicode == pairs[c.char_unicode]:
+                    stack.pop()
+                else:
+                    loose.add(i)
+        loose.update(stack)
+        follow = ''
+        for later in source[index+1:]:
+            if later.pdf_formula or len(follow) > 40:
+                break
+            follow += ''.join(c.char_unicode or '' for c in composition_chars(later))
+        prose = lambda i: (chars[i].pdf_style and chars[i].pdf_style.font_id == style.font_id
+                           and abs((chars[i].pdf_style.font_size or 0)-style.font_size) < style.font_size*.05)
+        blank = lambda i: not chars[i].char_unicode.strip()
+        whole = ''.join(c.char_unicode for c in chars).strip()
+        if (re.fullmatch(r'[A-Za-z]{1,12}-', whole) and all(blank(i) or prose(i) for i in range(len(chars)))
+                and (tail := re.match(r'\s*([a-z]{2,})', follow)) and (whole[:-1]+tail[1]).lower() in CONNECTIVES | words):
+            # 行末断开的单词（Al-|though）被当成了元素符号。
+            result.extend(Part(pdf_character=c) for c in chars)
+            count += 1
+            continue
+        start, end, head, tail = 0, len(chars), False, False
+        # 公式前端多出的收尾括号；其间的空格随括号走。
+        while start < end and (blank(start) or start in loose and chars[start].char_unicode in pairs and prose(start)):
+            head |= not blank(start)
+            start += 1
+        # 多出的左括号只有在右括号落在正文里时才属于正文，如“(E_g = 1.5 eV at 80 K)”。
+        if start < end and start in loose and chars[start].char_unicode == '(' and prose(start) and _closes_in_prose(source[index+1:], style):
+            start, head = start+1, True
+        start = start if head else 0
+        # “Figs. 3(c) and 3(d) Δφ is chosen”：图号与后面的变量是两回事。
+        before = ''.join(c.char_unicode or '' for p in source[max(0, index-40):index] for c in composition_chars(p))
+        if (label := re.match(r'\s*\d+\s?\([a-z]\)\s+', ''.join(c.char_unicode if len(c.char_unicode) == 1 else '\ufffc' for c in chars))) \
+                and label.end() < end and re.search(r'\bFigs?\b[^A-Za-z]*(?:\([a-z]\)|\d|and|[\s.,])*$', before) \
+                and all(blank(i) or prose(i) for i in range(label.end())) and not prose(label.end()):
+            start, head = label.end(), True
+        while end > start:
+            i = end-1
+            before = next((k for k in range(i-1, start-1, -1) if not blank(k)), None)
+            if blank(i):
+                pass
+            elif i in loose and prose(i):
+                tail = True
+            elif (chars[i].char_unicode.isdigit() and prose(i) and before is not None and i > start and blank(i-1)
+                  and chars[before].char_unicode in ',;' and re.match(r'[A-Z]{2,}', follow)):
+                # “[55], 3NN hoppings”：3 是后面缩写 3NN 的一部分。
+                tail = True
+            elif chars[i].char_unicode in ',;' and prose(i) and before is not None and re.match(r'\s*[A-Za-z]', follow):
+                tail = True
+            elif (chars[i].char_unicode == 'a' and prose(i) and before is not None and before < i-1
+                  and chars[before].char_unicode not in operators-{',', ')'} and re.match(r'\s*[a-z]{3,}', follow)):
+                # “∼ a single …”：公式末尾单独的正文字体 a 是冠词。
+                tail = True
+            elif (re.match(r'\.?[a-z]', follow) and (k := max((k for k in stack if k < i and k >= start), default=None)) is not None
+                  and all(prose(j) and (chars[j].char_unicode.islower() or j == k) for j in range(k, len(chars)))):
+                end, tail = k, True
+                continue
+            else:
+                break
+            end -= 1
+        end = end if tail else len(chars)
+        # “Ni [001], (b) intrinsic …”：分图标号属于后文，留在公式里会随译文换序而错位。
+        text = ''.join(c.char_unicode if len(c.char_unicode) == 1 else '\ufffc' for c in chars[start:end])
+        # 标号也可能正好被切在“b”与“)”之间。
+        after = ''.join(c.char_unicode for c in chars[end:])+follow
+        if ((label := re.search(r'\S(\s*[,;.]\s*(?:and\s+)?\(?[a-z](\)?)\s*)$', text))
+                and re.match(r'\s*[A-Za-z]' if label[2] else r'\s*\)\s*[A-Za-z]', after)
+                and all(text[:label.start(1)].count(x) == text[:label.start(1)].count(y) for x, y in ('()', '[]'))
+                and all(blank(i) or prose(i) for i in range(start+label.start(1), end))):
+            end, tail = start+label.start(1), True
+        # 冠词 a 与变量 a 的区别：正文字体，后面隔着空格接近似号或另一种字体。
+        lead = next((i for i in range(start, end) if not blank(i)), end)
+        if (lead+2 < end and chars[lead].char_unicode == 'a' and prose(lead) and blank(lead+1)
+                and (k := next((k for k in range(lead+1, end) if not blank(k)), None)) is not None
+                and chars[k].char_unicode not in operators and (not chars[k].char_unicode.isalnum() or not prose(k))
+                and chars[k].box.x-chars[lead].box.x2 < style.font_size*.6):
+            start = k
+        elif (article := re.match(r'\s*a\s+(?=[A-Z][a-z]?(?![A-Za-z])|\d)', text)) \
+                and start+article.end() < end and all(blank(i) or prose(i) for i in range(start, start+article.end())):
+            # “to a Pt host”“a 1-μm-thick channel”“a 2e²/h signal”：隔着空格接元素符号或数字，a 只能是冠词。
+            start += article.end()
+        if start >= end and any(not blank(i) for i in range(len(chars))) and (head or tail):
+            # 整个“公式”只有正文字符和空格，全部还给正文。
+            result.extend(Part(pdf_character=c) for c in chars)
+            count += 1
+            continue
+        if start >= end or (start, end) == (0, len(chars)):
+            result.append(part)
+            continue
+        kept = _formula_with(f, chars[start:end])
+        glyphs = [c.box for c in chars[start:end]]
+        if any(not c.box or c.box.x < min(b.x for b in glyphs)-1 or c.box.x2 > max(b.x2 for b in glyphs)+1 for c in f.pdf_curve or ()):
+            result.append(part)  # 横线跨到了要拆出的字符上，不拆
+            continue
+        result.extend(Part(pdf_character=c) for c in chars[:start])
+        result.append(Part(pdf_formula=kept))
+        result.extend(Part(pdf_character=c) for c in chars[end:])
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = result
+    return count
+
+
+def join_bracketed_runs(paragraph):
+    """同一对括号内只隔着逗号的公式并成一个，如 C₄z(1/2, 1/2, 1/4)；中间最多换一次行。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part
+    from linguafloat.document_geometry import union
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    parts = _single_parts(paragraph)
+    if not size:
+        return 0
+    text = lambda p: ''.join(c.char_unicode or '' for c in composition_chars(p))
+    usable = lambda p: (p.pdf_formula and p.pdf_formula.box and not p.pdf_formula.pdf_form
+                        and not getattr(p.pdf_formula, '_lf_caption_marker', False))
+    frame = paragraph.box
+
+    def wrapped(last, box):
+        """下一块是否从下一行行首接着上一行行末。"""
+        return bool(frame and frame.x2-last.x2 < size*1.5 and box.x-frame.x < size*1.5
+                    and size*.5 < (last.y+last.y2-box.y-box.y2)/2 < size*2)
+
+    def last_line(formula):
+        """已经跨行的公式返回下半行的外框，否则返回 None。"""
+        chars = [c for c in formula.pdf_character if c.box and (c.char_unicode or '').strip()]
+        turns = [i for i in range(1, len(chars)) if frame and chars[i-1].box.x-chars[i].box.x > (frame.x2-frame.x)*.55]
+        return union([c.box for c in chars[turns[0]:]]) if len(turns) == 1 else None
+
+    def unfolds(formula):
+        """跨行并成的公式只有排版时确实能接回一行才可用，否则会横跨整栏。"""
+        from types import SimpleNamespace
+        from linguafloat.document_formula_boundaries import unfold_inline_wrap
+        unit = SimpleNamespace(formular=formula)
+        return unfold_inline_wrap(unit, paragraph, size) is not unit
+
+    def element(j):
+        """parts[j] 是否属于夹在两块公式之间的元素符号，如 S(|Se|)₆ 里的 Se。"""
+        first, last = j, j
+        while first > 0 and parts[first-1].pdf_character and text(parts[first-1]).isalpha():
+            first -= 1
+        while last+1 < len(parts) and parts[last+1].pdf_character and text(parts[last+1]).isalpha():
+            last += 1
+        name = ''.join(text(p) for p in parts[first:last+1])
+        return (re.fullmatch(_ELEMENT, name) and first > 0 and last+1 < len(parts) and text(parts[first-1]).endswith('(')
+                and usable(parts[last+1]) and text(parts[last+1]).startswith(')'))
+
+    result, count, i = [], 0, 0
+    while i < len(parts):
+        part, stop, turned, symbols = parts[i], None, False, 0
+        if usable(part):
+            depth = text(part).count('(')-text(part).count(')')
+            lower = last_line(part.pdf_formula)
+            turned = lower is not None
+            last, xobj, commas = lower or part.pdf_formula.box, {c.xobj_id for c in composition_chars(part) if (c.char_unicode or '').strip()}, 0
+            for j in range(i+1, min(len(parts), i+48) if depth > 0 else 0):
+                p, value = parts[j], text(parts[j])
+                box = p.pdf_formula.box if p.pdf_formula else p.pdf_character.box if p.pdf_character else None
+                symbol = bool(p.pdf_character and value.isalpha() and element(j))
+                if not (usable(p) or value and not value.strip(',.… ') or value == ')' or symbol) or box is None:
+                    break
+                symbols += symbol
+                if value.strip():
+                    if not (-size*.5 < box.x-last.x2 < size*.8 and min(box.y2, last.y2) > max(box.y, last.y)-size*.3):
+                        if turned or not wrapped(last, box):
+                            break
+                        turned = True
+                    xobj.update(c.xobj_id for c in composition_chars(p) if (c.char_unicode or '').strip())
+                    last = box
+                if len(xobj) > 1:
+                    break
+                commas += value.count(',')
+                depth += value.count('(')-value.count(')')
+                if depth <= 0:
+                    stop = j if depth == 0 and (usable(p) or value == ')') and (commas or turned or symbols) else None
+                    break
+        if stop is None:
+            result.append(part)
+            i += 1
+            continue
+        group = parts[i:stop+1]
+        chars = [c for p in group for c in composition_chars(p)]
+        joined = copy.copy(part.pdf_formula)
+        joined.pdf_character = chars
+        joined.pdf_curve = [c for p in group if p.pdf_formula for c in p.pdf_formula.pdf_curve or ()]
+        joined.box = union([p.pdf_formula.box if p.pdf_formula else p.pdf_character.box for p in group])
+        joined.y_offset = (part.pdf_formula.y_offset or 0) + joined.box.y - part.pdf_formula.box.y
+        if turned and not unfolds(joined):
+            result.append(part)
+            i += 1
+            continue
+        result.append(Part(pdf_formula=joined))
+        count += 1
+        i = stop+1
+    if count:
+        paragraph.pdf_paragraph_composition = result
+    return count
+
+
 def _enzyme_prefixes(translate_input):
     anchors = {}
     for p in translate_input.placeholders:
@@ -814,11 +1312,97 @@ def _formula_boundaries(translate_input, placeholders):
     return kinds
 
 
-def check_formula_tokens(translate_input, output):
-    return not _formula_boundary_problem(translate_input, output)
+_ELEMENT = ('(?:A[cglmrstu]|B[aeihkr]?|C[adeflmnorsu]?|D[bsy]|E[rsu]|F[elmr]?|G[ade]|H[efgos]?|I[nr]?|Kr?|L[airuv]|M[dgnot]'
+            '|N[abdeiop]?|Os?|P[abdmortu]?|R[abefghnu]|S[bcegimnr]?|T[abcehilm]|U|V|W|Xe|Yb?|Z[nr])')
+_ELEMENT_TAIL = re.compile(r'(?<![A-Za-z])(' + _ELEMENT + r'+)$')
+# 这些也是英文单词或缩写，单独出现时不能当成元素符号。
+_NOT_ELEMENT = {'In', 'As', 'At', 'No', 'He', 'Be', 'Os'}
 
 
-def _formula_boundary_problem(translate_input, output):
+def _glued_symbol(prefix):
+    """紧贴在公式前的元素符号，如 Mn 与下标 3；没有则返回空。"""
+    m = _ELEMENT_TAIL.search(STYLE_TAG.sub('', prefix))
+    return m[1] if m and re.search('[a-z]', m[1]) and m[1] not in _NOT_ELEMENT else ''
+
+
+def _lost_glued_text(translate_input, output, placeholders):
+    """公式两侧属于同一个记号的文字必须跟着公式走，否则 Mn3X 会只剩 3X。"""
+    source, target = (STYLE_TAG.sub('', s) for s in (translate_input.unicode, output))
+    for p in placeholders:
+        before, _, after = source.partition(p.placeholder)
+        moved = target.partition(p.placeholder)
+        if (symbol := _glued_symbol(before)) and _glued_symbol(moved[0]) != symbol:
+            return symbol
+        glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character) if p.formula else ''
+        # 左括号在公式里、缩写在正文里：缩写一丢就只剩半个括号。
+        acronym = re.match(r'\s*([A-Z]{2,})\s*\)', after) if glyphs.rstrip().endswith('(') else None
+        if acronym and not re.match(r'\s*[^（）()]{0,12}' + acronym[1], moved[2]):
+            return acronym[1]
+    return ''
+
+
+def _order_key(translate_input):
+    """公式换位许可的缓存键：绑定原文和每个公式的字形，换一段或换一个公式都不通用。"""
+    glyphs = [(p.placeholder, ''.join(c.char_unicode or '' for c in p.formula.pdf_character))
+              for p in translate_input.placeholders if getattr(p, 'formula', None)]
+    raw = json.dumps([translate_input.unicode, glyphs], ensure_ascii=False)
+    return 'formula-order-v1:' + hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def order_approved(translate_input, output, store):
+    """整句翻译已逐句核对过的公式顺序可以与原文不同；其他来源仍须同序。"""
+    saved = store.get(_order_key(translate_input)) if store is not None and isinstance(output, str) else None
+    return bool(saved) and json.loads(saved) == re.findall(r"\{[vV]\d+\}", output)
+
+
+def check_formula_tokens(translate_input, output, *, reordered=False):
+    return not _formula_boundary_problem(translate_input, output, reordered=reordered)
+
+
+def _split_equation(translate_input, output, placeholders):
+    """原文紧挨着的两段公式本是一个等式（K = | −B sin φ），译文不能在中间插字。"""
+    glyphs = {p.placeholder: [c.char_unicode or '' for c in p.formula.pdf_character if (c.char_unicode or '').strip()]
+              for p in placeholders if getattr(p, 'formula', None)}
+    source, text = STYLE_TAG.sub('', translate_input.unicode), STYLE_TAG.sub('', output)
+    for first, left in glyphs.items():
+        follow = re.match(r'\s*(\{[vV]\d+\})', source.partition(first)[2])
+        right = glyphs.get(follow[1]) if follow else None
+        if not left or not right:
+            continue
+        # 两边都是完整的量（x̂ 与 (y=0)）时可以分开；一边停在运算符上就不行。
+        whole = (left[-1].isalnum() or left[-1] in ')]}') and (right[0].isalnum() or right[0] in '([{')
+        if not whole and first in text and not re.match(r'\s*'+re.escape(follow[1]), text.partition(first)[2]):
+            return True
+    return False
+
+
+def _speed_as_direction(output, placeholders):
+    """“沿 ~1000 km/s 运动”：速率不是方向。"""
+    for p in placeholders:
+        glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character) if getattr(p, 'formula', None) else ''
+        # 有的字体把斜杠编码成等号。
+        if re.search(r'\d\s*[kcm]?m\s*[/=]\s*s\s*$', glyphs) and re.search(
+                r'沿着?\s*$', STYLE_TAG.sub('', output).partition(p.placeholder)[0]):
+            return True
+    return False
+
+
+def _stranded_modifier(translate_input, output, placeholders):
+    """“∼ a single event”的约等号修饰后面的词，译文不能写成“∼，单次事件”。
+
+    有的字体没有文字编码，只能认出“单个无名符号 + a/an + 单词”。
+    """
+    source, text = STYLE_TAG.sub('', translate_input.unicode), STYLE_TAG.sub('', output)
+    for p in placeholders:
+        glyphs = [c.char_unicode or '' for c in p.formula.pdf_character if (c.char_unicode or '').strip()] if getattr(p, 'formula', None) else []
+        if (len(glyphs) == 1 and (glyphs[0] in '~∼≈' or glyphs[0].startswith('(cid:'))
+                and re.match(r'\s*an?\s+[A-Za-z]{3,}', source.partition(p.placeholder)[2])
+                and re.match(r'\s*(?:[，。；：、,;:]|$)', text.partition(p.placeholder)[2])):
+            return True
+    return False
+
+
+def _formula_boundary_problem(translate_input, output, *, reordered=False):
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     placeholders = [p for p in translate_input.placeholders if isinstance(p, FormulaPlaceholder)]
     tokens = [p.placeholder for p in placeholders]
@@ -831,8 +1415,17 @@ def _formula_boundary_problem(translate_input, output):
         return '跨公式重组后遗漏了晶体结构主语'
     pattern = re.compile("|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True)))
     unknown = set(re.findall(r"\{[vV]\d+\}", output)) - set(re.findall(r"\{[vV]\d+\}", translate_input.unicode))
-    if unknown or pattern.findall(output) != pattern.findall(translate_input.unicode):
+    before, after = pattern.findall(translate_input.unicode), pattern.findall(output)
+    if unknown or (sorted(before) != sorted(after) if reordered else before != after):
         return '重组后的公式标记丢失、增加或顺序变化'
+    if lost := _lost_glued_text(translate_input, output, placeholders):
+        return f'与公式相连的 {lost} 丢失或分离'
+    if _split_equation(translate_input, output, placeholders):
+        return '相邻的两个公式标记是同一个等式的两半，中间不能插入文字'
+    if _speed_as_direction(output, placeholders):
+        return '公式是速率而不是方向，应译为“以……的速率”，不能用“沿”'
+    if _stranded_modifier(translate_input, output, placeholders):
+        return '公式标记是“约”一类的符号，修饰后面的词，后面不能直接接标点'
     for slot, tail in _percentage_continuations(translate_input):
         if not output.partition(slot)[2].startswith(tail):
             return '公式末尾整数与后续百分数的小数部分不匹配'
@@ -860,11 +1453,50 @@ def _formula_boundary_problem(translate_input, output):
                 edges.append((m[0], prefix[0] if prefix else None))
             previous_end = m.end()
         return edges
-    for (token, expected), (_, actual) in zip(boundary_values(translate_input.unicode), boundary_values(output), strict=True):
-        if expected != actual:
+    # 按公式标记对应比较，公式换位后也不会错配。
+    result = dict(boundary_values(output))
+    for token, expected in boundary_values(translate_input.unicode):
+        if expected != result.get(token):
             return ('重组后引文上标前的数值边界改变' if kinds[token] in {'citation', 'author-citation'}
                     else '重组后跨公式的小数边界改变')
     return ''
+
+
+def _plain_heading(source):
+    """“2. Skew-scattering mechanism 1223”：带编号的普通词组。人名、物种名、缩写和符号不算。"""
+    match = re.fullmatch(r'\s*(?:\d{1,2}(?:\.\d{1,2})*|[A-Za-z]|[IVXLC]+)[.)]\s+(.+?)[\s.·…]*\d{0,5}\s*', source)
+    if not match or not re.fullmatch(r'[A-Za-z][a-z]+(?:[ -][a-z]+)+', match[1]):
+        return False
+    words = re.split('[ -]', match[1])
+    # “Arabidopsis thaliana”这类学名也是首字母大写加小写，靠普通名词的词尾区分。
+    return (sum(len(word) >= 5 for word in words) >= 2
+            and any(re.search(r'(?:tion|sion|ing|ment|ity|ism|ics|ance|ence|ory|ure|effect|model|method|result)s?$', word) for word in words))
+
+
+_LONE_CONNECTIVES = {'and': '以及', 'or': '或', 'with': '其中', 'where': '其中'}
+
+
+def translate_lone_connectives(page, target):
+    """两个独立公式之间单独成行的 and、with 等：太短，引擎不送翻译，直接换成固定译法。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part, PdfSameStyleUnicodeCharacters
+    count = 0
+    for paragraph in page.pdf_paragraph if target == 'zh-Hans' else ():
+        parts = paragraph.pdf_paragraph_composition
+        if paragraph.vertical or not parts or any(p.pdf_formula or p.pdf_same_style_unicode_characters for p in parts):
+            continue
+        text = _LONE_CONNECTIVES.get(''.join(c.char_unicode or '' for p in parts for c in composition_chars(p)).strip())
+        if text:
+            paragraph.pdf_paragraph_composition = [Part(pdf_same_style_unicode_characters=PdfSameStyleUnicodeCharacters(
+                unicode=text, pdf_style=paragraph.pdf_style))]
+            paragraph.unicode = text
+            # 英文 and 的框放不下两个汉字，会折成上下两行；右边空着时放宽到够用。
+            box, size = paragraph.box, getattr(paragraph.pdf_style, 'font_size', None) or 0
+            right = max(box.x2, box.x + (len(text) + .3) * size)
+            if not any(q is not paragraph and q.box and q.box.x < right and q.box.x2 > box.x2
+                       and q.box.y < box.y2 and q.box.y2 > box.y for q in page.pdf_paragraph):
+                box.x2 = right
+            count += 1
+    return count
 
 
 def missing_body_translation(source, output, target):
@@ -880,7 +1512,7 @@ def missing_body_translation(source, output, target):
                 bool({'the','a','an','of','in','that','for','with','this','we'}.intersection(words)))
     source,output=visible(source),visible(output)
     if not re.search(r'[\u3400-\u9fff]',output):
-        return prose(source)
+        return prose(source) or _plain_heading(source)
     # Chinese in a neighbouring sentence or on the other side of an anchor
     # is not evidence that this complete source sentence was translated.
     normalize=lambda s: ' '.join(s.casefold().split())
@@ -932,6 +1564,17 @@ def _restore_repair_numbers(text, values):
     return None if '[[Q' in result else result
 
 
+_ELLIPSIS = re.compile(r'(?:[…⋯]\s*)+|\.(?:\s?\.){2,}|。{3,}|[·⋅](?:\s?[·⋅]){2,}')
+
+
+def added_ellipsis(source, output):
+    """译文多出原文没有的省略号，说明模型拿它代替了没译出的内容。"""
+    if not isinstance(output, str):
+        return False
+    count = lambda s: len(_ELLIPSIS.findall(STYLE_TAG.sub('', s)))
+    return count(output) > count(source)
+
+
 def _formula_fragment_problem(source, text, tokens):
     if not isinstance(text, str):
         return "片段译文不是文字"
@@ -942,6 +1585,11 @@ def _formula_fragment_problem(source, text, tokens):
     from linguafloat.document_richtext import style_structure_matches
     if not style_structure_matches(source, text, fragments=True):
         return "片段格式标签丢失、增加或嵌套关系变化"
+    if added_ellipsis(source, text):
+        return "片段用省略号代替了未译内容"
+    from linguafloat.document_terms import term_problem
+    if problem := term_problem(source, text):
+        return problem
     problem, _ = assess_quantities(source, text)
     if problem:
         return problem
@@ -1071,7 +1719,203 @@ def _translate_label_sentences(ti, translator, budget):
         return None
 
 
-def translate_formula_segments(translate_input, translator):
+_SENTENCE_END = re.compile(r'(?<=[.!?])\s+(?=[A-Z])')
+_ABBREVIATION = re.compile(r'(?:\b(?:Figs?|Eqs?|Refs?|Secs?|Tabs?|Nos?|Dr|Prof|vs|cf|al|e\.g|i\.e|approx|resp)|\b[A-Z])\.$', re.I)
+_SLOT = re.compile(r'\{[vV]\d+\}')
+
+
+def _slot_sentences(raw):
+    """按句切分；缩写后不切，也不从格式标签中间切开。"""
+    parts, start = [], 0
+    for m in _SENTENCE_END.finditer(raw):
+        piece = raw[start:m.start()]
+        plain = STYLE_TAG.sub('', piece)
+        opened = len(re.findall(r'<(?!/)[^<>]*>', piece)) - piece.count('</')
+        if opened or _ABBREVIATION.search(plain):
+            continue
+        parts.append(piece)
+        start = m.end()
+    parts.append(raw[start:])
+    return [p for p in parts if p.strip()]
+
+
+_SLOT_TAG = re.compile(r'<k(\d+)>[^<>]*</k\1>|<k(\d+)\s*/>')
+
+
+def _slot_sentence_text(output, tokens):
+    """把译文里的 <kN/> 换回公式标记；格式不对时原样留下，交给校验拒绝。"""
+    if not isinstance(output, str):
+        return None
+    return _SLOT_TAG.sub(lambda m: tokens.get(int(m[1] or m[2]), m[0]), output)
+
+
+def _slot_sentence_problem(source, text):
+    """核对一整句：公式一个不多、一个不少，位置可随中文语序调整。"""
+    if not isinstance(text, str):
+        return '整句译文不是文字'
+    if re.search(r'</?k\d+', text) or sorted(_SLOT.findall(text)) != sorted(_SLOT.findall(source)):
+        return '整句译文的公式标记缺失、重复或增加'
+    before, prose = _SLOT.sub(' ', source), _SLOT.sub(' ', text)
+    if not re.search(r'[\u3400-\u9fff]', prose):
+        return '整句未译成中文'
+    if problem := _formula_fragment_problem(before, prose, _SLOT.findall(source)):
+        return problem
+    # 一句话只剩虚词时，数值和标签检查都看不出谓语已经丢了。
+    words = re.findall(r'\b[a-z]{2,}\b', STYLE_TAG.sub('', before))
+    if len(words) >= 3 and len(re.findall(r'[\u3400-\u9fff]', prose))*2 < len(words):
+        return '整句译文过短，可能漏译谓语'
+    ids = r'(?<![a-zA-Z0-9])[a-zA-Z]{2,}\d+[a-zA-Z0-9]*'
+    plain = lambda s: sorted(re.findall(ids, STYLE_TAG.sub('', s)))
+    if plain(before) != plain(prose):
+        return '科学标识缺失或改变'
+    return ''
+
+
+def _translate_slot_sentences(ti, translator, budget):
+    """整句翻译，公式随句子一起安放；避免把句子切碎后各译各的。
+
+    公式不要求保持英文顺序：强行同序会把“Γ→0 时按 1/Γ 发散”译反。
+
+    不合格的句子只补一次，再不行就仅把那一句交给逐片段补译。
+    """
+    job = getattr(translator, 'job', None)
+    if getattr(job, 'target', None) not in ('zh-Hans', 'zh-Hant'):
+        return None
+    from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
+    raw, tags, tokens = ti.unicode, {}, {}
+    formulas = [p for p in ti.placeholders if isinstance(p, FormulaPlaceholder)]
+    for i, p in enumerate(formulas, 1):
+        glyphs = ''.join(c.char_unicode or '' for c in p.formula.pdf_character).strip() if p.formula else ''
+        if not glyphs or raw.count(p.placeholder) != 1:
+            return None
+        tags[p.placeholder] = f"<k{i}>{re.sub(r'[<>]', ' ', glyphs)[:80]}</k{i}>"
+        tokens[i] = p.placeholder
+    if not tags or set(_SLOT.findall(raw)) != set(tags):
+        return None
+    sentences = _slot_sentences(raw)
+    rows = [dict(id=i, input=_SLOT.sub(lambda m: tags[m[0]], s))
+            for i, s in enumerate(sentences) if re.search(r'[A-Za-z]{2,}', STYLE_TAG.sub('', _SLOT.sub(' ', s)))]
+    if not rows:
+        return None
+    for row in rows:
+        # 缩写检查会拒绝只写中文全称的译文，先在请求里说明，免得白费一次纠错。
+        if terms := plural_identifiers(row['input']):
+            row['keep'] = terms
+    groups, size = [[]], 0
+    for row in rows:
+        weight = row['input'].count('</k')*100 + len(row['input'])
+        if groups[-1] and size+weight > 3000:
+            groups.append([])
+            size = 0
+        groups[-1].append(row)
+        size += weight
+
+    def build(packet):
+        messages = translator.messages('')
+        messages[0]['content'] += (
+            ' Sentence-slot translation v2. Translate WHOLE sentences into faithful, natural Chinese. '
+            'Return a JSON array of {id,output}, where output is one Chinese string. '
+            'Each <kN>...</kN> is a formula already printed on the page; its content only tells you what it is. '
+            'Write it as the empty tag <kN/> at the place where it belongs in the Chinese sentence, exactly once each. '
+            'Formulas may change order whenever Chinese word order requires it, but every formula must keep '
+            'the same grammatical and physical role as in the source: never exchange a condition with a result, '
+            'or one variable, sample or citation with another. '
+            'Text touching a formula, such as Mn<k3>3X</k3>, is one symbol: keep it attached as Mn<k3/>. '
+            'With the formulas in place the string must be a complete and grammatical sentence. '
+            'Every predicate, object, negation and qualification must survive. '
+            'If the input starts or ends in the middle of a sentence, leave it unfinished there; do not guess a cut word. '
+            'Never use an ellipsis to stand for missing words. '
+            'Preserve every style tag, number and scientific identifier. A check field is a correction instruction, not text to translate.')
+        if any('keep' in row for row in packet):
+            messages[0]['content'] += (' The literal abbreviations listed in keep must appear in that output, '
+                                       'even when their Chinese names are used.')
+        messages[1]['content'] = json.dumps(dict(sentences=packet), ensure_ascii=False)
+        return messages
+
+    offline = getattr(job, 'relayout_only', False)
+    store = getattr(translator, 'store', None)
+    def ask(packet, part):
+        messages = build(packet)
+        # 仅重新排版时，缺缓存不算段落失败，退回原有路径查旧缓存。
+        if offline and (store is None or store.get(translator.cache_key(messages)) is None):
+            return None, messages
+        reply = _repair_request(translator, messages, budget=budget, part=part)
+        try:
+            return _formula_reply(reply, packet), messages
+        except ValueError:
+            return {}, messages
+
+    record = getattr(translator, 'record_fragment_rejection', None)
+    done = {}
+
+    def sentence_input(source):
+        part = copy.copy(ti)
+        part.unicode = source
+        anchors = _SLOT.findall(source)
+        part.placeholders = [p for p in ti.placeholders if getattr(p, 'placeholder', None) in anchors
+                             or getattr(p, 'left_placeholder', None) and p.left_placeholder in source]
+        return part
+
+    for n, group in enumerate(groups, 1):
+        suffix = f' {n}/{len(groups)}' if len(groups) > 1 else ''
+        values, first = ask(group, '公式整句翻译'+suffix)
+        if values is None:
+            return None
+        def check(rows_, values_, stage):
+            bad = []
+            for row in rows_:
+                raw_text = values_.get(row['id'])
+                text = _slot_sentence_text(raw_text, tokens)
+                source = sentences[row['id']]
+                problem = _slot_sentence_problem(source, text)
+                if not problem:
+                    part = sentence_input(source)
+                    text = restore_percentage_continuations(part, text)
+                    problem = _formula_boundary_problem(part, text, reordered=True)
+                if problem:
+                    bad.append((row, problem))
+                    if record:
+                        record(dict(id=row['id'], input=row['input']), raw_text, raw_text, problem, '', stage, None)
+                else:
+                    done[row['id']] = text
+            return bad
+        bad = check(group, values, '整句翻译')
+        if not bad:
+            continue
+        if store is not None and not offline:
+            store.discard(translator.cache_key(first))
+        if not offline:
+            values, second = ask([dict(row, check=problem) for row, problem in bad], '公式整句翻译 · 纠错'+suffix)
+            bad = check([row for row, _ in bad], values, '整句纠错')
+            if bad and store is not None:
+                store.discard(translator.cache_key(second))
+        try:
+            for row, _ in bad:
+                part = sentence_input(sentences[row['id']])
+                done[row['id']] = translate_formula_segments(part, translator, whole_sentences=False)
+        finally:
+            # 失败时未完成的句子记为空，下次只补这些句子，不重付整组。
+            if store is not None and not offline:
+                store.put(translator.cache_key(first), json.dumps(
+                    [dict(id=row['id'], output=_SLOT.sub(lambda m: tags[m[0]], done[row['id']])
+                          if row['id'] in done else None) for row in group], ensure_ascii=False))
+    result = restore_percentage_continuations(ti, ''.join(done.get(i, s).strip() for i, s in enumerate(sentences)))
+    if not check_formula_tokens(ti, result, reordered=True):
+        return None
+    order = _SLOT.findall(result)
+    if order != _SLOT.findall(raw):
+        if store is None:
+            return None
+        if not offline:
+            store.put(_order_key(ti), json.dumps(order))
+    return result
+
+
+# 同一片段连续失败这么多次后停止，不再原样重发。
+MAX_FRAGMENT_ATTEMPTS = 4
+
+
+def translate_formula_segments(translate_input, translator, *, whole_sentences=True):
     """Reconstruct immutable formulas around translated, explicitly keyed prose."""
     from babeldoc.format.pdf.document_il.midend.il_translator import FormulaPlaceholder
     from linguafloat.document_core import DocumentError, formula_content_repair_limit
@@ -1112,7 +1956,9 @@ def translate_formula_segments(translate_input, translator):
     if not fragments:
         return translate_input.unicode
     budget = [max(0, min(3, int(getattr(translator, "retries", 0))))]
-    complete = _translate_label_sentences(translate_input, translator, budget)
+    complete = _translate_slot_sentences(translate_input, translator, budget) if whole_sentences else None
+    if complete is None:
+        complete = _translate_label_sentences(translate_input, translator, budget)
     if complete is not None:
         return complete
     messages = translator.messages("")
@@ -1123,6 +1969,7 @@ def translate_formula_segments(translate_input, translator):
         " Preserve all style tags exactly, including their nesting and scope; never merge or remove spans."
         " Preserve numbers exactly, including a trailing decimal point next to a protected formula."
         " Fragments may begin or end with incomplete sentences."
+        " Leave an incomplete fragment incomplete; never add an ellipsis for the missing part."
         " Do not translate or output context. Do not add explanations or Markdown fences.")
     messages[1]["content"] = json.dumps(dict(fragments=fragments, context=translate_input.unicode), ensure_ascii=False)
     constraints=[]
@@ -1201,6 +2048,7 @@ def translate_formula_segments(translate_input, translator):
 
     def _request_chunk(chunk_items, part_label):
         chunk_msgs = _chunk_messages(chunk_items)
+        failures = 0
         while True:
             if time.monotonic() >= repair_deadline:
                 if partial_key and accepted:
@@ -1220,6 +2068,9 @@ def translate_formula_segments(translate_input, translator):
                 return _formula_reply(response, chunk_items)
             except ValueError as exc:
                 discard(chunk_msgs)
+                failures += 1
+                if failures >= MAX_FRAGMENT_ATTEMPTS:
+                    stop(f"{exc}；连续 {failures} 次返回格式不合格，已停止重试")
                 reserve(str(exc))
 
     previous={}
@@ -1258,6 +2109,9 @@ def translate_formula_segments(translate_input, translator):
         index = item['id']
         if not reason and index and pieces[index-1] in anchors and _starts_identifier(value):
             return '构型前缀后误接了编号而非酶名'
+        symbol = _glued_symbol(item['input']) if index+1 < len(pieces) else ''
+        if not reason and symbol and _glued_symbol(value) != symbol:
+            return f'片段末尾与公式相连的 {symbol} 丢失或分离'
         if (not reason and split_head and index==2 and isinstance(values.get(0),str)
                 and not _has_crystal_head(values[0]+value)):
             return '跨公式重组后遗漏了晶体结构主语'
@@ -1333,10 +2187,16 @@ def translate_formula_segments(translate_input, translator):
         if constraints: single[0]['content']+=' '+' '.join(c for c in constraints if c.startswith(f'Fragment {identity}:'))
         text = values[identity]
         context_repair_tried = False
+        attempts = 0
         while problem:
             diff = _numeric_difference(source, text, problem)
             if diff or not evidence:
                 evidence = f'片段 {identity}'+('；'+diff if diff else '')
+            if attempts >= MAX_FRAGMENT_ATTEMPTS:
+                if partial_key and accepted:
+                    store.put(partial_key,json.dumps(accepted,ensure_ascii=False))
+                stop(f"片段 {identity}：{problem}；连续 {attempts} 次纠错仍不合格，已停止重试")
+            attempts += 1
             reserve(f"片段 {identity}：{problem}")
             request = single
             locked = None
@@ -1354,6 +2214,10 @@ def translate_formula_segments(translate_input, translator):
             else:
                 if diff:
                     single[1]['content'] = json.dumps(dict(fragment=source, context=translate_input.unicode[:6000], numeric_check=diff),ensure_ascii=False)
+                elif attempts > 1:
+                    # 带上被拒原因，避免把刚失败的提示词原样重发。
+                    single[1]['content'] = json.dumps(dict(fragment=source, context=translate_input.unicode[:6000],
+                        check=problem, attempt=attempts),ensure_ascii=False)
                 context_repair_tried = True
             text = _repair_request(translator, request, budget=budget, part=f"公式间文字补译 · 片段 {identity}")
             returned_text = text
@@ -1499,6 +2363,20 @@ class ScientificLayout:
                 if paragraph.layout_label != "reference":
                     protect_math(paragraph, fonts)
             attach_formula_rules(page)
+            # 上一步会按位置重新合并公式，边界整理必须放在它之后。
+            words = page_words(page)
+            for paragraph in page.pdf_paragraph:
+                if paragraph.layout_label != "reference":
+                    release_blank_formulas(paragraph)
+                    reattach_hats(paragraph)
+                    attach_script_bases(paragraph)
+                    join_function_calls(paragraph)
+                    # 先合并再归还：“Pool(h₀, …)”的左括号属于公式，不能先拆走。
+                    join_bracketed_runs(paragraph)
+                    if release_edge_brackets(paragraph, words):
+                        # “∼ a single”拆出冠词后，剩下的约等号才看得出是修饰单词。
+                        release_blank_formulas(paragraph)
+                    anchor_lone_scripts(paragraph)
         if pending:
             def translate(item):
                 ref, parts, page_number, number = item

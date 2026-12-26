@@ -415,6 +415,10 @@ class BabelDOCFontPolicy:
                     return old_map(mapper, original_font, char_unicode)
                 bold = getattr(original_font, "bold", getattr(original_font, "is_bold", False))
                 italic = getattr(original_font, "italic", getattr(original_font, "is_italic", False))
+                # APS 内嵌字体不写粗斜体标志，只在名字末尾标 .B、.I、.BI。
+                style = re.search(r'\+?Adv[A-Z]{1,3}[0-9a-f]{8}\.(BI|B|I)\b', getattr(original_font, "name", None) or "")
+                if style:
+                    bold, italic = bold or "B" in style[1], italic or "I" in style[1]
                 return resolver.resolve(char_unicode, bold=bool(bold), italic=bool(italic))
 
             def render(unit, draw_op, context):

@@ -91,13 +91,94 @@ _GREEK={
 }
 
 
+# APS 期刊的数学字体把括号、等号、逗号、斜杠画在别的字符位置上：ð 画的是“(”，
+# 斜体的“;”画的是逗号。按实际轮廓认定，不按字形名或字体名推断。
+_APS_MATH = {
+    '6a57c4966188f4b99005c9ac50f8b2e323b5246e60ac26df88165339d2f5a2f3': ('eth', 0x0028),  # (
+    '42412fd504944455c49cb6069544ae3c7de998a3f5ecce2c64592660da201a45': ('Thorn', 0x0029),  # )
+    '168067ed8012f9282c122d99244415b4c76a55b6275642e0d8a1f17dca7d0a1f': ('onehalf', 0x005B),  # [
+    '6244b2d90a2e420c1f89c280561e79bcbbd44d8ea62f834f8fba81f452a08455': ('C138', 0x005D),  # ]
+    '27842a07c3942d1a6dea78bb86b631f46bea8891c9176f346ef123f70920e420': ('f', 0x007B),  # {
+    '64ddcd79be4985dab2a007f9a965d24c8396b5695be0cf19d6d9b2d7dbfdfd2a': ('g', 0x007D),  # }
+    'ec11e2991ddb23c473dce11bde07a4109fae25957170f9e5bf217fbc3dcd3708': ('k', 0x2225),  # ∥
+    '12a0dcdcc6b95615a4479200f021cc840b986cee1d7186f669d5b64d9fb3f2ec': ('onequarter', 0x003D),  # =
+    '0ca7778c5956a08f5d9fe03e150a6f69e20d714f876dd09ad8b58ed8548aedce': ('thorn', 0x002B),  # +
+    '5c24c11c5915d3aa2ee35890f86f6d47fef91e32b1029abd8a2aa489ac1867de': ('zero', 0x2032),  # ′
+    'd07b067c8e3cc714b971a6262ffc354a1bcdfa751493cd9667373004403ec871': ('semicolon', 0x002C),  # ,
+    'd5eae5f8602ff0630607d9c3f4330718efe7f9b73c24fddbeaa3cd04585efaf6': ('colon', 0x002E),  # .
+    'e1aa7c58a9a097d2b52dcdbd7748df8860030c662207b89971190d5824352157': ('equal', 0x002F),  # /
+}
+
+
+def _aps_cmap(doc, x):
+    """轮廓核对无误的 APS 数学字体返回完整的 ToUnicode，否则返回 None。"""
+    from fontTools.agl import toUnicode
+    from fontTools.cffLib import CFFFontSet
+    from fontTools.pens.recordingPen import RecordingPen
+    (et, enc), (ct, ref) = (doc.xref_get_key(x, key) for key in ('Encoding', 'ToUnicode'))
+    first, last = (doc.xref_get_key(x, key) for key in ('FirstChar', 'LastChar'))
+    if first[0] != 'int' or last[0] != 'int' or ct not in ('null', 'xref'):
+        return None
+    names, pairs = {}, {}
+    if et == 'xref':
+        code = None
+        for token in re.findall(r'/[^/\s\[\]]+|\d+', doc.xref_get_key(int(enc.split()[0]), 'Differences')[1]):
+            if token.isdigit():
+                code = int(token)
+            elif code is not None:
+                names[code] = token[1:]
+                code += 1
+    elif (et, enc) == ('name', '/WinAnsiEncoding') and ct == 'null':
+        # 原本没有映射的字体不能只补几个字符，要把整套编码写全。
+        for code in range(int(first[1]), int(last[1])+1):
+            value = bytes([code]).decode('cp1252', 'ignore')
+            if value:
+                pairs[code] = ord(value)
+        names = {58: 'colon', 59: 'semicolon', 61: 'equal'}
+    if ct == 'xref':
+        cmap = doc.xref_stream(int(ref.split()[0]))
+        if not cmap or b'[' in cmap or b'usecmap' in cmap:
+            return None
+        for section, fields in ((b'bfchar', 2), (b'bfrange', 3)):
+            for block in re.findall(b'begin'+section+b'(.*?)end'+section, cmap, re.S):
+                values = [int(v, 16) for v in re.findall(rb'<([0-9a-fA-F]+)>', block)]
+                for row in zip(*(iter(values),)*fields):
+                    low, high, value = (row[0], *row) if fields == 2 else row
+                    pairs.update((code, value+code-low) for code in range(low, high+1))
+    c = CFFFontSet()
+    c.decompile(io.BytesIO(doc.extract_font(x)[-1]), None)
+    glyphs, found = c[c.fontNames[0]].CharStrings, False
+    for code, name in names.items():
+        if name not in glyphs:
+            continue
+        pen = RecordingPen()
+        glyphs[name].draw(pen)
+        item = _APS_MATH.get(hashlib.sha256(repr(pen.value).encode()).hexdigest())
+        if item and item[0] == name:
+            pairs[code], found = item[1], True
+        elif ct == 'null' and code not in pairs and len(value := toUnicode(name)) == 1:
+            pairs[code] = ord(value)
+    if not found or max(pairs) > 255 or max(pairs.values()) > 0xFFFF:
+        return None
+    items = [f'<{code:02x}> <{value:04x}>' for code, value in sorted(pairs.items())]
+    body = ' '.join(f'{len(part)} beginbfchar {" ".join(part)} endbfchar'
+                    for part in (items[i:i+100] for i in range(0, len(items), 100)))
+    return ('/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo '
+            '<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /VerifiedApsMath def '
+            f'/CMapType 2 def 1 begincodespacerange <00> <ff> endcodespacerange {body} '
+            'endcmap CMapName currentdict /CMap defineresource pop end end').encode()
+
+
 def operator_maps(doc):
     """Return private ToUnicode replacements, never edits to shared font streams."""
     from fontTools.cffLib import CFFFontSet
     from fontTools.pens.recordingPen import RecordingPen
     out={}
-    for x,ext,kind,*_ in {f for page in doc for f in page.get_fonts()}:
+    for x,ext,kind,base,*_ in {f for page in doc for f in page.get_fonts()}:
         if ext!='cff' or kind!='Type1':continue
+        if '+Adv' in base and (data:=_aps_cmap(doc,x)):
+            out[x]=data
+            continue
         typ,ref=doc.xref_get_key(x,'ToUnicode'); et,enc=doc.xref_get_key(x,'Encoding')
         if et=='xref':
             diff=doc.xref_get_key(int(enc.split()[0]),'Differences')[1]

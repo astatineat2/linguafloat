@@ -56,3 +56,18 @@ def test_source_margin_continuation_is_not_a_stacked_formula(role,graphic,offset
     if change:
         assert v.formular.box.x2-v.formular.box.x<20 and v.formular.pdf_character[-1].box.y==32
         assert f.pdf_character[-1].box.x==4 and [c.char_unicode for c in v.formular.pdf_character]==list('A=xy')
+
+
+@pytest.mark.parametrize('text,wanted', [(',y', [',', 'y']), ('x,y', ['x', ',', 'y']), (',2', [',2'])])
+def test_公式开头的逗号不丢失(text, wanted):
+    glyphs = []
+    for i, c in enumerate(text):
+        box = Box(i*5, 10, i*5+4, 15)
+        glyphs.append(PdfCharacter(char_unicode=c, box=box, visual_bbox=NS(box=box)))
+    para = NS(pdf_paragraph_composition=[Part(pdf_formula=PdfFormula(line_id=0, box=Box(0, 10, 20, 15), pdf_character=glyphs))])
+    engine = object.__new__(StylesAndFormulas)
+    engine.update_formula_data = lambda f: None
+    with formula_boundaries():
+        engine.process_comma_formulas(NS(pdf_paragraph=[para]))
+    parts = [(p.pdf_line or p.pdf_formula).pdf_character for p in para.pdf_paragraph_composition]
+    assert [''.join(c.char_unicode for c in cs) for cs in parts] == wanted

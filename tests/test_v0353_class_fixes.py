@@ -186,7 +186,7 @@ def test_b3_translate_formula_segments_locks_styled_decimal_continuations():
         unicode="Seki deduced {v0}.<style id='18'>113 </style>for Au at 295 K.",
         placeholders=[ph0],
     )
-    out = translate_formula_segments(ti, StubTranslator({"Seki deduced": "Seki 推导出", "for Au at 295 K.": "在 295 K 下对 Au 而言。"}))
+    out = translate_formula_segments(ti, StubTranslator({"Seki deduced": "Seki 推导出", "for Au at 295 K.": "在 295 K 下对 Au 而言。"}), whole_sentences=False)
     assert "{v0}.<style id='18'>113 </style>" in out
     assert "在 295 K 下对 Au 而言。" in out
 
@@ -196,7 +196,7 @@ def test_b3_translate_formula_segments_locks_styled_decimal_continuations():
         unicode="The value is <style id='12'>2</style>.{v1} in Pt.",
         placeholders=[ph1],
     )
-    out2 = translate_formula_segments(ti2, StubTranslator({"The value is": "该数值为", "in Pt.": "在 Pt 中。"}))
+    out2 = translate_formula_segments(ti2, StubTranslator({"The value is": "该数值为", "in Pt.": "在 Pt 中。"}), whole_sentences=False)
     assert "<style id='12'>2</style>.{v1}" in out2
 
     # P1-1 regression controls: open <style> tags split & re-merged without breaking validate_styles,
@@ -206,7 +206,8 @@ def test_b3_translate_formula_segments_locks_styled_decimal_continuations():
     # (a) Open style wrapping prose + trailing decimal
     ti_a = SimpleNamespace(unicode="<style id='1'>Value is 8.</style>{v1} in Pt.", placeholders=[ph1])
     out_a = translate_formula_segments(
-        ti_a, StubTranslator({"<style id='1'>Value is </style>": "<style id='1'>该值为 </style>", "in Pt.": "在 Pt 中。"})
+        ti_a, StubTranslator({"<style id='1'>Value is </style>": "<style id='1'>该值为 </style>", "in Pt.": "在 Pt 中。"}),
+        whole_sentences=False,
     )
     assert out_a == "<style id='1'>该值为 8.</style>{v1}在 Pt 中。" or "8.</style>{v1}" in out_a
     assert validate_styles(ti_a, out_a)
@@ -214,7 +215,8 @@ def test_b3_translate_formula_segments_locks_styled_decimal_continuations():
     # (b) Open style wrapping leading decimal + prose
     ti_b = SimpleNamespace(unicode="Seki deduced {v0}<style id='1'>.113 for Au</style>.", placeholders=[ph0])
     out_b = translate_formula_segments(
-        ti_b, StubTranslator({"Seki deduced": "Seki 推导出", "<style id='1'>for Au</style>.": "<style id='1'>对 Au</style>。"})
+        ti_b, StubTranslator({"Seki deduced": "Seki 推导出", "<style id='1'>for Au</style>.": "<style id='1'>对 Au</style>。"}),
+        whole_sentences=False,
     )
     assert "<style id='1'>.113 对 Au</style>" in out_b
     assert validate_styles(ti_b, out_b)

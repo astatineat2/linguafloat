@@ -17,6 +17,8 @@ _CITATION_LEADIN = re.compile(
 )
 
 
+# 页码可带刊号、文章号或总页数：246601-4、L041402-4、Page 4 of 18。
+FOLIO = re.compile(r'(?:page\s*|[A-Z]{1,2}(?=\d))?\d+(?:[-–]\d+)?(?:\s+of\s+\d+)?', re.I)
 DOI = re.compile(r"\b(?:doi\s*:\s*|(?:dx\.)?doi\.org/)?10\.\d{4,9}/[^\s<>]+", re.I)
 _NAME_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
 _SURNAME = rf"{_NAME_WORD}(?:\s+{_NAME_WORD}){{0,3}}?"
@@ -206,7 +208,7 @@ def _bibliographic_publication(text):
     """A dated publication suffix, independent of a possibly wrapped author."""
     year = re.search(r"\((?:18|19|20)\d{2}[a-z]?\)", text)
     publication = re.search(r"\b(?:arXiv|Journal|Proceedings)\b"
-                             r"|\b[^\W\d_][\w. -]*,?\s+\d{1,4}"
+                             r"|\b[^\W\d_][\w. -]*(?:\s*\([A-Z][A-Za-z. ]{1,23}\))?,?\s+\d{1,4}"
                              r"(?:\s*\(\d{1,4}(?:[-\u2013]\d{1,4})?\))?,\s*[A-Za-z]*\d", text, re.I)
     # ACS and similar styles put a bare year before volume and pages/article ID.
     # A bare year or a URL alone must not turn an instruction into a citation.
@@ -237,6 +239,10 @@ def _bibliographic_publication(text):
         rf"\s*[.,;]?{_ONLINE_SUFFIX}\s*$", text)
     dated_publisher = re.search(
         rf"\b(?:University Press|Academic Press|Springer|Elsevier|(?:John )?Wiley(?:\s*&\s*Sons)?),\s+{_YEAR}\b", text)
+    # 物理类书目把出版社、地点和年份一起放进句末括号：(CRC Press, Boca Raton, FL, 2019)。
+    bracketed_publisher = re.search(
+        rf"\([^()]*\b(?:Press|Springer|Wiley|Elsevier|World Scientific|North[- ]Holland|McGraw[- ]Hill"
+        rf"|Benjamin|Addison[- ]Wesley|Pergamon|Dover|Publish(?:ers?|ing))\b[^()]*,\s*{_YEAR}\)\s*[.,;]?", text)
     issue_without_pages = year and re.search(
         r"\b[A-Z][A-Za-z. &'\-]+,?\s+\d{1,4}\(\d{1,4}\)\.\s*$", text)
     # APS / Reviews of Modern Physics author-year style: ", 2011, Phys. Rev. Lett. 107, 096601."
@@ -249,7 +255,7 @@ def _bibliographic_publication(text):
         r"\b(?:18|19|20)\d{2};\s*\d{1,4}(?:\s*\([^)]{1,20}\))?\s*:\s*[A-Za-z]?\d+", text)
     return bool(DOI.search(text) or arxiv_id or vancouver_publication or (year and publication) or dated_publication or issue_without_pages
                 or ieee_publication or volume_year_pages or issue_year or dated_source or dated_publisher
-                or aps_dated_publication)
+                or aps_dated_publication or bracketed_publisher)
 
 
 def _typed_publication(text):
@@ -577,7 +583,50 @@ def _numbered_body_after_citations(rows):
     return None
 
 
-def _untitled_numbered_candidate(lines, page):
+def _reading_order(rows):
+    """按视觉行排序：同一行里粗体卷号的字框略高，不能因此排到行首之前。"""
+    bands = []
+    for row in sorted(rows, key=lambda r: (r["box"][1] + r["box"][3]) / 2):
+        middle = (row["box"][1] + row["box"][3]) / 2
+        if bands and middle - bands[-1][0] <= max(row.get("size") or 0, 6) * .4:
+            bands[-1][1].append(row)
+        else:
+            bands.append((middle, [row]))
+    return [row for _, band in bands for row in sorted(band, key=lambda r: r["box"][0])]
+
+
+def _citation_share(anchors, rows, bottom):
+    """返回编号条目中能独立确认为文献的条目。"""
+    confirmed = []
+    for pos, anchor in enumerate(anchors):
+        end = anchors[pos + 1]["box"][1] if pos + 1 < len(anchors) else bottom
+        rest = _reading_order([r for r in rows if r is not anchor
+                               and anchor["box"][1] - 3 <= r["box"][1] < end - 1
+                               and r["box"][0] >= anchor["box"][0] - 3])
+        text = LABEL.sub("", anchor["text"], count=1) + " " + " ".join(r["text"] for r in rest)
+        if _bibliographic_entry(text):
+            confirmed.append(anchor)
+    return confirmed
+
+
+def _continued_on_next_page(following, expected):
+    """下一页左栏（或通栏）从 expected 起连续编号，且多数条目确为文献。"""
+    if following is None:
+        return False
+    lines, page = following()
+    if not lines:
+        return False
+    split = _reference_column_split(lines, page)
+    rows = [r for r in lines if split is None or r["box"][0] < split]
+    anchors = sorted([r for r in rows if NUMBER.match(r["text"]) and _reference_number(r) is not None],
+                     key=lambda r: r["box"][1])
+    if (len(anchors) < 4 or [_reference_number(r) for r in anchors]
+            != list(range(expected, expected + len(anchors)))):
+        return False
+    return len(_citation_share(anchors, rows, page.rect.height * .94)) >= max(3, len(anchors) * .6)
+
+
+def _untitled_numbered_candidate(lines, page, following=None):
     """Require a continuous bibliography in column reading order, not y order.
 
     Unlike the raised-label fallback, this uses four complete citations per
@@ -638,24 +687,25 @@ def _untitled_numbered_candidate(lines, page):
                             by_digits[d] = x
                     return True
 
-                if (len(anchors) < 4 or [_reference_number(r) for r in anchors]
+                if (not anchors or [_reference_number(r) for r in anchors]
                         != list(range(expected, expected + len(anchors)))
                         or not _anchors_aligned(anchors)):
                     break
-                confirmed = []
-                for pos, anchor in enumerate(anchors[:4]):
-                    bottom = (anchors[pos + 1]["box"][1] if pos + 1 < len(anchors) else
-                              end if end is not None else page.rect.height * .94)
-                    continuation = sorted([r for r in current if r is not anchor
-                                           and anchor["box"][1] - 1 <= r["box"][1] < bottom - 1
-                                           and r["box"][0] >= anchor["box"][0] - 3],
-                                          key=lambda r: (r["box"][1], r["box"][0]))
-                    text = LABEL.sub("", anchor["text"], count=1) + " " + " ".join(r["text"] for r in continuation)
-                    if not _bibliographic_entry(text):
-                        break
-                    confirmed.append(anchor)
-                if len(confirmed) != 4:
+                # 期刊短文常在页底只露出一到三条文献，其余在下一页。此时要求本页每条
+                # 都是文献，且下一页紧接着编号并同样以文献为主。
+                if len(anchors) < 4:
+                    if (offset == len(columns) - index - 1 and end is None and not groups
+                            and len(_citation_share(anchors, current, page.rect.height * .94)) == len(anchors)
+                            and _continued_on_next_page(following, expected + len(anchors))):
+                        return dict(groups=[anchors], split=split, first_column=index, continued=True)
                     break
+                bottom = end if end is not None else page.rect.height * .94
+                confirmed = _citation_share(anchors, current, bottom)
+                # 前四条全部确认，或整栏绝大多数确认；个别学位论文、附注不否定整栏。
+                if (any(r not in confirmed for r in anchors[:4])
+                        and (len(anchors) < 8 or len(confirmed) < len(anchors) * .75)):
+                    break
+                confirmed = anchors[:4]
                 groups.append(confirmed)
                 expected += len(anchors)
                 if end is not None:
@@ -671,6 +721,8 @@ def _untitled_numbered_boundary(page, number, candidate, prediction):
     regions = [(prediction.names[int(b.cls)], float(b.conf), fitz.Rect([float(v)/2 for v in b.xyxy]))
                for b in prediction.boxes]
     split = candidate["split"]
+    # 已由下一页的连续文献佐证时，版面模型对页底小块的置信度可以低一些。
+    floor = .4 if candidate.get("continued") else None
     boxes = []
     for index, entries in enumerate(candidate["groups"], candidate["first_column"]):
         first = fitz.Rect(entries[0]["box"])
@@ -678,13 +730,13 @@ def _untitled_numbered_boundary(page, number, candidate, prediction):
         centers = [(fitz.Rect(r["box"]).tl + fitz.Rect(r["box"]).br) / 2 for r in entries]
         # DocLayout-YOLO frequently tags small-font bibliography columns as 'abandon'.
         # Keep rejecting figures, tables, isolated formulas, and short running headers/footers.
-        if any((name in {"figure", "table", "isolate_formula"} or (name == "abandon" and box.height < 100))
+        if any((name in {"figure", "table", "isolate_formula"} or (name == "abandon" and box.height < 100 and floor is None))
                and confidence >= .6
                and any(box.contains(center) for center in centers) for name, confidence, box in regions):
             return None
         plain = [box for name, confidence, box in regions
-                 if ((name == "plain text" and confidence >= .8)
-                     or (name == "abandon" and confidence >= .6 and box.height >= 100))
+                 if ((name == "plain text" and confidence >= (floor or .8))
+                     or (name == "abandon" and confidence >= (floor or .6) and (floor or box.height >= 100)))
                  and box.x0 >= x0 - 3 and box.x1 <= x1 + 3
                  and (split is not None or box.width >= page.rect.width * .5)]
         is_first_col = index == candidate["first_column"]
@@ -709,7 +761,7 @@ def _untitled_numbered_boundary(page, number, candidate, prediction):
     return dict(page=number, y=boxes[0][1], title="参考文献（无标题）", scanned=False,
                 column=("full" if split is None else "both" if len(boxes) == 2 else
                         "right" if candidate['first_column'] else "left"),
-                boxes=boxes, evidence="untitled-numbered-citations", confirmed_entries=4 * len(boxes))
+                boxes=boxes, evidence="untitled-numbered-citations", confirmed_entries=sum(len(g) for g in candidate["groups"]))
 
 
 def _untitled_candidate(lines, number, page_count, page):
@@ -928,7 +980,7 @@ def filter_layout_paragraphs(page, boundary, retain=None):
                 is_folio_line = (
                     box.y2 - box.y <= 14
                     and (box.y2 <= 68 or box.y >= height - 68)
-                    and bool(re.fullmatch(r'(?:page\s*)?\d+(?:[-–]\d+)?(?:\s+of\s+\d+)?', (paragraph.unicode or '').strip(), re.I))
+                    and bool(FOLIO.fullmatch((paragraph.unicode or '').strip()))
                 )
                 if is_folio_line or (is_margin_line and any(box.x < a[2] and box.x2 > a[0] and box.y < a[3] and box.y2 > a[1] for a in pub_pdf)):
                     continue
@@ -966,8 +1018,12 @@ def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
             # A running page number is one logical item, not separate clipped
             # digits on either side of the column gutter.
             box = fitz.Rect(line["bbox"])
-            if text.isdigit() and (box.y1 <= source.rect.height * .06 or box.y0 >= source.rect.height * .94):
+            printed = "".join(c["c"] for span in line["spans"] for c in span["chars"]).strip()
+            if (FOLIO.fullmatch(printed)
+                    and (box.y1 <= max(68, source.rect.height * .06) or box.y0 >= source.rect.height - max(68, source.rect.height * .06))):
                 glyphs.append(box)
+            elif abs(line["dir"][1]) > .9 and (box.x0 >= source.rect.width*.9 or box.x1 <= source.rect.width*.1):
+                glyphs.append(box)  # 页边竖排的下载水印整行保留，不留半截
             else:
                 glyphs.extend(fitz.Rect(c["bbox"]) for c in chars)
 
@@ -1046,7 +1102,8 @@ def retain_pdf_tail(target, source, boundary, *, offset=(0, 0)):
             target.delete_link(item)
     for item in source.get_links():
         box = fitz.Rect(item['from'])
-        if any(a.contains(box) for a in areas) and (uri := external_web_uri(source, item)):
+        # 与上面的删除用同一判据，压在分界线上的链接不会只删不补。
+        if any(a.contains((box.tl+box.br)*.5) for a in areas) and (uri := external_web_uri(source, item)):
             target.insert_link(dict(kind=fitz.LINK_URI, uri=uri, **{'from': box+shift}))
 
 
@@ -1455,7 +1512,15 @@ def _pdf_start_from(source, control, emit, *, start_page=0, after_end=None, head
             middle = (_reference_column_split(lines, page) if not scanned else None) or (page.rect.width / 2)
             candidate_rows = [r for r in lines if not (r['box'][0] < middle < r['box'][2]
                               and _is_repeated_margin_line(source, number, r))]
-            candidate = _untitled_numbered_candidate(candidate_rows, page)
+
+            def following():
+                if number + 1 >= len(source) or not _unrotated_reference_frame(source[number + 1]):
+                    return [], None
+                rows = _digital_lines(source[number + 1])
+                return [r for r in rows if r["horizontal"]
+                        and not _is_repeated_margin_line(source, number + 1, r)], source[number + 1]
+
+            candidate = _untitled_numbered_candidate(candidate_rows, page, following)
             if candidate:
                 boundary = _untitled_numbered_boundary(page, number, candidate, predict(page, number))
                 if boundary:

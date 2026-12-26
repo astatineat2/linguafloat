@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import re
+import unicodedata
 from collections import Counter
 
 
@@ -822,6 +823,58 @@ def _rebuild_paragraph_unicode(paragraph):
     return get_char_unicode_string(chars)
 
 
+def restore_lost_brackets(page, protected_areas=()):
+    """把被旁边“公式编号”区域抢走的右括号放回正文行，如“Eqs. (3.9) and (3.10|) cor-”。
+
+    留在页面上的括号会原样画出，压住译文。只认：紧贴正文同字体字符，且该行正好缺这个右括号。
+    """
+    from babeldoc.format.pdf.document_il import Box
+    from linguafloat.document_scientific import composition_chars
+    crop = getattr(page, "cropbox", None) or getattr(page, "mediabox", None)
+    height = crop.box.y2-crop.box.y if crop and crop.box else 0
+    areas = [Box(*protected_pdf_box(a, height)) for a in protected_areas]
+    changes = []
+    for orphan in list(getattr(page, "pdf_character", None) or ()):
+        opening = {")": "(", "]": "["}.get(orphan.char_unicode or "")
+        if not opening or not orphan.box or not orphan.pdf_style or orphan.vertical or any(owns(a, orphan) for a in areas):
+            continue
+        size = orphan.pdf_style.font_size or 9
+        homes = []
+        for paragraph in page.pdf_paragraph:
+            if paragraph.vertical or not paragraph.box or paragraph.layout_label not in {
+                    "plain text", "title", "figure_caption", "table_caption"}:
+                continue
+            line = sorted(((c, run, part) for part in paragraph.pdf_paragraph_composition
+                           for run in (part.pdf_line, part.pdf_same_style_characters) if run
+                           for c in run.pdf_character if c.box and c.pdf_style and (c.char_unicode or "").strip()
+                           and abs(c.box.y+c.box.y2-orphan.box.y-orphan.box.y2) <= size*.7),
+                          key=lambda item: item[0].box.x)
+            before = [item for item in line if item[0].box.x < orphan.box.x]
+            if not before:
+                continue
+            last, run, _ = before[-1]
+            text = "".join(c.char_unicode for c, _, _ in before)
+            whole = "".join(c.char_unicode for c, _, _ in line)
+            if (last.xobj_id == orphan.xobj_id and last.pdf_style.font_id == orphan.pdf_style.font_id
+                    and abs((last.pdf_style.font_size or 0)-size) <= .25
+                    and -size*.25 <= orphan.box.x-last.box.x2 <= size*.2
+                    and text.count(opening) == text.count(orphan.char_unicode)+1
+                    and whole.count(opening) == whole.count(orphan.char_unicode)+1):
+                homes.append((paragraph, run, last))
+        if len(homes) != 1:
+            continue
+        paragraph, run, last = homes[0]
+        chars = list(run.pdf_character)
+        at = next(i for i, c in enumerate(chars) if c is last)+1
+        run.pdf_character = chars[:at]+[orphan]+chars[at:]
+        run.box = union([run.box, orphan.box]) if run.box else orphan.box
+        paragraph.box = union([paragraph.box, orphan.box])
+        paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
+        page.pdf_character[:] = [c for c in page.pdf_character if c is not orphan]
+        changes.append(dict(kind="lost_bracket", text=orphan.char_unicode))
+    return changes
+
+
 def repair_edge_clipped_words(page, protected_areas=()):
     """Absorb same-baseline orphan edge letters (from pdf_character or tiny fallback_line siblings)
     sliced off by tight DocLayout boxes (e.g. In|stitute, Sc|hool, an|d, Kingdo|m)."""
@@ -1023,6 +1076,8 @@ _DIACRITIC_COMBINE = {
                "c": "ć", "n": "ń", "s": "ś", "z": "ź",
                "A": "Á", "E": "É", "I": "Í", "O": "Ó", "U": "Ú", "Y": "Ý", "C": "Ć"},
     "\u00b8": {"c": "ç", "C": "Ç", "s": "ş", "S": "Ş"},
+    "\u02c7": {"c": "č", "e": "ě", "n": "ň", "r": "ř", "s": "š", "z": "ž",
+               "C": "Č", "E": "Ě", "N": "Ň", "R": "Ř", "S": "Š", "Z": "Ž"},
 }
 
 
@@ -1078,17 +1133,191 @@ def normalize_spacing_diacritics(page):
     return count
 
 
-def shift_unit(unit, dy):
+def compose_spacing_diacritics(text):
+    """原稿逐字提取的“Cr´epieux”合成“Crépieux”；单独的重音符号不动。"""
+    return re.sub(r"(?<![\d\s])([%s])(\w)" % "".join(_DIACRITIC_COMBINE),
+                  lambda m: _DIACRITIC_COMBINE[m[1]].get(m[2], m[0]), text)
+
+
+def _prose_glyphs(paragraph):
+    """段落的可见原稿字符；竖排或缺少位置信息的段落返回空表。"""
+    from linguafloat.document_scientific import composition_chars
+    parts = paragraph.pdf_paragraph_composition
+    if paragraph.vertical or not paragraph.box or not parts:
+        return []
+    chars = [c for part in parts for c in composition_chars(part) if (c.char_unicode or "").strip()]
+    return chars if all(c.box and c.pdf_style for c in chars) else []
+
+
+def _same_type(a, b):
+    return (a.xobj_id == b.xobj_id and a.pdf_style.font_id == b.pdf_style.font_id
+            and abs((a.pdf_style.font_size or 0) - (b.pdf_style.font_size or 0)) <= .25)
+
+
+def join_clipped_line_heads(page):
+    """版面框切在词中时，把行首的残段并回同一行，如“ICN2 - Insti|tut Catala”。"""
+    changes = []
+    for head in [p for p in page.pdf_paragraph if p.layout_label == "fallback_line"]:
+        left = _prose_glyphs(head)
+        if len(left) < 4 or any(part.pdf_formula for part in head.pdf_paragraph_composition):
+            continue
+        last, size = left[-1], left[-1].pdf_style.font_size or 9
+        if not last.char_unicode.isalpha() or any(abs(c.box.y - last.box.y) > size * .5 for c in left):
+            continue
+        hits = []
+        for body in page.pdf_paragraph:
+            right = _prose_glyphs(body) if body is not head and body.layout_label in ("plain text", "title") else []
+            if (right and right[0].char_unicode.isalpha() and _same_type(last, right[0])
+                    and abs(right[0].box.y - last.box.y) < size * .35
+                    and -size * .25 <= right[0].box.x - last.box.x2 <= size * .2):
+                hits.append(body)
+        if len(hits) != 1:
+            continue
+        body = hits[0]
+        body.pdf_paragraph_composition = [*head.pdf_paragraph_composition, *body.pdf_paragraph_composition]
+        body.box = union([head.box, body.box])
+        body.unicode = _rebuild_paragraph_unicode(body)
+        page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if p is not head]
+        changes.append(dict(kind="clipped_line_head", text="".join(c.char_unicode for c in left)[:40]))
+    return changes
+
+
+def join_hyphenated_paragraphs(page):
+    """单词被断在两个段落之间时接回来；同一栏里误拆的段落整段并回，换栏的只接单词。"""
+    from linguafloat.document_scientific import composition_chars, page_words
+    changes, known = [], page_words(page)
+    for left in list(page.pdf_paragraph):
+        if left.layout_label != "plain text" or not any(left is p for p in page.pdf_paragraph):
+            continue
+        a = _prose_glyphs(left)
+        if len(a) < 40 or a[-1].char_unicode not in "-\xad\u2010" or not left.pdf_style:
+            continue
+        tail = re.search(r"[A-Za-z]{2,}$", "".join(c.char_unicode for c in a[:-1] if len(c.char_unicode) == 1))
+        size = a[-1].pdf_style.font_size or 9
+        if not tail or not _same_type(a[-1], a[-2]):
+            continue
+        below, across = [], []
+        for right in page.pdf_paragraph:
+            if right is left or right.layout_label != "plain text":
+                continue
+            b = _prose_glyphs(right)
+            if not b or not b[0].char_unicode.islower() or not _same_type(a[-1], b[0]):
+                continue
+            if (abs(right.box.x - left.box.x) < size * 1.5 and 0 < a[-1].box.y - b[0].box.y < size * 2):
+                below.append((right, b))
+            elif right.box.x >= left.box.x2 - 1:
+                across.append((right, b))
+        # 换栏时只认右栏最靠上的那一段。
+        found = below or [r for r in across if r[0].box.y2 >= max(q[0].box.y2 for q in across) - .1]
+        if len(found) != 1:
+            continue
+        right, b = found[0]
+        moved = []
+        for c in b:
+            if (not re.fullmatch(r"[A-Za-z\ufb00-\ufb04]+", c.char_unicode) or not _same_type(c, b[0])
+                    or abs(c.box.y - b[0].box.y) > size * .35 or moved and c.box.x - moved[-1].box.x2 > size * .15):
+                break
+            moved.append(c)
+        word = tail[0] + unicodedata.normalize("NFKC", "".join(c.char_unicode for c in moved))
+        part = left.pdf_paragraph_composition[-1]
+        run = part.pdf_line or part.pdf_same_style_characters
+        # 本页别处出现过完整的词才能确定连字符是断词用的；换栏时没有把握就不动。
+        whole = word.lower() in known
+        if not moved or not run or not any(c is a[-1] for c in run.pdf_character) or not (whole or below):
+            continue
+        ids, x = {id(c) for c in moved}, a[-1].box.x if whole else a[-1].box.x2
+        kept = [c for c in run.pdf_character if not (whole and c is a[-1])]
+        while kept and not (kept[-1].char_unicode or "").strip():
+            kept.pop()
+        for c in moved:
+            c = copy.copy(c)
+            width = c.box.x2 - c.box.x
+            c.box = copy.copy(c.box)
+            c.box.x, c.box.x2, c.box.y, c.box.y2 = x, x + width, a[-2].box.y, a[-2].box.y + c.box.y2 - c.box.y
+            c.visual_bbox = None
+            x += width
+            kept.append(c)
+        run.pdf_character = kept
+        rest = []
+        for piece in right.pdf_paragraph_composition:
+            source = piece.pdf_line or piece.pdf_formula or piece.pdf_same_style_characters
+            if source and any(id(c) in ids for c in source.pdf_character):
+                source.pdf_character = [c for c in source.pdf_character if id(c) not in ids]
+                while not below and source.pdf_character and not (source.pdf_character[0].char_unicode or "").strip():
+                    source.pdf_character.pop(0)
+            if composition_chars(piece):
+                rest.append(piece)
+        right.pdf_paragraph_composition = rest
+        if below:
+            left.pdf_paragraph_composition = [*left.pdf_paragraph_composition, *rest]
+            left.box = union([left.box, right.box])
+        if below or not rest:
+            page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if p is not right]
+        else:
+            right.unicode = _rebuild_paragraph_unicode(right)
+        left.unicode = _rebuild_paragraph_unicode(left)
+        changes.append(dict(kind="hyphenated_paragraphs", text=word, merged=bool(below)))
+    return changes
+
+
+def drop_false_spaces(page):
+    """删掉词中、数字中和化学式中的假空格，如 90 0 0 0、wi l l、Nb 2 Fe B 2。
+
+    有的 PDF 在相邻字形之间写入空格字符，前后两个字其实紧挨着。真正的词距不小于
+    字号的 0.12 倍，因此只删两侧都是字母或数字、间距不到 0.06 倍的空格。
+    """
+    count = 0
+    for paragraph in getattr(page, "pdf_paragraph", None) or ():
+        if paragraph.vertical:
+            continue
+        runs = []
+        for part in paragraph.pdf_paragraph_composition:
+            run = part.pdf_line or part.pdf_formula or part.pdf_same_style_characters
+            if run:
+                runs.append(run)
+        chars = [c for run in runs for c in run.pdf_character]
+        false = set()
+        for i, c in enumerate(chars[1:-1], 1):
+            if c.char_unicode != ' ':
+                continue
+            a, b = chars[i-1], chars[i+1]
+            if not (a.box and b.box and a.pdf_style and b.pdf_style and (a.char_unicode or '').isalnum()
+                    and (b.char_unicode or '').isalnum()) or a.xobj_id != b.xobj_id:
+                continue
+            size = max(a.pdf_style.font_size or 0, b.pdf_style.font_size or 0)
+            if size and -.1*size < b.box.x-a.box.x2 < .06*size and abs(a.box.y-b.box.y) < .5*size:
+                false.add(id(c))
+        if not false:
+            continue
+        parts = []
+        for part in paragraph.pdf_paragraph_composition:
+            run = part.pdf_line or part.pdf_formula or part.pdf_same_style_characters
+            if run and any(id(c) in false for c in run.pdf_character):
+                run.pdf_character = [c for c in run.pdf_character if id(c) not in false]
+                # 假空格常自成一段，删空后整段不要。
+                if not run.pdf_character and not (part.pdf_formula and (run.pdf_curve or run.pdf_form)):
+                    continue
+            parts.append(part)
+        paragraph.pdf_paragraph_composition = parts
+        count += len(false)
+        paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
+    return count
+
+
+def shift_unit(unit, dy, dx=0):
     """Translate a placed unit without applying its formula offset a second time."""
-    if not dy:
+    if not dy and not dx:
         return unit
     result = copy.copy(unit)
     def moved(box):
         b = copy.copy(box)
+        b.x += dx
+        b.x2 += dx
         b.y += dy
         b.y2 += dy
         return b
     if unit.unicode:
+        result.x += dx
         result.y += dy
     else:
         if unit.formular:
@@ -1099,6 +1328,7 @@ def shift_unit(unit, dy):
                 if drawing.box:
                     drawing.box = moved(drawing.box)
                 matrix = list(drawing.relocation_transform or [1, 0, 0, 1, 0, 0])
+                matrix[4] += dx
                 matrix[5] += dy
                 drawing.relocation_transform = matrix
         else:
@@ -1113,9 +1343,10 @@ def shift_unit(unit, dy):
     return result
 
 
-def space_formula_lines(units, box, size):
+def space_formula_lines(units, box, size, gap=None):
     """Keep actual formula extents inside the frame and clear adjacent lines."""
     lines = {}
+    gap = max(.7, size*.12) if gap is None else gap
     for unit in units:
         lines.setdefault(round(getattr(unit, "_lf_line_y", unit.box.y), 3), []).append(unit)
     result, ceiling = [], box.y2
@@ -1128,5 +1359,5 @@ def space_formula_lines(units, box, size):
         top, bottom = max(b.y2 for b in ink), min(b.y for b in ink)
         dy = min(0, ceiling-top)
         result.extend(shift_unit(u, dy) for u in line)
-        ceiling = bottom+dy-max(.7, size*.12)
+        ceiling = bottom+dy-gap
     return result, all(u.box.y >= box.y-.25 for u in result if not u.is_space)

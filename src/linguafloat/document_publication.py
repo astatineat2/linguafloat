@@ -213,11 +213,14 @@ def repair_author_identifiers(source,page,font_pair):
         return (color & 255) > ((color>>8)&255)*1.2 and (color & 255)>((color>>16)&255)*1.5
     links=[l for l in source.get_links() if l.get('kind')==f.LINK_URI and l.get('uri')]
     result=[];seen=set()
+    printed=re.sub(r'\s+','',source.get_text())
     for link in links:
         uri=link['uri']
         if not re.fullmatch(r'https://orcid\.org/\d{4}-\d{4}-\d{4}-[\dX]{4}',uri,re.I) or uri in seen:
             continue
         seen.add(uri)
+        if uri.rsplit('/',1)[1] not in printed:
+            continue  # 原稿只画了图标、没有印出编号，不能凭空添上网址
         source_boxes=[f.Rect(l['from']) for l in links if l.get('uri')==uri]
         lo=min(b.y0 for b in source_boxes);hi=max(b.y1 for b in source_boxes)
         ident=uri.removeprefix('https://')

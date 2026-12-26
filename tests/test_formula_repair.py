@@ -52,7 +52,8 @@ def test_persistent_bad_reply_stops_at_shared_budget(translator):
     translator.request = request
     with pytest.raises(DocumentError, match="公式标记"):
         translate_formula_segments(formula_input(), translator)
-    assert len(calls) == 21 and all(b is calls[0] for b in calls)
+    # 首次整组 1 次，加同一片段最多 4 次；不再把同样的请求发满 20 次。
+    assert len(calls) == 5 and all(b is calls[0] for b in calls)
     assert calls[0][0] == 2
 
 
@@ -84,7 +85,7 @@ def test_partial_store_never_certifies_a_paragraph_or_resends_good_sibling(trans
 
 
 def test_last_allowed_repair_can_succeed(translator):
-    replies = iter(['[{"id":0,"output":""},{"id":2,"output":"位于"}]'] + ['bad {v1}'] * 19 + ['由于'])
+    replies = iter(['[{"id":0,"output":""},{"id":2,"output":"位于"}]'] + ['bad {v1}'] * 3 + ['由于'])
     translator.request = lambda *args, **kwargs: next(replies)
     assert translate_formula_segments(formula_input(), translator) == '由于{v1}位于{v2}'
     assert next(replies, None) is None
@@ -325,7 +326,7 @@ def test_dense_inline_labels_translated_in_sentences_not_isolated_words(translat
         assert packet['sentences'][0]['slots']==['<k1>A2-</k1>', '<k2>B4-</k2>']
         return json.dumps([dict(id=0,output=['比较了由','或','连接的标识。']),dict(id=1,output=['','位置未变。'])])
     translator.job.target='zh-Hans';translator.request=request
-    assert translate_formula_segments(t,translator)=='比较了由{v1}或{v2}连接的标识。{v3}位置未变。'
+    assert translate_formula_segments(t,translator,whole_sentences=False)=='比较了由{v1}或{v2}连接的标识。{v3}位置未变。'
 
 
 @pytest.mark.parametrize('gaps', [ ['比较','和'], ['比较','或','在','新增 123'],
@@ -417,7 +418,7 @@ def test_sentence_stop_before_native_science_is_not_a_decimal(translator, source
         return json.dumps([dict(id=0, output=first), dict(id=2, output=last)])
 
     translator.request = request
-    assert translate_formula_segments(ti, translator) == first + token + last
+    assert translate_formula_segments(ti, translator, whole_sentences=False) == first + token + last
     assert len(calls) == 1
 
 
@@ -435,7 +436,7 @@ def test_unlisted_unit_does_not_leave_a_real_decimal_prefix_unprotected(translat
         return json.dumps([dict(id=0, output='压力为'), dict(id=2, output='，此值在实验期间保持不变。')])
 
     translator.request = request
-    assert translate_formula_segments(ti, translator) == '压力为54.' + token + '，此值在实验期间保持不变。'
+    assert translate_formula_segments(ti, translator, whole_sentences=False) == '压力为54.' + token + '，此值在实验期间保持不变。'
     assert not check_formula_tokens(ti, '压力为54。' + token)
     assert not check_formula_tokens(ti, '压力为45.' + token)
 
@@ -450,7 +451,7 @@ def test_reports_a_broken_decimal_link_separately_from_missing_formula_markers(t
     translator.request = lambda *args, **kwargs: json.dumps([
         dict(id=0, output="压力为<style id='2'>54。</style>"), dict(id=2, output='，实验期间保持不变。')])
     with pytest.raises(DocumentError, match='重组后跨公式的小数边界改变') as error:
-        translate_formula_segments(ti, translator)
+        translate_formula_segments(ti, translator, whole_sentences=False)
     assert diagnostic(error.value, '翻译/公式校验')['reason'].endswith('重组后跨公式的小数边界改变')
 
 

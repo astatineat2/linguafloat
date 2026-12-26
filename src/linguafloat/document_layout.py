@@ -50,9 +50,11 @@ def keep_decimal_units_together(units):
     for index, unit in enumerate(units):
         text = unit.try_get_unicode()
         formula = unit.formular
-        if (not text and formula and not formula.is_corner_mark
-                and not (formula.pdf_curve or formula.pdf_form)):
+        if not text and formula and not (formula.pdf_curve or formula.pdf_form):
             text = ''.join(c.char_unicode or '' for c in formula.pdf_character)
+            # 引文上标不是小数的一部分；但“α_SH = 0|.113”整式也可能带角标标记，要照常处理。
+            if formula.is_corner_mark and not re.search(r'[A-Za-zα-ωΑ-Ω]\s*[=<>≤≥≈∼~]\s*[-+\u2212]?\d+\s*$', text):
+                text = ''
         text = text or '\ufffc'
         chunks.append(text)
         owners.extend([index] * len(text))
@@ -65,6 +67,34 @@ def keep_decimal_units_together(units):
                 unit.can_break_line_cache = False
             comparison |= bool(match['comparison'])
     return comparison
+
+
+# 下标可以是整数、分数、小数或 x：Nb2FeB2、Co1/4TaSe2、Co0.28NbSe2、CoxNbSe2。
+_SUBSCRIPT = r'(?:\d+/\d+|\d+\.\d+|\d+|x)?'
+_CHEMICAL = re.compile(rf'(?<![A-Za-z0-9])(?=[A-Za-z0-9/.]*[A-Z][a-z]?\d)(?:[A-Z][a-z]?{_SUBSCRIPT}){{2,}}(?![A-Za-z0-9])')
+
+
+def keep_chemical_units_together(units):
+    """化学式一部分是文字、一部分是公式时，不在中间换行（如 Nb | 2FeB2、Co | 1/4TaSe2）。"""
+    from linguafloat.document_scientific import _ELEMENT
+    chunks, owners = [], []
+    for index, unit in enumerate(units):
+        text, formula = unit.try_get_unicode(), unit.formular
+        if not text and formula and not (formula.pdf_curve or formula.pdf_form):
+            text = ''.join(c.char_unicode or '' for c in formula.pdf_character)
+        text = text or '\ufffc'
+        chunks.append(text)
+        owners.extend([index] * len(text))
+    joined = False
+    for match in _CHEMICAL.finditer(''.join(chunks)):
+        if not re.fullmatch(rf'(?:{_ELEMENT}{_SUBSCRIPT})+', match[0]):
+            continue
+        members = sorted(set(owners[match.start():match.end()]))
+        if len(members) > 1 and any(units[i].formular for i in members):
+            for i in members:
+                units[i].can_break_line_cache = False
+            joined = True
+    return joined
 
 
 def emails_fit_lines(placed, addresses):
@@ -218,6 +248,48 @@ def expanded_boxes(box, obstacles, page_box, *, redaction_boxes=()):
         elif any(intersection(candidate, other) > intersection(original, other) + .01 for other in obstacles):
             continue
         yield Box(*candidate)
+
+
+def gutter_limit(original, obstacles, size):
+    """多行正文向右扩框的上限：先稍缩字号，不把行尾推到紧贴右栏；没有右邻时不限。"""
+    if original.y2-original.y <= size*3:
+        return None
+    neighbor = min((o[0] for o in obstacles if o[0] >= original.x2-1 and o[1] < original.y2 and o[3] > original.y),
+                   default=None)
+    return None if neighbor is None else max(original.x2+.5, neighbor-size*.8)
+
+
+def centered_in_source(original, lines, page_box, size):
+    """原稿里单独居中的一行或几行（论文题目、章标题）：每行都以页面中线对称，两侧留有明显空白。"""
+    if not original or not page_box or not size:
+        return False
+    rows = [r for r in lines if original.x-2 <= r[0] and r[2] <= original.x2+2 and original.y-2 <= (r[1]+r[3])/2 <= original.y2+2]
+    middle = (page_box[0]+page_box[2])/2
+    if not 1 <= len(rows) <= 4 or any(abs((r[0]+r[2])/2-middle) > 2 for r in rows):
+        return False
+    # 整栏宽的正文行也关于中线对称，所以要求比正文左边距缩进；
+    # 边距取本页反复出现的行首位置，不受页边竖排编号等零星文字影响。
+    starts = [round(r[0]) for r in lines]
+    margin = min((x for x in starts if sum(abs(x-other) <= 1 for other in starts) >= 3), default=min(starts))
+    return min(r[0] for r in rows)-margin > 2
+
+
+def center_lines(placed, box):
+    """把已排好的各行移到原框正中；任何一行超出原框就整体不动。"""
+    from linguafloat.document_geometry import shift_unit
+    lines = {}
+    for u in placed:
+        lines.setdefault(round(getattr(u, '_lf_line_y', u.box.y), 3), []).append(u)
+    moves = {}
+    for key, line in lines.items():
+        ink = [u.box for u in line if not u.is_space]
+        if not ink:
+            continue
+        left, right = min(b.x for b in ink), max(b.x2 for b in ink)
+        if right-left > box.x2-box.x:
+            return placed
+        moves[key] = (box.x+box.x2-left-right)/2
+    return [shift_unit(u, 0, moves.get(round(getattr(u, '_lf_line_y', u.box.y), 3), 0)) for u in placed]
 
 
 def font_scales(size, *, min_size=6.0):
@@ -385,6 +457,7 @@ class LayoutPolicy:
         self.source_page_sizes = {}
         self.frontmatter = {}
         self.recurring_footers = {}
+        self.split_words = {}
         self.graphic_regions = {}
         self.before_layout = None
         self.scientific = None
@@ -405,8 +478,9 @@ class LayoutPolicy:
         if source:
             import pymupdf
             with pymupdf.open(source) as document:
-                from linguafloat.document_running_header import recurring_footers
+                from linguafloat.document_running_header import recurring_footers, recurring_imprints
                 self.recurring_footers = recurring_footers(document)
+                imprints = recurring_imprints(document)
                 field_names = None
                 last_contents = -2
                 for number, page in enumerate(document):
@@ -464,6 +538,8 @@ class LayoutPolicy:
                     self.source_page_sizes[number] = (page.rect.width,page.rect.height)
                     for footer_box, _ in self.recurring_footers.get(number, ()):
                         self.source_structures[number]['preserve'].append(dict(kind='recurring_footer', box=list(footer_box)))
+                    for header_box, _ in imprints.get(number, ()):
+                        self.source_structures[number]['preserve'].append(dict(kind='recurring_header', box=list(header_box)))
                     for region in self.source_structures[number]['preserve']:
                         x0,y0,x1,y1=region['box']
                         self.retained_regions[number].append(dict(box=[x0,height-y1,x1,height-y0],
@@ -543,11 +619,16 @@ class LayoutPolicy:
 
     def obstacles(self, page, paragraph):
         dynamic = [tuple(r["box"]) for r in self.retained_regions.get(page.page_number, [])]
+        contents_row = '-toc' in str(getattr(paragraph, 'debug_id', None) or '')
         for other in page.pdf_paragraph:
             if other is paragraph:
                 continue
             box = bounds(other)
             if box:
+                if contents_row and '-toc' in str(getattr(other, 'debug_id', None) or ''):
+                    # 目录行按原稿行距排列，下标略微探入邻行的字框不算相撞。
+                    inset = min((box[3] - box[1]) * .2, 2.5)
+                    box = (box[0], box[1] + inset, box[2], box[3] - inset)
                 dynamic.append(box)
         static_grid = self._static_page_grid(page)
         if len(static_grid.boxes) + len(dynamic) > 64:
@@ -826,7 +907,7 @@ class LayoutPolicy:
         units = self.normalize_dropcap(units, paragraph, page) if apply_layout else units
         from linguafloat.document_formula_boundaries import unfold_inline_wrap
         units = [unfold_inline_wrap(u, paragraph, getattr(paragraph.pdf_style, 'font_size', 0)) if u.formular else u for u in units]
-        if keep_decimal_units_together(units):
+        if keep_decimal_units_together(units) | keep_chemical_units_together(units):
             use_english_line_break = True
         addresses = keep_email_units_together(units) if '@' in (paragraph.unicode or '') else []
         original = self.original_boxes.get(self.pid(paragraph), paragraph.box)
@@ -860,10 +941,21 @@ class LayoutPolicy:
         spacings = (1.3, 1.2, 1.1, 1.02) if compact_cell else (
             (1.3, 1.2, 1.1) if paragraph.layout_label == 'plain text' else (1.3, 1.2)
         )
+        contents_row = '-toc' in str(getattr(paragraph, 'debug_id', None) or '')
+        if contents_row:
+            # 目录条目上下紧挨着：按原稿的单倍行距排，不向下一条目借空间，
+            # 下标可以像原稿那样略微探入下一行的空白。
+            spacings = (1.2, 1.1, 1.02)
+            boxes = [b for b in boxes if b.y >= original.y - .5] or boxes
         min_floor = min(size, 4.8) if compact_cell else 6.0
+        centered = (not paragraph.vertical and not contents_row and centered_in_source(
+            original, self.source_lines.get(page.page_number, ()), bounds(page.cropbox), size))
+        limit = gutter_limit(original, obstacles, size) if paragraph.layout_label == "plain text" else None
         for scale in font_scales(size, min_size=min_floor):
             self.control.checkpoint()
             for box in boxes:
+                if scale > .8 and limit is not None and box.x2 > limit:
+                    continue
                 for spacing in spacings:
                     placed, fits = engine._layout_typesetting_units(units, box, scale, spacing, paragraph, use_english_line_break)
                     if not fits or not placed:
@@ -871,7 +963,8 @@ class LayoutPolicy:
                     if addresses and not emails_fit_lines(placed, addresses):
                         continue
                     from linguafloat.document_geometry import shift_unit, space_formula_lines
-                    placed, fits = space_formula_lines(placed, box, size*scale)
+                    placed, fits = space_formula_lines(
+                        placed, box, size*scale, *((-size*scale*.3,) if contents_row else ()))
                     fitted_box = box
                     if not fits and not paragraph.vertical:
                         ink = [u for u in placed if not u.is_space]
@@ -888,10 +981,13 @@ class LayoutPolicy:
                                 fits = True
                     if not fits:
                         continue
+                    if centered:
+                        placed = center_lines(placed, original)
                     # The engine tests baselines only; also reject glyphs outside
                     # the page, new collisions, and vertically overlapping lines.
                     if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox),
-                                               redaction_boxes=redaction_boxes):
+                                               redaction_boxes=redaction_boxes,
+                                               line_overlap=size*scale*.3 if contents_row else 0):
                         continue
                     if apply_layout:
                         pid = self.pid(paragraph)
@@ -912,7 +1008,7 @@ class LayoutPolicy:
         return paragraph.scale, None
 
     @staticmethod
-    def safe_placement(placed, original, obstacles, page_box, *, redaction_boxes=()):
+    def safe_placement(placed, original, obstacles, page_box, *, redaction_boxes=(), line_overlap=0):
         lines = defaultdict(list)
         orig_area = max(0.0, (original[2] - original[0]) * (original[3] - original[1])) if original else 0.0
         active_redactions = [
@@ -947,7 +1043,8 @@ class LayoutPolicy:
         for upper, lower in zip(baselines, baselines[1:]):
             if upper - lower < .5:
                 continue
-            if any(intersection(a, b) > .5 for a in lines[upper] for b in lines[lower]):
+            if any(intersection((a[0], a[1] + line_overlap, a[2], a[3]), b) > .5
+                   for a in lines[upper] for b in lines[lower]):
                 return False
         return True
 
@@ -1222,6 +1319,8 @@ class LayoutPolicy:
                            passthrough_copy=LazyPassthroughInstruction.__dict__.get("__deepcopy__"))
         policy = self
         locations = ParagraphIdMap(policy.identities)
+        removed_headers = {}
+        from linguafloat.document_running_header import numbered_paragraphs
 
         def relocate(unit, x, y, scale):
             result = policy._saved["relocate"](unit, x, y, scale)
@@ -1242,7 +1341,15 @@ class LayoutPolicy:
                 for paragraph in page.pdf_paragraph:
                     policy.paragraph_pages[policy.pid(paragraph)] = page
                 policy.prepare_page(page)
-            return policy._saved["document"](engine, docs)
+            from linguafloat.document_leaders import align_contents_numbers, take_leaders, refill_leaders
+            leaders = [(page, take_leaders(page)) for page in docs.page]
+            try:
+                return policy._saved["document"](engine, docs)
+            finally:
+                for page, dots in leaders:
+                    refill_leaders(page, dots, lambda p: policy.original_boxes.get(policy.pid(p)))
+                    align_contents_numbers(page, policy.source_words.get(page.page_number, ()),
+                                           lambda p: policy.original_boxes.get(policy.pid(p)))
 
         def write(creator, *args, **kwargs):
             policy.creator = creator
@@ -1309,24 +1416,39 @@ class LayoutPolicy:
             for page in docs.page:
                 from linguafloat.document_geometry import (
                     split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles,
-                    repair_edge_clipped_words, normalize_spacing_diacritics,
+                    restore_lost_brackets, repair_edge_clipped_words, normalize_spacing_diacritics, drop_false_spaces,
+                    join_clipped_line_heads, join_hyphenated_paragraphs,
                 )
                 from linguafloat.document_native_blocks import repair_linked_rows
                 policy.geometry_repairs.extend(
                     dict(page=page.page_number+1, **c)
                     for c in repair_edge_clipped_words(page, policy.graphic_regions.get(page.page_number, ()))
                 )
+                policy.geometry_repairs.extend(
+                    dict(page=page.page_number+1, **c)
+                    for c in restore_lost_brackets(page, policy.graphic_regions.get(page.page_number, ()))
+                )
                 diacritic_count = normalize_spacing_diacritics(page)
                 if diacritic_count:
                     policy.geometry_repairs.append(dict(page=page.page_number+1, kind="normalized_spacing_diacritics", count=diacritic_count))
+                false_spaces = drop_false_spaces(page)
+                if false_spaces:
+                    policy.geometry_repairs.append(dict(page=page.page_number+1, kind="dropped_false_spaces", count=false_spaces))
+                policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in
+                    (*join_clipped_line_heads(page), *join_hyphenated_paragraphs(page)))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
+                from linguafloat.document_frontmatter import split_masthead_rows
+                policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_masthead_rows(page))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in
                     join_split_single_line_titles(page, policy.source_lines.get(page.page_number, [])))
-                if page.page_number in policy.contents_pages:
+                from linguafloat.document_leaders import split_leader_rows
+                toc_changes = split_leader_rows(page, policy.source_words.get(page.page_number, ()))
+                if not toc_changes and page.page_number in policy.contents_pages:
                     from linguafloat.document_contents import split_contents
                     toc_changes = split_contents(page, policy.source_words.get(page.page_number, ()), policy.contents_numbers)
+                if toc_changes:
                     policy.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in toc_changes)
                     toc_offset = 0
                     for p in page.pdf_paragraph:
@@ -1339,7 +1461,12 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_structures(page, structure))
                 exclude_graphic_glyphs(page, policy.graphic_regions.get(page.page_number, []))
                 exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind'] in {'identifier', 'recurring_footer'}])
-                exclude_graphic_glyphs(page, [p for p in policy.frontmatter.get(page.page_number, ()) if p.get('restore_links')])
+                before = list(page.pdf_paragraph)
+                exclude_graphic_glyphs(page, [r for r in structure['preserve'] if r['kind'] == 'recurring_header'])
+                left = {policy.pid(p) for p in page.pdf_paragraph}
+                removed_headers[page.page_number] = [{policy.pid(q) for q in before[i+1:]} for i, p in enumerate(before)
+                                                     if policy.pid(p) not in left]
+                exclude_graphic_glyphs(page, policy.frontmatter.get(page.page_number, ()))
                 policy.exclude_frontmatter(page)
                 from linguafloat.document_references import filter_layout_paragraphs
                 for paragraph in page.pdf_paragraph:
@@ -1351,8 +1478,8 @@ class LayoutPolicy:
                     repair_split_captions(page, policy.caption_words.get(page.page_number,
                                           policy.source_words.get(page.page_number, [])),
                                           policy.native_blocks.get(page.page_number, [])))
-                for index, paragraph in enumerate(page.pdf_paragraph):
-                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+                for index, paragraph in numbered_paragraphs(page.pdf_paragraph, removed_headers.get(page.page_number, ()), policy.pid):
+                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index}"
             translator = policy.scientific.translator if policy.scientific else None
             if translator and hasattr(translator, "set_source_context"):
                 from linguafloat.document_context import SourceBlock
@@ -1375,16 +1502,18 @@ class LayoutPolicy:
                 if count:
                     policy.geometry_repairs.append(dict(page=page.page_number+1, kind='author_identity_anchors', count=count))
             for page in docs.page:
-                for index, paragraph in enumerate(page.pdf_paragraph):
+                for index, paragraph in numbered_paragraphs(page.pdf_paragraph, removed_headers.get(page.page_number, ()), policy.pid):
                     policy.paragraph_pages[policy.pid(paragraph)] = page
                     policy.original_boxes[policy.pid(paragraph)] = copy.copy(paragraph.box)
                     policy.source_texts[policy.pid(paragraph)] = paragraph.unicode or ""
-                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index + 1}"
+                    locations[policy.pid(paragraph)] = f"原始第 {page.page_number + 1} 页 · 段落 {index}"
             from linguafloat.document_pipeline_invariants import check_page_invariants
             for page in docs.page:
                 policy.invariant_violations.extend(
                     check_page_invariants(page, stage="pre_translate_layout", failed_ids=policy.failed_paragraphs)
                 )
+            from linguafloat.document_split_words import find_split_words
+            policy.split_words = {policy.pid(p): change for p, change in find_split_words(docs.page)}
             references = policy.scientific.detach_references(docs) if policy.scientific else []
             preserved = policy.formula_subscripts(docs)
             source_pairs = ParagraphIdMap(policy.identities)
@@ -1401,6 +1530,11 @@ class LayoutPolicy:
                 paragraph.unicode, paragraph.pdf_style = original.unicode, original.pdf_style
                 paragraph.box = original.box
                 policy.warnings.append(f"原始第 {number + 1} 页：保留公式上下标 {original.unicode}，不按普通文字翻译或缩小。")
+            if translator:
+                from linguafloat.document_scientific import translate_lone_connectives
+                for page in docs.page:
+                    if count := translate_lone_connectives(page, translator.job.target):
+                        policy.geometry_repairs.append(dict(page=page.page_number+1, kind='lone_connectives', count=count))
             if translator and translator.job.target=='zh-Hans':
                 from linguafloat.document_native_blocks import bind_adjacent_pages
                 bind_adjacent_pages(docs.page,source_pairs,policy.failed_paragraphs)
@@ -1444,10 +1578,14 @@ class LayoutPolicy:
 
         def valid(translate_input, text):
             from linguafloat.document_quantities import assess
-            from linguafloat.document_scientific import (check_formula_tokens,
+            from linguafloat.document_scientific import (check_formula_tokens, added_ellipsis, order_approved,
                                                         missing_body_translation, missing_plural_identifiers, lost_elevated_comparison)
             from linguafloat.document_richtext import validate_styles, caption_brackets_match
-            return (isinstance(text,str) and check_formula_tokens(translate_input, text) and validate_styles(translate_input, text)
+            from linguafloat.document_terms import term_problem
+            return (isinstance(text,str) and check_formula_tokens(translate_input, text, reordered=order_approved(
+                            translate_input, text, getattr(getattr(policy.scientific,'translator',None),'store',None))) and validate_styles(translate_input, text)
+                        and not added_ellipsis(translate_input.unicode, text)
+                        and not term_problem(translate_input.unicode, text)
                         and not assess(translate_input.unicode,text)[0]
                         and caption_brackets_match(translate_input, text)
                         and not missing_plural_identifiers(translate_input.unicode,text)
@@ -1457,6 +1595,11 @@ class LayoutPolicy:
                             policy.scientific.translator.job.target)))
         def post_translate_impl(engine, paragraph, tracker, translate_input, translated_text):
             from linguafloat.document_scientific import bind_phase_adjective
+            from linguafloat.document_terms import unify_terms
+            if isinstance(translated_text,str):
+                translated_text=unify_terms(translate_input.unicode,translated_text)
+            from linguafloat.document_richtext import lift_formulas_from_styles
+            translated_text=lift_formulas_from_styles(translate_input,translated_text)
             translated_text=bind_phase_adjective(translate_input,translated_text)
             from linguafloat.document_scientific import translate_formula_segments, attach_measurement_nucleus, restore_percentage_continuations
             translator = policy.scientific.translator if policy.scientific else None
@@ -1473,6 +1616,8 @@ class LayoutPolicy:
                     translator.location = locations.get(policy.pid(paragraph), "段落 " + str(paragraph.debug_id))
                     try:
                         translated_text = translate_formula_segments(translate_input, translator)
+                        translated_text = unify_terms(translate_input.unicode,translated_text)
+                        translated_text = lift_formulas_from_styles(translate_input,translated_text)
                         translated_text = bind_phase_adjective(translate_input,translated_text)
                         translated_text = attach_measurement_nucleus(translate_input,translated_text)
                     finally:
@@ -1562,6 +1707,7 @@ class LayoutPolicy:
             BabelDocPatchTransaction, add_cmap_range_guards, add_diacritic_formula_guards,
         )
         from linguafloat.document_richtext import styled_translate_input
+        from linguafloat.document_split_words import apply_split_word
         tx = BabelDocPatchTransaction()
         add_cmap_range_guards(tx)
         add_diacritic_formula_guards(tx)
@@ -1578,8 +1724,9 @@ class LayoutPolicy:
         tx.add(ILTranslatorLLMOnly, "translate", lambda engine, docs: translated(engine, docs, "translate_llm"))
         tx.add(ILTranslator, "post_translate_paragraph", post_translate)
         tx.add(ILTranslator, "pre_translate_paragraph", pre_translate)
-        tx.add(ILTranslator, "get_translate_input", lambda engine, paragraph, *a, **kw: styled_translate_input(
-            engine, paragraph, policy._saved["translate_input"], *a, **kw))
+        tx.add(ILTranslator, "get_translate_input", lambda engine, paragraph, *a, **kw: apply_split_word(
+            styled_translate_input(engine, paragraph, policy._saved["translate_input"], *a, **kw),
+            policy.split_words.get(policy.pid(paragraph))))
         tx.add(ILTranslator, "translate_paragraph", lambda engine, paragraph, *a, **kw: located(engine, paragraph, *a, **kw))
         tx.add(ILTranslatorLLMOnly, "translate_paragraph", lambda engine, batch_paragraph, *a, **kw: located(engine, batch_paragraph, *a, batch=True, **kw))
         self._patch_tx = tx.apply()
