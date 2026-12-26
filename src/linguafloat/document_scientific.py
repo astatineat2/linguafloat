@@ -1463,11 +1463,40 @@ def _formula_boundary_problem(translate_input, output, *, reordered=False):
 
 
 def _plain_heading(source):
-    """“2. skew-scattering mechanism 1223”：带编号、全小写的普通词组，不会是人名、缩写或符号。"""
+    """“2. Skew-scattering mechanism 1223”：带编号的普通词组。人名、物种名、缩写和符号不算。"""
     match = re.fullmatch(r'\s*(?:\d{1,2}(?:\.\d{1,2})*|[A-Za-z]|[IVXLC]+)[.)]\s+(.+?)[\s.·…]*\d{0,5}\s*', source)
-    if not match or not re.fullmatch(r'[a-z]+(?:[ -][a-z]+)+', match[1]):
+    if not match or not re.fullmatch(r'[A-Za-z][a-z]+(?:[ -][a-z]+)+', match[1]):
         return False
-    return sum(len(word) >= 5 for word in re.split('[ -]', match[1])) >= 2
+    words = re.split('[ -]', match[1])
+    # “Arabidopsis thaliana”这类学名也是首字母大写加小写，靠普通名词的词尾区分。
+    return (sum(len(word) >= 5 for word in words) >= 2
+            and any(re.search(r'(?:tion|sion|ing|ment|ity|ism|ics|ance|ence|ory|ure|effect|model|method|result)s?$', word) for word in words))
+
+
+_LONE_CONNECTIVES = {'and': '以及', 'or': '或', 'with': '其中', 'where': '其中'}
+
+
+def translate_lone_connectives(page, target):
+    """两个独立公式之间单独成行的 and、with 等：太短，引擎不送翻译，直接换成固定译法。"""
+    from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part, PdfSameStyleUnicodeCharacters
+    count = 0
+    for paragraph in page.pdf_paragraph if target == 'zh-Hans' else ():
+        parts = paragraph.pdf_paragraph_composition
+        if paragraph.vertical or not parts or any(p.pdf_formula or p.pdf_same_style_unicode_characters for p in parts):
+            continue
+        text = _LONE_CONNECTIVES.get(''.join(c.char_unicode or '' for p in parts for c in composition_chars(p)).strip())
+        if text:
+            paragraph.pdf_paragraph_composition = [Part(pdf_same_style_unicode_characters=PdfSameStyleUnicodeCharacters(
+                unicode=text, pdf_style=paragraph.pdf_style))]
+            paragraph.unicode = text
+            # 英文 and 的框放不下两个汉字，会折成上下两行；右边空着时放宽到够用。
+            box, size = paragraph.box, getattr(paragraph.pdf_style, 'font_size', None) or 0
+            right = max(box.x2, box.x + (len(text) + .3) * size)
+            if not any(q is not paragraph and q.box and q.box.x < right and q.box.x2 > box.x2
+                       and q.box.y < box.y2 and q.box.y2 > box.y for q in page.pdf_paragraph):
+                box.x2 = right
+            count += 1
+    return count
 
 
 def missing_body_translation(source, output, target):

@@ -243,6 +243,25 @@ def paragraph_in_plan(paragraph, page_height, plans):
     return any((rect & fitz.Rect(p["box"])).get_area() > rect.get_area()*.65 for p in plans)
 
 
+def restore_affiliation_links(source, page, plan, places):
+    """机构名换成译文后，原来指向机构的链接（ror.org 等）放到对应的译文行上。"""
+    import pymupdf as fitz
+    existing = [(link.get("uri"), fitz.Rect(link["from"])) for link in page.get_links()]
+    for link in source.get_links():
+        uri = link.get("uri") or ""
+        if link.get("kind") != fitz.LINK_URI or not uri:
+            continue
+        area = fitz.Rect(link["from"])
+        middle = (area.y0+area.y1)/2
+        owner = next((i for i, line in enumerate(plan["lines"]) if line["box"][1] <= middle <= line["box"][3]
+                      and line["box"][0]-2 <= area.x0 and area.x1 <= line["box"][2]+2), None)
+        for item, box in places if owner is not None else ():
+            target = fitz.Rect(box)
+            if item == owner and not any(u == uri and r.intersects(target) for u, r in existing):
+                page.insert_link({"kind": fitz.LINK_URI, "from": target, "uri": uri})
+                existing.append((uri, target))
+
+
 def centered_overlay(page, plan, texts, target, control, font_pair=("", "")):
     """Keep identifiers raised and choose two copyright lines before three."""
     import pymupdf as fitz
@@ -268,8 +287,8 @@ def centered_overlay(page, plan, texts, target, control, font_pair=("", "")):
         fs = size*scale
         for spacing in (1.3,1.2):
             control.checkpoint()
-            rows = []
-            for label, text in texts:
+            rows, owners = [], []
+            for item, (label, text) in enumerate(texts):
                 text = re.sub(r"\s+", " ", text).strip()
                 # Wrap at whitespace or between CJK glyphs, never inside a URL.
                 tokens = re.findall(r"https?://\S+|[\u3400-\u9fff]|[^\s\u3400-\u9fff]+\s*", text)
@@ -279,10 +298,12 @@ def centered_overlay(page, plan, texts, target, control, font_pair=("", "")):
                     prefix = width(label,fs*.75)+2 if first and label else 0
                     if row and width(row+token,fs)+prefix > box.width:
                         rows.append((label if first else "",row.strip()))
+                        owners.append(item)
                         first,row = False,""
                     row += token
                 if row:
                     rows.append((label if first else "",row.strip()))
+                    owners.append(item)
             if plan["kind"] == "copyright" and len(rows) > 3:
                 continue
             if any(width(t,fs)+width(n,fs*.75)+2 > box.width for n,t in rows):
@@ -294,17 +315,18 @@ def centered_overlay(page, plan, texts, target, control, font_pair=("", "")):
                 p = overlay.new_page(width=page.rect.width,height=page.rect.height)
                 if not resolver:
                     p.insert_font(fontname="LFMeta",fontbuffer=font.buffer)
-                y = box.y0+fs
-                for label,text in rows:
+                y, places = box.y0+fs, []
+                for (label,text), item in zip(rows, owners):
                     label_width = width(label,fs*.75)+2 if label else 0
                     line_width = width(text,fs)+label_width
                     x = (box.x0+box.x1-line_width)/2
                     if label:
                         draw(p,(x,y-fs*.32),label,fs*.75)
                     draw(p,(x+label_width,y),text,fs)
+                    places.append((item, [x+label_width, y-fs*.9, x+line_width, y+fs*.2]))
                     y += fs*spacing
                 overlay.subset_fonts()
-                return overlay.tobytes(), dict(size=fs,rows=len(rows), font_policy=resolver.report() if resolver else {})
+                return overlay.tobytes(), dict(size=fs,rows=len(rows), places=places, font_policy=resolver.report() if resolver else {})
     return None
 
 
@@ -387,6 +409,9 @@ def _repair_frontmatter(source, page, translator):
         else:
             with fitz.open(stream=fitted[0],filetype="pdf") as overlay:
                 page.show_pdf_page(page.rect,overlay,0)
+            places = fitted[1].pop("places", [])
+            if kind == "affiliations":
+                restore_affiliation_links(source, page, plan, places)
             if kind == "copyright":
                 for line in plan["lines"]:
                     for url in re.findall(r"https?://[^\s]+",line["text"]):

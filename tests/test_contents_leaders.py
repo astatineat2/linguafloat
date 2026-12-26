@@ -142,12 +142,36 @@ def test_离开字母的引号和其他符号仍单独保留样式(mark, x, afte
     assert len(_join_word_spaces(parts)) == 3
 
 
-def test_整条英文目录原样返回算漏译():
-    source = '2. skew-scattering mechanism 1223'
+@pytest.mark.parametrize('source', ['2. skew-scattering mechanism 1223', '2. Skew-scattering mechanism 1223'])
+def test_整条英文目录原样返回算漏译(source):
     assert missing_body_translation(source, source, 'zh-Hans')
     assert not missing_body_translation(source, '2. 斜散射机制 1223', 'zh-Hans')
 
 
-@pytest.mark.parametrize('source', ['A. Smith and Co', '1. NbSe2 12', '3. in situ', 'J. Phys. 12', '2. Gicela Saucedo 14'])
+@pytest.mark.parametrize('source', ['A. Smith and Co', '1. NbSe2 12', '3. in situ', 'J. Phys. 12', '2. Gicela Saucedo 14', '3. Arabidopsis thaliana 21'])
 def test_人名缩写材料名原样返回不算漏译(source):
     assert not missing_body_translation(source, source, 'zh-Hans')
+
+
+@pytest.mark.parametrize('word,target,wanted', [
+    ('and', 'zh-Hans', '以及'), ('and', 'ja', None), ('band', 'zh-Hans', None), ('or not', 'zh-Hans', None)])
+def test_公式之间单独的连接词换成固定译法(word, target, wanted):
+    from linguafloat.document_scientific import translate_lone_connectives
+    p = para(glyphs(word, 0, 100))
+    assert translate_lone_connectives(NS(pdf_paragraph=[p]), target) == bool(wanted)
+    assert p.unicode == (wanted or word)
+
+
+@pytest.mark.parametrize('neighbour,widened', [(None, True), (16, False), (60, True)])
+def test_连接词框放宽到两个汉字且不压右边内容(neighbour, widened):
+    from linguafloat.document_scientific import translate_lone_connectives
+    p = para(glyphs('or', 0, 100))
+    p.box.x2 = p.box.x + 9
+    p.pdf_style.font_size = 10
+    others = [] if neighbour is None else [NS(box=Box(neighbour, p.box.y, neighbour + 40, p.box.y2), vertical=False, pdf_paragraph_composition=[])]
+    before = p.box.x2
+    p.unicode = 'and'
+    p.pdf_paragraph_composition = para(glyphs('and', 0, 100)).pdf_paragraph_composition
+    assert translate_lone_connectives(NS(pdf_paragraph=[p, *others]), 'zh-Hans') == 1
+    assert (p.box.x2 >= p.box.x + 20) == widened
+    assert widened or p.box.x2 == before

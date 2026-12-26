@@ -1176,17 +1176,20 @@ def drop_false_spaces(page):
     return count
 
 
-def shift_unit(unit, dy):
+def shift_unit(unit, dy, dx=0):
     """Translate a placed unit without applying its formula offset a second time."""
-    if not dy:
+    if not dy and not dx:
         return unit
     result = copy.copy(unit)
     def moved(box):
         b = copy.copy(box)
+        b.x += dx
+        b.x2 += dx
         b.y += dy
         b.y2 += dy
         return b
     if unit.unicode:
+        result.x += dx
         result.y += dy
     else:
         if unit.formular:
@@ -1197,6 +1200,7 @@ def shift_unit(unit, dy):
                 if drawing.box:
                     drawing.box = moved(drawing.box)
                 matrix = list(drawing.relocation_transform or [1, 0, 0, 1, 0, 0])
+                matrix[4] += dx
                 matrix[5] += dy
                 drawing.relocation_transform = matrix
         else:

@@ -50,9 +50,11 @@ def keep_decimal_units_together(units):
     for index, unit in enumerate(units):
         text = unit.try_get_unicode()
         formula = unit.formular
-        if (not text and formula and not formula.is_corner_mark
-                and not (formula.pdf_curve or formula.pdf_form)):
+        if not text and formula and not (formula.pdf_curve or formula.pdf_form):
             text = ''.join(c.char_unicode or '' for c in formula.pdf_character)
+            # 引文上标不是小数的一部分；但“α_SH = 0|.113”整式也可能带角标标记，要照常处理。
+            if formula.is_corner_mark and not re.search(r'[A-Za-zα-ωΑ-Ω]\s*[=<>≤≥≈∼~]\s*[-+\u2212]?\d+\s*$', text):
+                text = ''
         text = text or '\ufffc'
         chunks.append(text)
         owners.extend([index] * len(text))
@@ -67,11 +69,13 @@ def keep_decimal_units_together(units):
     return comparison
 
 
-_CHEMICAL = re.compile(r'(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Z][a-z]?\d)(?:[A-Z][a-z]?\d*){2,}(?![A-Za-z0-9])')
+# 下标可以是整数、分数、小数或 x：Nb2FeB2、Co1/4TaSe2、Co0.28NbSe2、CoxNbSe2。
+_SUBSCRIPT = r'(?:\d+/\d+|\d+\.\d+|\d+|x)?'
+_CHEMICAL = re.compile(rf'(?<![A-Za-z0-9])(?=[A-Za-z0-9/.]*[A-Z][a-z]?\d)(?:[A-Z][a-z]?{_SUBSCRIPT}){{2,}}(?![A-Za-z0-9])')
 
 
 def keep_chemical_units_together(units):
-    """化学式一部分是文字、一部分是公式时，不在中间换行（如 Nb | 2FeB2）。"""
+    """化学式一部分是文字、一部分是公式时，不在中间换行（如 Nb | 2FeB2、Co | 1/4TaSe2）。"""
     from linguafloat.document_scientific import _ELEMENT
     chunks, owners = [], []
     for index, unit in enumerate(units):
@@ -83,7 +87,7 @@ def keep_chemical_units_together(units):
         owners.extend([index] * len(text))
     joined = False
     for match in _CHEMICAL.finditer(''.join(chunks)):
-        if not re.fullmatch(rf'(?:{_ELEMENT}\d*)+', match[0]):
+        if not re.fullmatch(rf'(?:{_ELEMENT}{_SUBSCRIPT})+', match[0]):
             continue
         members = sorted(set(owners[match.start():match.end()]))
         if len(members) > 1 and any(units[i].formular for i in members):
@@ -253,6 +257,39 @@ def gutter_limit(original, obstacles, size):
     neighbor = min((o[0] for o in obstacles if o[0] >= original.x2-1 and o[1] < original.y2 and o[3] > original.y),
                    default=None)
     return None if neighbor is None else max(original.x2+.5, neighbor-size*.8)
+
+
+def centered_in_source(original, lines, page_box, size):
+    """原稿里单独居中的一行或几行（论文题目、章标题）：每行都以页面中线对称，两侧留有明显空白。"""
+    if not original or not page_box or not size:
+        return False
+    rows = [r for r in lines if original.x-2 <= r[0] and r[2] <= original.x2+2 and original.y-2 <= (r[1]+r[3])/2 <= original.y2+2]
+    middle = (page_box[0]+page_box[2])/2
+    if not 1 <= len(rows) <= 4 or any(abs((r[0]+r[2])/2-middle) > 2 for r in rows):
+        return False
+    # 整栏宽的正文行也关于中线对称，所以要求比正文左边距缩进；
+    # 边距取本页反复出现的行首位置，不受页边竖排编号等零星文字影响。
+    starts = [round(r[0]) for r in lines]
+    margin = min((x for x in starts if sum(abs(x-other) <= 1 for other in starts) >= 3), default=min(starts))
+    return min(r[0] for r in rows)-margin > 2
+
+
+def center_lines(placed, box):
+    """把已排好的各行移到原框正中；任何一行超出原框就整体不动。"""
+    from linguafloat.document_geometry import shift_unit
+    lines = {}
+    for u in placed:
+        lines.setdefault(round(getattr(u, '_lf_line_y', u.box.y), 3), []).append(u)
+    moves = {}
+    for key, line in lines.items():
+        ink = [u.box for u in line if not u.is_space]
+        if not ink:
+            continue
+        left, right = min(b.x for b in ink), max(b.x2 for b in ink)
+        if right-left > box.x2-box.x:
+            return placed
+        moves[key] = (box.x+box.x2-left-right)/2
+    return [shift_unit(u, 0, moves.get(round(getattr(u, '_lf_line_y', u.box.y), 3), 0)) for u in placed]
 
 
 def font_scales(size, *, min_size=6.0):
@@ -911,6 +948,8 @@ class LayoutPolicy:
             spacings = (1.2, 1.1, 1.02)
             boxes = [b for b in boxes if b.y >= original.y - .5] or boxes
         min_floor = min(size, 4.8) if compact_cell else 6.0
+        centered = (not paragraph.vertical and not contents_row and centered_in_source(
+            original, self.source_lines.get(page.page_number, ()), bounds(page.cropbox), size))
         limit = gutter_limit(original, obstacles, size) if paragraph.layout_label == "plain text" else None
         for scale in font_scales(size, min_size=min_floor):
             self.control.checkpoint()
@@ -942,6 +981,8 @@ class LayoutPolicy:
                                 fits = True
                     if not fits:
                         continue
+                    if centered:
+                        placed = center_lines(placed, original)
                     # The engine tests baselines only; also reject glyphs outside
                     # the page, new collisions, and vertically overlapping lines.
                     if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox),
@@ -1484,6 +1525,11 @@ class LayoutPolicy:
                 paragraph.unicode, paragraph.pdf_style = original.unicode, original.pdf_style
                 paragraph.box = original.box
                 policy.warnings.append(f"原始第 {number + 1} 页：保留公式上下标 {original.unicode}，不按普通文字翻译或缩小。")
+            if translator:
+                from linguafloat.document_scientific import translate_lone_connectives
+                for page in docs.page:
+                    if count := translate_lone_connectives(page, translator.job.target):
+                        policy.geometry_repairs.append(dict(page=page.page_number+1, kind='lone_connectives', count=count))
             if translator and translator.job.target=='zh-Hans':
                 from linguafloat.document_native_blocks import bind_adjacent_pages
                 bind_adjacent_pages(docs.page,source_pairs,policy.failed_paragraphs)

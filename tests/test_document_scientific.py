@@ -83,6 +83,15 @@ def test_decimal_wrap_guard_joins_native_and_translated_units_without_marking_ci
     assert [u.can_break_line_cache for u in units] == [None, False, False, False, None, None, None, None]
 
 
+def test_带角标标记的整式末尾的小数不拆行():
+    from linguafloat.document_layout import keep_decimal_units_together
+    formula = NS(pdf_character=[NS(char_unicode=c) for c in 'αSH = 0'], pdf_curve=[], pdf_form=[], is_corner_mark=True)
+    units = [NS(try_get_unicode=lambda: None, formular=formula, can_break_line_cache=None),
+             *[NS(try_get_unicode=lambda c=c: c, formular=None, can_break_line_cache=None) for c in '.113 ']]
+    keep_decimal_units_together(units)
+    assert [u.can_break_line_cache for u in units] == [False]*5+[None]
+
+
 def test_protect_inequality_and_resistivity_unit_from_wrapping_apart():
     from types import SimpleNamespace as NS
     from linguafloat.document_layout import keep_decimal_units_together

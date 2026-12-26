@@ -299,3 +299,50 @@ def test_扫描件译文不得凭空添加省略号(source, target, ok):
 def test_多行正文扩框不紧贴右栏(height, obstacle, limit):
     from linguafloat.document_layout import gutter_limit
     assert gutter_limit(Box(52, 200, 297, 200+height), [obstacle], 10) == limit
+
+
+# ---- 居中标题与机构链接 ----
+
+@pytest.mark.parametrize('rows,wanted', [
+    ([(200, 700, 412, 715)], True),                              # 单行题目
+    ([(150, 700, 462, 715), (250, 684, 362, 699)], True),        # 两行题目，各自居中
+    ([(54, 700, 558, 715)], True),                               # 几乎占满整行的机构名
+    ([(50, 700, 300, 715)], False),                              # 靠左的标题
+    ([(50, 700, 562, 715), (50, 684, 562, 699)], False),         # 整栏宽的正文也关于中线对称
+])
+def test_只有单独居中的题目译文才居中(rows, wanted):
+    from linguafloat.document_layout import centered_in_source
+    box = Box(min(r[0] for r in rows), min(r[1] for r in rows), max(r[2] for r in rows), max(r[3] for r in rows))
+    body = [(50, 500, 562, 512), (50, 486, 562, 498), (50, 472, 562, 484), (10, 200, 20, 600)]
+    assert centered_in_source(box, rows+body, (0, 0, 612, 792), 14) is wanted
+
+
+def test_各行移到原框正中而超宽时不动():
+    from linguafloat.document_layout import center_lines
+    unit = lambda x, x2, y: NS(box=Box(x, y, x2, y+10), unicode='字', is_space=False, x=x, y=y, _lf_line_y=y)
+    placed = center_lines([unit(100, 110, 50), unit(110, 120, 50), unit(100, 110, 30)], Box(100, 30, 200, 60))
+    assert [(u.x, u.y) for u in placed] == [(140, 50), (150, 50), (145, 30)]
+    wide = [unit(100, 350, 50)]
+    assert center_lines(wide, Box(100, 30, 200, 60)) is wide
+
+
+def test_机构行译文后仍可点到原来的机构链接():
+    from linguafloat.document_frontmatter import restore_affiliation_links
+    plan = dict(lines=[dict(box=[50, 100, 400, 112]), dict(box=[50, 114, 400, 126])])
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.new_page()
+        source, page = doc[0], doc[1]
+        for y, uri in ((102, 'https://ror.org/a'), (116, 'https://ror.org/b'), (300, 'https://example.org/x')):
+            source.insert_link({'kind': pymupdf.LINK_URI, 'from': pymupdf.Rect(80, y, 200, y+9), 'uri': uri})
+        data = doc.tobytes()
+    with pymupdf.open('pdf', data) as doc:
+        source, page = doc[0], doc[1]
+        places = [(0, [120, 100, 300, 112]), (1, [140, 114, 280, 126])]
+        restore_affiliation_links(source, page, plan, places)
+        data = doc.tobytes()
+    with pymupdf.open('pdf', data) as doc:
+        restore_affiliation_links(doc[0], doc[1], plan, places)  # 已有的链接不重复添加
+        data = doc.tobytes()
+    with pymupdf.open('pdf', data) as doc:
+        assert [(l['uri'], round(l['from'].x0)) for l in doc[1].get_links()] == [('https://ror.org/a', 120), ('https://ror.org/b', 140)]

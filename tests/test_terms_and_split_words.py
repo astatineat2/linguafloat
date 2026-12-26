@@ -143,6 +143,13 @@ def test_化学式的文字和公式部分不拆行():
         assert not keep_chemical_units_together(other)
 
 
+@pytest.mark.parametrize('parts', [('C', 'o', ('1/4',), 'T', 'a', 'S', 'e', ('2',)), ((' Co0.28',), 'N', 'b', 'S', 'e', ('2',)), ('C', 'o', ('x',), 'N', 'b', 'S', 'e', ('2',))])
+def test_分数小数和变量下标的化学式也不拆行(parts):
+    row = units('材', *parts, '的')
+    assert keep_chemical_units_together(row)
+    assert [u.can_break_line_cache for u in row] == [None]+[False]*len(parts)+[None]
+
+
 def columns(left, right, more='', page_two=None):
     def body(text, x, y=0):
         return paragraph(text=text, box=Box(x, y, x+200, y+100))
