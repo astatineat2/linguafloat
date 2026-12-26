@@ -84,8 +84,41 @@ def _shrunk(block, start, stop):
     return replace(block, source_text=text, inline_maths=maths, evidence={**block.evidence, "sentence_joined": True})
 
 
+_LABELLED = re.compile(r"\s*(?:[IVXLCDM]{1,5}|[A-Z]|\d{1,2}(?:\.\d{1,2})*)[.)]\s+\S")
+
+
+def _same_piece(first: ScanBlock, second: ScanBlock):
+    """同栏上下紧邻的两块是否原是一块：分成几行的编号标题，或在句子中间切开的段落。"""
+    a, b = first.source_text.strip(), second.source_text.strip()
+    size = max(first.font_size_pt or 0, 6)
+    gap = second.box[1]-first.box[3]
+    if (first.kind != second.kind or first.column_index != second.column_index or first.preserved or second.preserved
+            or not a or not b or not -size*1.6 <= gap <= size*1.2):
+        return False
+    if first.kind == "heading":
+        return bool(_LABELLED.match(a) and not _LABELLED.match(b) and not re.search(r"[.!?]$", a)
+                    and abs(first.box[0]-second.box[0]) < size*1.5 and first.box[3]-first.box[1] < size*3.2
+                    and second.box[3]-second.box[1] < size*2 and a.isupper() == b.isupper())
+    return (first.kind == "paragraph" and len(a) >= 40 and not _FINAL.search(a) and bool(re.match(r"[a-z]{2}", b))
+            and min(first.box[2], second.box[2])-max(first.box[0], second.box[0]) > size*3)
+
+
+def _merge_pieces(ir: ScanPageIR) -> ScanPageIR:
+    blocks = []
+    for block in ir.blocks:
+        if blocks and _same_piece(blocks[-1], block):
+            first = blocks[-1]
+            box = (min(first.box[0], block.box[0]), min(first.box[1], block.box[1]),
+                   max(first.box[2], block.box[2]), max(first.box[3], block.box[3]))
+            blocks[-1] = replace(_grown(first, block.source_text, block.inline_maths, front=False), box=box)
+        else:
+            blocks.append(block)
+    return ir if len(blocks) == len(ir.blocks) else replace(ir, blocks=blocks)
+
+
 def join_within_page(ir: ScanPageIR) -> ScanPageIR:
-    """同一页内：换栏或被插图隔开的上下两段。"""
+    """同一页内：换栏或被插图隔开的上下两段；先并回被切成两块的标题和段落。"""
+    ir = _merge_pieces(ir)
     blocks = {b.id: b for b in ir.blocks}
     order = {b.id: i for i, b in enumerate(ir.blocks)}
     flow = [b.id for b in _flowing(ir)]

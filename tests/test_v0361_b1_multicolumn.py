@@ -15,6 +15,7 @@ from linguafloat.document_pdf import append_bilingual
 from linguafloat.document_scan_ir import ScanBlock, ScanPageIR
 from linguafloat.document_scan_layout import ScanAnalyzer
 from linguafloat.document_scan_perception import LocalOnnxPerception
+from linguafloat.document_scan_sentences import join_within_page
 from linguafloat.document_scan_reflow import (
     render_scan_page_reflow, translate_and_render_scan_ir, translate_scan_page_reflow,
 )
@@ -248,6 +249,13 @@ def test_cached_chromium_page_parity():
             with fragment, fitz.open(stream=fragment.tobytes(), filetype="pdf") as saved:
                 assert len(hits) == 1 and not failed, (number, failed)
                 assert meta["columns"] == 2
+                # 被切成几块的同一标题会先并回；按并回后的块核对，并确认文字一个不少。
+                # 跨栏断开的句子会整句移到前一块，公式随之重新编号，所以比较字符总数而不是顺序。
+                whole = lambda ir: Counter(re.sub(r"\W+", "", re.sub(
+                    r"MATH_\d+", "∑", "".join(item.source_text for item in ir.blocks)).replace("∑", "公式")))
+                merged = join_within_page(backend.ir)
+                assert whole(merged) == whole(backend.ir)
+                backend.ir = merged
                 check_geometry(saved, placed, backend.ir)
                 check_maths(saved, backend.ir)
                 midpoint = backend.ir.width/2

@@ -82,11 +82,19 @@ def describe_numeric_mismatch(source: str, translation: str) -> str:
     return '，'.join(differences)
 
 
+def check_ellipsis(source: str, translation: str):
+    """模型看不懂残缺文字时会用省略号带过；原文没有的省略号一律退回重译。"""
+    from linguafloat.document_scientific import added_ellipsis
+    if added_ellipsis(source, translation):
+        raise DocumentError('译文用省略号代替了没有译出的内容，请把该处完整译出，不得添加省略号')
+
+
 def validate_scan_values(source: str, translation: str) -> str:
     from linguafloat.document_quantities import assess
     error, review = assess(source, translation)
     if error:
         raise DocumentError(f'图表说明或字段的数值校验失败：{error}，整组保留原文')
+    check_ellipsis(source, translation)
     return review
 
 
