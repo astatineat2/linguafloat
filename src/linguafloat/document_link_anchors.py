@@ -174,6 +174,15 @@ def _wrapped_match(lines, term, clip, existing):
     return pairs[0] if len(pairs) == 1 else []
 
 
+def _source_column(page, box):
+    """链接所在正文段的左右边界；左栏可能偏宽、越过页面正中线。"""
+    x, y = (box.x0+box.x1)/2, (box.y0+box.y1)/2
+    for block in page.get_text('blocks', flags=pdf.TEXTFLAGS_BLOCKS & ~pdf.TEXT_PRESERVE_IMAGES):
+        if block[0] <= x <= block[2] and block[1] <= y <= block[3]:
+            return block[0], block[2]
+    return None
+
+
 def restore(source, target, offset=(0,0)):
     if source.rotation or target.rotation or source.cropbox.x0 or source.cropbox.y0:return 0
     dx,dy=offset;panel=source.rect+(dx,dy,dx,dy);existing=target.get_links()
@@ -242,6 +251,10 @@ def restore(source, target, offset=(0,0)):
                     else:
                         band_x0, band_x1 = mid_x - 30.0, panel.x1
                     dx_limit = panel.width * 0.48
+                    column = _source_column(source, box)
+                    if (column and column[0]+dx < mid_x-30 and column[1]+dx > mid_x
+                            and column[1]-column[0] < panel.width*.6):
+                        band_x0, band_x1 = max(panel.x0, column[0]+dx-10), min(panel.x1, column[1]+dx+10)
                 local_band = (pdf.Rect(
                     band_x0,
                     max(panel.y0, region.y0 - 110),

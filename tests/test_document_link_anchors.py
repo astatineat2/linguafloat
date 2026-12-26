@@ -55,3 +55,18 @@ def test_换行处文字不等于锚文字或有两处时不补链接():
 def test_没有换行的图号仍只补一处():
     figure = 'https://example.org/supplementary-data'
     assert _restore_wrapped('Fig. S1', figure, [(40, 110, '筛选过程见图S1。接下来')]) == ['图S1']
+
+
+def test_左栏越过页面正中线时仍在本栏内找链接():
+    uri = 'https://example.org/supplementary-data'
+    with pdf.open() as source, pdf.open() as target:
+        original, rendered = source.new_page(width=595, height=780), target.new_page(width=595, height=780)
+        # 左栏从 155 起、越过正中线 297.5；链接在左栏行尾，译文里移到了行首。
+        for n, text in enumerate(('the model effectively converges as it is now', 'in the pre-training loss history of Fig. S3')):
+            original.insert_text((155, 300+18*n), text, fontsize=9.8)
+        area = original.search_for('Fig. S3')[0]
+        assert (area.x0+area.x1)/2 > original.rect.width/2+5
+        original.insert_link({'kind': pdf.LINK_URI, 'uri': uri, 'from': area})
+        rendered.insert_text((160, 250), '图S3所示', fontname='china-s', fontsize=10)
+        assert restore(source.reload_page(original), target.reload_page(rendered)) == 1
+        assert target[0].get_links()[0]['from'].x0 < 200
