@@ -25,11 +25,14 @@ def unfold_inline_wrap(unit, paragraph, size):
             max(a.y2-a.y,b.y2-b.y)>size*1.9): return unit
     # Each line needs a shared body-size baseline; a stacked fraction, matrix,
     # or a script on another baseline isn't a source-line continuation.
-    def baseline(cs):
+    def baseline(cs,least=2):
         data=[c.box.y for c in cs if (c.char_unicode or '').strip() and c.pdf_style and c.pdf_style.font_size
               and .9*size<=c.pdf_style.font_size<=1.1*size]
-        if len(data)>=2 and max(data)-min(data)<size*.28: return sorted(data)[len(data)//2]
+        if len(data)>=least and max(data)-min(data)<size*.28: return sorted(data)[len(data)//2]
     upper,lower=baseline(left),baseline(right)
+    # “σ | = 167”“Q_ave | = 1.38”：一侧只有一个正文大小的字符时，另一侧基线可靠就以它为准。
+    if upper is None and lower is not None: upper=baseline(left,1)
+    elif lower is None and upper is not None: lower=baseline(right,1)
     if upper is not None and lower is None:
         # 下半行只有一个小号分数时，用上半行同样结构的分数推算行差。
         def levels(cs):

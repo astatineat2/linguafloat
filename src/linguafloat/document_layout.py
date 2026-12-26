@@ -246,6 +246,15 @@ def expanded_boxes(box, obstacles, page_box, *, redaction_boxes=()):
         yield Box(*candidate)
 
 
+def gutter_limit(original, obstacles, size):
+    """多行正文向右扩框的上限：先稍缩字号，不把行尾推到紧贴右栏；没有右邻时不限。"""
+    if original.y2-original.y <= size*3:
+        return None
+    neighbor = min((o[0] for o in obstacles if o[0] >= original.x2-1 and o[1] < original.y2 and o[3] > original.y),
+                   default=None)
+    return None if neighbor is None else max(original.x2+.5, neighbor-size*.8)
+
+
 def font_scales(size, *, min_size=6.0):
     # Original small print may stay small, but body prose must not be shrunk below 6pt.
     floor = min(1.0, min_size / size) if size and size > 0 else 1.0
@@ -573,11 +582,16 @@ class LayoutPolicy:
 
     def obstacles(self, page, paragraph):
         dynamic = [tuple(r["box"]) for r in self.retained_regions.get(page.page_number, [])]
+        contents_row = '-toc' in str(getattr(paragraph, 'debug_id', None) or '')
         for other in page.pdf_paragraph:
             if other is paragraph:
                 continue
             box = bounds(other)
             if box:
+                if contents_row and '-toc' in str(getattr(other, 'debug_id', None) or ''):
+                    # 目录行按原稿行距排列，下标略微探入邻行的字框不算相撞。
+                    inset = min((box[3] - box[1]) * .2, 2.5)
+                    box = (box[0], box[1] + inset, box[2], box[3] - inset)
                 dynamic.append(box)
         static_grid = self._static_page_grid(page)
         if len(static_grid.boxes) + len(dynamic) > 64:
@@ -890,10 +904,19 @@ class LayoutPolicy:
         spacings = (1.3, 1.2, 1.1, 1.02) if compact_cell else (
             (1.3, 1.2, 1.1) if paragraph.layout_label == 'plain text' else (1.3, 1.2)
         )
+        contents_row = '-toc' in str(getattr(paragraph, 'debug_id', None) or '')
+        if contents_row:
+            # 目录条目上下紧挨着：按原稿的单倍行距排，不向下一条目借空间，
+            # 下标可以像原稿那样略微探入下一行的空白。
+            spacings = (1.2, 1.1, 1.02)
+            boxes = [b for b in boxes if b.y >= original.y - .5] or boxes
         min_floor = min(size, 4.8) if compact_cell else 6.0
+        limit = gutter_limit(original, obstacles, size) if paragraph.layout_label == "plain text" else None
         for scale in font_scales(size, min_size=min_floor):
             self.control.checkpoint()
             for box in boxes:
+                if scale > .8 and limit is not None and box.x2 > limit:
+                    continue
                 for spacing in spacings:
                     placed, fits = engine._layout_typesetting_units(units, box, scale, spacing, paragraph, use_english_line_break)
                     if not fits or not placed:
@@ -901,7 +924,8 @@ class LayoutPolicy:
                     if addresses and not emails_fit_lines(placed, addresses):
                         continue
                     from linguafloat.document_geometry import shift_unit, space_formula_lines
-                    placed, fits = space_formula_lines(placed, box, size*scale)
+                    placed, fits = space_formula_lines(
+                        placed, box, size*scale, *((-size*scale*.3,) if contents_row else ()))
                     fitted_box = box
                     if not fits and not paragraph.vertical:
                         ink = [u for u in placed if not u.is_space]
@@ -921,7 +945,8 @@ class LayoutPolicy:
                     # The engine tests baselines only; also reject glyphs outside
                     # the page, new collisions, and vertically overlapping lines.
                     if not self.safe_placement(placed, bounds(original), obstacles, bounds(page.cropbox),
-                                               redaction_boxes=redaction_boxes):
+                                               redaction_boxes=redaction_boxes,
+                                               line_overlap=size*scale*.3 if contents_row else 0):
                         continue
                     if apply_layout:
                         pid = self.pid(paragraph)
@@ -942,7 +967,7 @@ class LayoutPolicy:
         return paragraph.scale, None
 
     @staticmethod
-    def safe_placement(placed, original, obstacles, page_box, *, redaction_boxes=()):
+    def safe_placement(placed, original, obstacles, page_box, *, redaction_boxes=(), line_overlap=0):
         lines = defaultdict(list)
         orig_area = max(0.0, (original[2] - original[0]) * (original[3] - original[1])) if original else 0.0
         active_redactions = [
@@ -977,7 +1002,8 @@ class LayoutPolicy:
         for upper, lower in zip(baselines, baselines[1:]):
             if upper - lower < .5:
                 continue
-            if any(intersection(a, b) > .5 for a in lines[upper] for b in lines[lower]):
+            if any(intersection((a[0], a[1] + line_overlap, a[2], a[3]), b) > .5
+                   for a in lines[upper] for b in lines[lower]):
                 return False
         return True
 
@@ -1274,7 +1300,13 @@ class LayoutPolicy:
                 for paragraph in page.pdf_paragraph:
                     policy.paragraph_pages[policy.pid(paragraph)] = page
                 policy.prepare_page(page)
-            return policy._saved["document"](engine, docs)
+            from linguafloat.document_leaders import take_leaders, refill_leaders
+            leaders = [(page, take_leaders(page)) for page in docs.page]
+            try:
+                return policy._saved["document"](engine, docs)
+            finally:
+                for page, dots in leaders:
+                    refill_leaders(page, dots, lambda p: policy.original_boxes.get(policy.pid(p)))
 
         def write(creator, *args, **kwargs):
             policy.creator = creator
@@ -1341,12 +1373,16 @@ class LayoutPolicy:
             for page in docs.page:
                 from linguafloat.document_geometry import (
                     split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles,
-                    repair_edge_clipped_words, normalize_spacing_diacritics, drop_false_spaces,
+                    restore_lost_brackets, repair_edge_clipped_words, normalize_spacing_diacritics, drop_false_spaces,
                 )
                 from linguafloat.document_native_blocks import repair_linked_rows
                 policy.geometry_repairs.extend(
                     dict(page=page.page_number+1, **c)
                     for c in repair_edge_clipped_words(page, policy.graphic_regions.get(page.page_number, ()))
+                )
+                policy.geometry_repairs.extend(
+                    dict(page=page.page_number+1, **c)
+                    for c in restore_lost_brackets(page, policy.graphic_regions.get(page.page_number, ()))
                 )
                 diacritic_count = normalize_spacing_diacritics(page)
                 if diacritic_count:
@@ -1357,11 +1393,16 @@ class LayoutPolicy:
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))
+                from linguafloat.document_frontmatter import split_masthead_rows
+                policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in split_masthead_rows(page))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in
                     join_split_single_line_titles(page, policy.source_lines.get(page.page_number, [])))
-                if page.page_number in policy.contents_pages:
+                from linguafloat.document_leaders import split_leader_rows
+                toc_changes = split_leader_rows(page, policy.source_words.get(page.page_number, ()))
+                if not toc_changes and page.page_number in policy.contents_pages:
                     from linguafloat.document_contents import split_contents
                     toc_changes = split_contents(page, policy.source_words.get(page.page_number, ()), policy.contents_numbers)
+                if toc_changes:
                     policy.geometry_repairs.extend(dict(page=page.page_number+1, **change) for change in toc_changes)
                     toc_offset = 0
                     for p in page.pdf_paragraph:

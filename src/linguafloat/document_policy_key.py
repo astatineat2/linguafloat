@@ -13,6 +13,7 @@ CORE_POLICY_MODULES = (
     "document_native_blocks",
     "document_structure",
     "document_contents",
+    "document_leaders",
     "document_frontmatter",
     "document_proof_fragments",
     "document_source_fidelity",

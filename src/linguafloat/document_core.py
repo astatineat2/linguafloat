@@ -369,6 +369,14 @@ def formula_content_repair_limit(value=None):
     return max(0, min(MAX_FORMULA_CONTENT_REPAIRS, int(value)))
 
 
+_INVISIBLE = re.compile(r'[\u200b\u2060\ufeff]|(?<!\\)\\u(?:200b|2060|feff)', re.I)
+
+
+def drop_invisible(text):
+    """去掉模型偶尔夹带的零宽字符；字体没有这些字形，整块译文会因此退回原文。"""
+    return _INVISIBLE.sub('', text) if isinstance(text, str) else text
+
+
 class DocumentTranslator:
     def __init__(self, job, key, store, control, emit, client=None):
         from openai import OpenAI, DefaultHttpxClient
@@ -606,6 +614,7 @@ class DocumentTranslator:
             started = time.monotonic()
             cached = self.store.get(digest)
             if cached is not None:
+                cached = drop_invisible(cached)
                 if validate:
                     try:
                         validate(cached)
@@ -714,7 +723,7 @@ class DocumentTranslator:
                         if raw_id:
                             supplier_id = safe_text(raw_id, secrets=(self._key,), limit=100)
                     result = self.adapter.request(messages, on_response=received)
-                    value = result.text
+                    value = drop_invisible(result.text)
                 finally:
                     stopped.set()
                     watcher.join()

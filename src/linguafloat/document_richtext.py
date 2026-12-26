@@ -119,7 +119,7 @@ def _effective_state(text):
 
 
 def _join_word_spaces(parts):
-    """词间空格常用另一种字体绘制；两侧样式相同时并成一段，不逐词加标签。"""
+    """词间空格、所有格撇号常用另一种字体绘制；两侧样式相同时并成一段，不单独加标签。"""
     from babeldoc.format.pdf.document_il import PdfParagraphComposition as Part, PdfSameStyleCharacters
     from linguafloat.document_geometry import union
     result = []
@@ -129,7 +129,8 @@ def _join_word_spaces(parts):
             left, gap = (p.pdf_same_style_characters for p in result[-2:])
             visible = lambda r: [c for c in r.pdf_character if (c.char_unicode or '').strip()]
             before, after = visible(left), visible(run)
-            if (before and after and not visible(gap) and before[-1].xobj_id == after[0].xobj_id
+            if (before and after and (not visible(gap) or _word_apostrophe(before[-1], visible(gap), after[0]))
+                    and before[-1].xobj_id == after[0].xobj_id
                     and _style_key(left.pdf_style) == _style_key(run.pdf_style)):
                 chars = [*left.pdf_character, *gap.pdf_character, *run.pdf_character]
                 result[-2:] = [Part(pdf_same_style_characters=PdfSameStyleCharacters(
@@ -137,6 +138,20 @@ def _join_word_spaces(parts):
                 continue
         result.append(part)
     return result
+
+
+def _word_apostrophe(before, gap, after):
+    """Hirsch’s 里的撇号：夹在同一行两个字母之间，字号相同，只是换了字体。"""
+    if len(gap) != 1 or (gap[0].char_unicode or '') not in ("'", '’'):
+        return False
+    mark = gap[0]
+    if not all((c.char_unicode or '').isalpha() for c in (before, after)) or not (before.box and mark.box and after.box):
+        return False
+    size = before.pdf_style.font_size or 0
+    return (abs((mark.pdf_style.font_size or 0) - size) < .1 and mark.xobj_id == before.xobj_id
+            and abs(before.box.y - after.box.y) < size * .1
+            and -size * .3 < mark.box.x - before.box.x2 < size * .15
+            and -size * .3 < after.box.x - mark.box.x2 < size * .15)
 
 
 def _style_key(style):

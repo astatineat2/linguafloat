@@ -822,6 +822,58 @@ def _rebuild_paragraph_unicode(paragraph):
     return get_char_unicode_string(chars)
 
 
+def restore_lost_brackets(page, protected_areas=()):
+    """把被旁边“公式编号”区域抢走的右括号放回正文行，如“Eqs. (3.9) and (3.10|) cor-”。
+
+    留在页面上的括号会原样画出，压住译文。只认：紧贴正文同字体字符，且该行正好缺这个右括号。
+    """
+    from babeldoc.format.pdf.document_il import Box
+    from linguafloat.document_scientific import composition_chars
+    crop = getattr(page, "cropbox", None) or getattr(page, "mediabox", None)
+    height = crop.box.y2-crop.box.y if crop and crop.box else 0
+    areas = [Box(*protected_pdf_box(a, height)) for a in protected_areas]
+    changes = []
+    for orphan in list(getattr(page, "pdf_character", None) or ()):
+        opening = {")": "(", "]": "["}.get(orphan.char_unicode or "")
+        if not opening or not orphan.box or not orphan.pdf_style or orphan.vertical or any(owns(a, orphan) for a in areas):
+            continue
+        size = orphan.pdf_style.font_size or 9
+        homes = []
+        for paragraph in page.pdf_paragraph:
+            if paragraph.vertical or not paragraph.box or paragraph.layout_label not in {
+                    "plain text", "title", "figure_caption", "table_caption"}:
+                continue
+            line = sorted(((c, run, part) for part in paragraph.pdf_paragraph_composition
+                           for run in (part.pdf_line, part.pdf_same_style_characters) if run
+                           for c in run.pdf_character if c.box and c.pdf_style and (c.char_unicode or "").strip()
+                           and abs(c.box.y+c.box.y2-orphan.box.y-orphan.box.y2) <= size*.7),
+                          key=lambda item: item[0].box.x)
+            before = [item for item in line if item[0].box.x < orphan.box.x]
+            if not before:
+                continue
+            last, run, _ = before[-1]
+            text = "".join(c.char_unicode for c, _, _ in before)
+            whole = "".join(c.char_unicode for c, _, _ in line)
+            if (last.xobj_id == orphan.xobj_id and last.pdf_style.font_id == orphan.pdf_style.font_id
+                    and abs((last.pdf_style.font_size or 0)-size) <= .25
+                    and -size*.25 <= orphan.box.x-last.box.x2 <= size*.2
+                    and text.count(opening) == text.count(orphan.char_unicode)+1
+                    and whole.count(opening) == whole.count(orphan.char_unicode)+1):
+                homes.append((paragraph, run, last))
+        if len(homes) != 1:
+            continue
+        paragraph, run, last = homes[0]
+        chars = list(run.pdf_character)
+        at = next(i for i, c in enumerate(chars) if c is last)+1
+        run.pdf_character = chars[:at]+[orphan]+chars[at:]
+        run.box = union([run.box, orphan.box]) if run.box else orphan.box
+        paragraph.box = union([paragraph.box, orphan.box])
+        paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
+        page.pdf_character[:] = [c for c in page.pdf_character if c is not orphan]
+        changes.append(dict(kind="lost_bracket", text=orphan.char_unicode))
+    return changes
+
+
 def repair_edge_clipped_words(page, protected_areas=()):
     """Absorb same-baseline orphan edge letters (from pdf_character or tiny fallback_line siblings)
     sliced off by tight DocLayout boxes (e.g. In|stitute, Sc|hool, an|d, Kingdo|m)."""
@@ -1159,9 +1211,10 @@ def shift_unit(unit, dy):
     return result
 
 
-def space_formula_lines(units, box, size):
+def space_formula_lines(units, box, size, gap=None):
     """Keep actual formula extents inside the frame and clear adjacent lines."""
     lines = {}
+    gap = max(.7, size*.12) if gap is None else gap
     for unit in units:
         lines.setdefault(round(getattr(unit, "_lf_line_y", unit.box.y), 3), []).append(unit)
     result, ceiling = [], box.y2
@@ -1174,5 +1227,5 @@ def space_formula_lines(units, box, size):
         top, bottom = max(b.y2 for b in ink), min(b.y for b in ink)
         dy = min(0, ceiling-top)
         result.extend(shift_unit(u, dy) for u in line)
-        ceiling = bottom+dy-max(.7, size*.12)
+        ceiling = bottom+dy-gap
     return result, all(u.box.y >= box.y-.25 for u in result if not u.is_space)

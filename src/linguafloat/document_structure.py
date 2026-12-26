@@ -280,7 +280,7 @@ def source_structure(page):
                 if ink:
                     preserve.append(dict(kind='decoration', box=ink, glyph_box=list(spans[0]['bbox'])))
         text = row['text'].strip()
-        if re.fullmatch(r'(?:https?://|www\.|doi:|10\.\d{4,9}/|(?:orcid|pubs\.[\w.-]+)\.?(?:org)?/)[^\s]+', text, re.I):
+        if re.fullmatch(r'(?:https?://|www\.|doi:\s*(?=10\.)|doi:|10\.\d{4,9}/|(?:orcid|pubs\.[\w.-]+)\.?(?:org)?/)[^\s]+', text, re.I):
             preserve.append(dict(kind='identifier', box=row['box'], glyph_box=row['box']))
         match = _AUTHOR.match(text)
         if (spans and match and _WEIGHT.search(spans[0]['font']) and _INSTITUTION.search(text)

@@ -74,12 +74,12 @@ def plan_frontmatter(page):
             b = fitz.Rect(l["from"]) & page.rect
             if not b.is_empty and b.y1 < page.rect.height * 0.50:
                 orcid_boxes.append(b)
-        if len(orcid_boxes) >= 2:
+        if orcid_boxes:
             y_lo = min(b.y0 for b in orcid_boxes) - 3.0
             y_hi = max(b.y1 for b in orcid_boxes) + 3.0
             band_lines = [
                 l for l in lines
-                if l["box"][3] > y_lo and l["box"][1] < y_hi and l["text"].strip()
+                if y_lo < (l["box"][1]+l["box"][3])/2 < y_hi and l["text"].strip()
             ]
             # Symmetrically partition band_lines into horizontal column clusters
             # separated by >= 18pt horizontal gaps, then keep ONLY the cluster(s)
@@ -102,6 +102,11 @@ def plan_frontmatter(page):
                     l for l in band_lines
                     if l["box"][0] >= c_left - 1.0 and l["box"][2] <= c_right + 1.0
                 ]
+                # 只有一个图标时证据较弱，整行必须只含人名、标号和连接词。
+                names = " ".join(l["text"] for l in author_lines)
+                if len(orcid_boxes) < 2 and not re.fullmatch(
+                        r"(?:(?:and|de|van|von|der|den|la|el|di|da|&|[A-Z][\w.'’\-]*|[\d*†‡§¶]+)(?:[\s,;]+|$|(?=[\d*†‡§¶,])))+", names.strip()):
+                    author_lines = []
                 if author_lines:
                     ax0 = min(min(l["box"][0] for l in author_lines), min(b.x0 for b in orcid_boxes))
                     ay0 = min(min(l["box"][1] for l in author_lines), min(b.y0 for b in orcid_boxes))
@@ -111,10 +116,24 @@ def plan_frontmatter(page):
                     med_size = median(author_sizes) if author_sizes else 9.0
                     if med_size <= 13.0 and (ay1 - ay0) <= page.rect.height * 0.25:
                         rect = fitz.Rect(ax0 - 1.5, ay0 - 1.5, ax1 + 1.5, ay1 + 1.5) & page.rect
+                        # 字框带上下留白，与邻行略有重叠属正常；在两行交界处分开。
+                        for l in lines:
+                            o = fitz.Rect(l["box"])
+                            if l in author_lines or not l["text"].strip() or not rect.intersects(o):
+                                continue
+                            if o.y0 > ay1 - med_size * .3:
+                                rect.y1 = min(rect.y1, (o.y0 + ay1) / 2)
+                            elif o.y1 < ay0 + med_size * .3:
+                                rect.y0 = max(rect.y0, (o.y1 + ay0) / 2)
                         if not any(
-                            l not in author_lines and rect.intersects(fitz.Rect(l["box"])) and l["text"].strip()
+                            l not in author_lines and l["text"].strip()
+                            and (rect & fitz.Rect(l["box"])).height > med_size * .15
+                            and rect.intersects(fitz.Rect(l["box"]))
                             for l in lines
                         ):
+                            for p in plans:  # 单位区从作者区下缘开始，免得清除时伤到作者行
+                                if p["kind"] == "affiliations" and p["box"][1] < rect.y1 < p["box"][3]:
+                                    p["box"][1] = rect.y1
                             plans.append(dict(
                                 kind="authors",
                                 box=[rect.x0, rect.y0, rect.x1, rect.y1],
@@ -132,6 +151,87 @@ def plan_frontmatter(page):
         next_y = min((l["box"][1] for l in lines if l["box"][1] > bottom+1), default=bottom+10)
         plans.append(dict(kind="copyright", box=[left,line["box"][1]-1,right,min(next_y-2,bottom+10)], lines=block))
     return plans
+
+
+def split_masthead_rows(page):
+    """首页顶部被并成一段的独立内容拆开：并排的标签，以及居中的作者行与单位行。
+
+    “Letter”和“Editors’ Suggestion”各有自己的底框，合译后只会挤进第一个框。
+    """
+    import copy
+    from linguafloat.document_geometry import source_style, union
+    from linguafloat.document_scientific import _single_parts, composition_chars
+    changes, rebuilt = [], []
+    height = page.cropbox.box.y2 if page.cropbox and page.cropbox.box else 0
+    for paragraph in page.pdf_paragraph:
+        box, size = paragraph.box, paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+        groups = []
+        if page.page_number == 0 and box and size and not paragraph.vertical and box.y > height*.7 and box.y2-box.y < size*3.2:
+            groups = _masthead_groups(_single_parts(paragraph), size)
+        if len(groups) < 2:
+            rebuilt.append(paragraph)
+            continue
+        for index, parts in enumerate(groups):
+            chars = [c for p in parts for c in composition_chars(p)]
+            clone = copy.copy(paragraph)
+            clone.pdf_paragraph_composition = parts
+            clone.pdf_style = source_style(parts, paragraph.pdf_style)
+            clone.box = union([c.box for c in chars if (c.char_unicode or '').strip()])
+            clone.unicode = ''.join(c.char_unicode or '' for c in chars).strip()
+            # 各段按自己的字符取绘制顺序，否则后一个标签会先于自己的底框画出而被盖住。
+            orders = [c.render_order for c in chars if c.render_order is not None]
+            if orders:
+                clone.render_order = min(orders)
+            if clone.debug_id is not None:
+                clone.debug_id = f'{clone.debug_id}-row{index+1}'
+            rebuilt.append(clone)
+        changes.append(dict(kind='masthead_rows', count=len(groups)))
+    if changes:
+        page.pdf_paragraph[:] = rebuilt
+    return changes
+
+
+def _masthead_groups(parts, size):
+    from collections import Counter
+    from linguafloat.document_scientific import composition_chars
+    rows = []
+    for part in parts:
+        chars = [c for c in composition_chars(part) if (c.char_unicode or '').strip()]
+        if any(not c.box or c.vertical or not c.pdf_style for c in chars) or part.pdf_formula and (
+                part.pdf_formula.pdf_curve or part.pdf_formula.pdf_form):
+            return []
+        if not chars:
+            if rows:
+                rows[-1][-1].append((part, None))
+            continue
+        x, x2 = min(c.box.x for c in chars), max(c.box.x2 for c in chars)
+        middle = sum(c.box.y+c.box.y2 for c in chars)/len(chars)/2
+        last = next((v for _, v in reversed(rows[-1][-1]) if v), None) if rows else None
+        value = (x, x2, middle, chars)
+        if last is None or abs(middle-last[2]) > size*.6:
+            rows.append([[(part, value)]])
+        elif x-last[1] > size*4:
+            rows[-1].append([(part, value)])
+        else:
+            rows[-1][-1].append((part, value))
+    glyphs = lambda group: [c for _, v in group if v for c in v[3]]
+    wordy = lambda group: sum(c.char_unicode.isalpha() for c in glyphs(group)) >= 4
+    pieces = lambda groups: [[p for p, _ in g] for g in groups]
+    if len(rows) == 1:
+        return pieces(rows[0]) if len(rows[0]) > 1 and all(map(wordy, rows[0])) else []
+    if len(rows) != 2 or any(len(r) != 1 or not wordy(r[0]) for r in rows):
+        return []
+    spans, fonts = [], []
+    for (group,) in rows:
+        values = [v for _, v in group if v]
+        spans.append((min(v[0] for v in values), max(v[1] for v in values)))
+        fonts.append(Counter(c.pdf_style.font_id for c in glyphs(group)).most_common(1)[0])
+    (a, a2), (b, b2) = spans
+    # 两行各自居中、宽窄不同，且整行换了字体，才是两项独立内容；普通段落的末行靠左。
+    if (abs((a+a2)-(b+b2)) < size*1.2 and abs(a-b) > size*2 and fonts[0][0] != fonts[1][0]
+            and all(count >= len(glyphs(r[0]))*.8 for (_, count), r in zip(fonts, rows))):
+        return pieces([rows[0][0], rows[1][0]])
+    return []
 
 
 def paragraph_in_plan(paragraph, page_height, plans):

@@ -10,16 +10,20 @@ from linguafloat.document_quantities import STYLE, STYLE_TAG, assess as assess_q
 from concurrent.futures import ThreadPoolExecutor
 
 
+_OVER_MARKS = 'ˆ~˜¯ˉ'
+
+
 def normalize_formula_baseline(formula, size):
     """Anchor inline formulas to their own full-size glyphs, not another line."""
     if getattr(formula, "_lf_caption_marker", False):
         return
     if not formula.box or not size or formula.box.y2 - formula.box.y > size * 1.6:
         return
-    bases = [c.box.y for c in formula.pdf_character
-             # ˆ 画得比字母高，不能拿来当基线。
-             if c.box and c.pdf_style and (c.char_unicode or "").strip() and c.char_unicode != "ˆ"
-             and c.pdf_style.font_size and .85 * size <= c.pdf_style.font_size <= 1.15 * size]
+    full = [c for c in formula.pdf_character
+            if c.box and c.pdf_style and (c.char_unicode or "").strip() and c.char_unicode != "ˆ"
+            and c.pdf_style.font_size and .85 * size <= c.pdf_style.font_size <= 1.15 * size]
+    # ˆ、波浪号、Å 的圆圈画得比字母高或低，不能拿来当基线。
+    bases = [c.box.y for c in full if c.char_unicode not in _OVER_MARKS+"˚"] or [c.box.y for c in full]
     if not bases:
         return  # Standalone superscripts/subscripts keep their intentional shift.
     clusters = {}
@@ -669,29 +673,33 @@ def release_blank_formulas(paragraph):
 
 
 def reattach_hats(paragraph):
-    """把 ˆ 放回它压着的字母上，如 v̂、Ê。
+    """把 ˆ、波浪号、上横线放回它压着的字母上，如 v̂、Ê、Ṽ。
 
     有的 PDF 先写完一行再补画 ˆ，读出来的顺序与字母相隔很远，只能按坐标认领。
-    找不到唯一的字母时原样不动。
+    找不到唯一的字母时原样不动。波浪号还可能是“约”，人名里也有 ñ，
+    所以 ˆ 以外的符号只认明显高于字母基线、且压在非正文字体变量上的；˚ 只认 A（单位 Å）。
     """
     from babeldoc.format.pdf.document_il import PdfFormula, PdfParagraphComposition as Part
     size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
     if not size or paragraph.vertical or not any(
-            c.char_unicode == 'ˆ' for p in paragraph.pdf_paragraph_composition for c in composition_chars(p)):
+            (c.char_unicode or ' ') in _OVER_MARKS+'˚' for p in paragraph.pdf_paragraph_composition for c in composition_chars(p)):
         return 0
     parts, count = _single_parts(paragraph), 0
-    hats = [c for p in parts for c in composition_chars(p) if c.char_unicode == 'ˆ' and c.box]
+    hats = [c for p in parts for c in composition_chars(p) if (c.char_unicode or ' ') in _OVER_MARKS+'˚' and c.box]
     for hat in hats:
         order = [(p, c) for p in parts for c in composition_chars(p)]
         at = next(i for i, (_, c) in enumerate(order) if c is hat)
         middle, owners = (hat.box.x+hat.box.x2)/2, []
         for i, (p, c) in enumerate(order):
             if (not c.box or c.vertical or c.xobj_id != hat.xobj_id or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
-                    or c.char_unicode == 'ˆ'):
+                    or c.char_unicode in _OVER_MARKS or hat.char_unicode == '˚' and c.char_unicode != 'A'):
                 continue
             em = c.pdf_style.font_size if c.pdf_style and c.pdf_style.font_size else size
+            if hat.char_unicode not in 'ˆ˚' and (hat.box.y-c.box.y < em*.1 or not c.pdf_style
+                                            or c.pdf_style.font_id == paragraph.pdf_style.font_id):
+                continue
             if (abs((c.box.x+c.box.x2)/2-middle) <= max(em*.2, (c.box.x2-c.box.x)*.45)
-                    and -em*.1 <= hat.box.y-c.box.y <= em*.45):
+                    and -em*(.25 if hat.char_unicode == '˚' else .1) <= hat.box.y-c.box.y <= em*.45):
                 owners.append((i, p, c))
         if len(owners) != 1:
             continue
@@ -725,6 +733,146 @@ def reattach_hats(paragraph):
         count += 1
     if count:
         paragraph.pdf_paragraph_composition = parts
+    return count
+
+
+def attach_script_bases(paragraph):
+    """紧挨着公式的变量字母并入公式，如 H|pol、Q|ave、C₂ᵧ|tk|(Γ−Y)、O|k = k。
+
+    这些字母留在正文时，角标或等式就成了没有主人的公式：换行时与字母分开，
+    高低也无从对齐。只认与正文不同字体、至多三个字母的一小段；化学式等正文字体不动。
+    """
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical or not any(p.pdf_formula for p in paragraph.pdf_paragraph_composition):
+        return 0
+    body, parts, count = paragraph.pdf_style.font_id, _single_parts(paragraph), 0
+    plain = lambda f: f and f.box and f.pdf_character and not f.pdf_form and not getattr(f, '_lf_caption_marker', False)
+    for i in range(len(parts)-1, 0, -1):
+        f = parts[i].pdf_formula
+        first = next((c for c in f.pdf_character if (c.char_unicode or '').strip()), None) if plain(f) else None
+        if first is None or not first.box or first.vertical or not first.pdf_style:
+            continue
+        script = (first.pdf_style.font_size or size) < size*.85
+        if not script and (first.char_unicode not in '=≠<>≤≥≈∈(' or first.char_unicode == '(' and first.pdf_style.font_id == body):
+            continue
+        run, right, k = [], first, i-1
+        while k >= 0 and len(run) < 4:
+            c = parts[k].pdf_character
+            if (not c or not c.box or not c.pdf_style or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
+                    or c.pdf_style.font_id == body or abs((c.pdf_style.font_size or 0)-size) > size*.1
+                    or c.xobj_id != first.xobj_id
+                    or not -size*.3 < right.box.x-c.box.x2 < size*(.2 if script or run else .45)
+                    or abs(right.box.y-c.box.y) > size*.7):
+                break
+            run.insert(0, c)
+            right, k = c, k-1
+        if not run or len(run) > 3:
+            continue
+        joined = _formula_with(f, run+list(f.pdf_character))
+        # 字母左边也紧贴着公式（C₂ᵧ|tk）时，三段本是一个式子。
+        owner = parts[k].pdf_formula if k >= 0 else None
+        last = next((c for c in reversed(owner.pdf_character) if (c.char_unicode or '').strip()), None) if plain(owner) else None
+        if (last is not None and last.box and owner.pdf_character[-1] is last and last.xobj_id == first.xobj_id
+                and -size*.3 < run[0].box.x-last.box.x2 < size*.2 and abs(run[0].box.y-last.box.y) < size*.7):
+            joined.pdf_curve = [*owner.pdf_curve, *joined.pdf_curve]
+            joined = _formula_with(joined, [*owner.pdf_character, *joined.pdf_character])
+            parts[k].pdf_formula = None
+        parts[i].pdf_formula = joined
+        normalize_formula_baseline(joined, size)
+        for part in parts[k+1:i]:
+            part.pdf_character = None
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = [p for p in parts if p.pdf_formula or composition_chars(p)]
+    return count
+
+
+def anchor_lone_scripts(paragraph):
+    """单独成段的角标按紧邻的正常大小字符定高低，如 Co|₁/₄|TaSe₂。
+
+    引擎要求角标与邻字的字框重叠六成以上，找不到就把偏移记成 0，下标便被抬成上标。
+    """
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical:
+        return 0
+    order = [(p, c) for p in paragraph.pdf_paragraph_composition for c in composition_chars(p)
+             if c.box and (c.char_unicode or '').strip()]
+    count = 0
+    for part in paragraph.pdf_paragraph_composition:
+        f = part.pdf_formula
+        if not f or not f.box or f.pdf_form or f.pdf_curve or getattr(f, '_lf_caption_marker', False):
+            continue
+        at = [i for i, (p, _) in enumerate(order) if p is part]
+        if not at or any(not order[i][1].pdf_style or (order[i][1].pdf_style.font_size or size) >= size*.85 for i in at):
+            continue
+        near = []
+        for i, gap in ((at[0]-1, lambda c: order[at[0]][1].box.x-c.box.x2), (at[-1]+1, lambda c: c.box.x-order[at[-1]][1].box.x2)):
+            if 0 <= i < len(order):
+                c = order[i][1]
+                if (c.pdf_style and abs((c.pdf_style.font_size or 0)-size) <= size*.1 and c.xobj_id == order[at[0]][1].xobj_id
+                        and not c.vertical and c.char_unicode not in _OVER_MARKS+'˚' and -size*.3 < gap(c) < size*.25
+                        and abs(c.box.y-order[at[0]][1].box.y) < size*.7):
+                    near.append(c.box.y)
+        # 左右两边的基线不一致时说不准属于哪一边，不动。
+        if near and max(near)-min(near) < size*.1 and abs(f.box.y-near[0]-(f.y_offset or 0)) > size*.1:
+            f.y_offset = f.box.y-near[0]
+            count += 1
+    return count
+
+
+def join_function_calls(paragraph):
+    """“[a|sin|(φ_H)+b]”：函数名夹在两段公式之间时，把函数名、前面的变量和两段公式并成一个式子。
+
+    函数名印成正文字体，拆开后 a 与 sin 之间的间隔会丢掉，读成反正弦 asin。
+    """
+    size = paragraph.pdf_style.font_size if paragraph.pdf_style else 0
+    if not size or paragraph.vertical or not any(p.pdf_formula for p in paragraph.pdf_paragraph_composition):
+        return 0
+    body, parts, count = paragraph.pdf_style.font_id, _single_parts(paragraph), 0
+    plain = lambda f: f and f.box and f.pdf_character and not f.pdf_form and not getattr(f, '_lf_caption_marker', False)
+    for i in range(len(parts)-1, 2, -1):
+        f = parts[i].pdf_formula
+        if not plain(f) or f.pdf_character[0].char_unicode != '(' or not f.pdf_character[0].box:
+            continue
+        first, k, right = f.pdf_character[0], i-1, f.pdf_character[0]
+        run = []
+
+        def take(prose):
+            nonlocal k, right
+            c = parts[k].pdf_character if k >= 0 else None
+            if (not c or not c.box or not c.pdf_style or len(c.char_unicode or '') != 1 or not c.char_unicode.isalpha()
+                    or (c.pdf_style.font_id == body) != prose or c.xobj_id != first.xobj_id
+                    or abs((c.pdf_style.font_size or 0)-size) > size*.1 or abs(c.box.y-first.box.y) > size*.1
+                    or not -size*.3 < right.box.x-c.box.x2 < size*.35):
+                return False
+            run.insert(0, c)
+            k, right = k-1, c
+            return True
+        while len(run) < 5 and take(True):
+            pass
+        if ''.join(c.char_unicode for c in run) not in {'sin', 'cos', 'tan', 'cot', 'sinh', 'cosh', 'tanh', 'exp', 'ln', 'log'}:
+            continue
+        name = len(run)
+        while len(run) < name+2 and take(False):
+            pass
+        # 前面没有变量（“as sin(θ)”）时本来就读得通，不动。
+        if len(run) == name:
+            continue
+        joined = _formula_with(f, run+list(f.pdf_character))
+        owner = parts[k].pdf_formula if k >= 0 else None
+        last = owner.pdf_character[-1] if plain(owner) else None
+        if (last is not None and last.box and (last.char_unicode or '').strip() and last.xobj_id == first.xobj_id
+                and -size*.3 < right.box.x-last.box.x2 < size*.35 and abs(last.box.y-first.box.y) < size*.7):
+            joined.pdf_curve = [*owner.pdf_curve, *joined.pdf_curve]
+            joined = _formula_with(joined, [*owner.pdf_character, *joined.pdf_character])
+            parts[k].pdf_formula = None
+        parts[i].pdf_formula = joined
+        normalize_formula_baseline(joined, size)
+        for part in parts[k+1:i]:
+            part.pdf_character = None
+        count += 1
+    if count:
+        paragraph.pdf_paragraph_composition = [p for p in parts if p.pdf_formula or composition_chars(p)]
     return count
 
 
@@ -816,6 +964,10 @@ def release_edge_brackets(paragraph, words=frozenset()):
                 pass
             elif i in loose and prose(i):
                 tail = True
+            elif (chars[i].char_unicode.isdigit() and prose(i) and before is not None and i > start and blank(i-1)
+                  and chars[before].char_unicode in ',;' and re.match(r'[A-Z]{2,}', follow)):
+                # “[55], 3NN hoppings”：3 是后面缩写 3NN 的一部分。
+                tail = True
             elif chars[i].char_unicode in ',;' and prose(i) and before is not None and re.match(r'\s*[A-Za-z]', follow):
                 tail = True
             elif (chars[i].char_unicode == 'a' and prose(i) and before is not None and before < i-1
@@ -830,6 +982,15 @@ def release_edge_brackets(paragraph, words=frozenset()):
                 break
             end -= 1
         end = end if tail else len(chars)
+        # “Ni [001], (b) intrinsic …”：分图标号属于后文，留在公式里会随译文换序而错位。
+        text = ''.join(c.char_unicode if len(c.char_unicode) == 1 else '\ufffc' for c in chars[start:end])
+        # 标号也可能正好被切在“b”与“)”之间。
+        after = ''.join(c.char_unicode for c in chars[end:])+follow
+        if ((label := re.search(r'\S(\s*[,;.]\s*(?:and\s+)?\(?[a-z](\)?)\s*)$', text))
+                and re.match(r'\s*[A-Za-z]' if label[2] else r'\s*\)\s*[A-Za-z]', after)
+                and all(text[:label.start(1)].count(x) == text[:label.start(1)].count(y) for x, y in ('()', '[]'))
+                and all(blank(i) or prose(i) for i in range(start+label.start(1), end))):
+            end, tail = start+label.start(1), True
         # 冠词 a 与变量 a 的区别：正文字体，后面隔着空格接近似号或另一种字体。
         lead = next((i for i in range(start, end) if not blank(i)), end)
         if (lead+2 < end and chars[lead].char_unicode == 'a' and prose(lead) and blank(lead+1)
@@ -837,6 +998,10 @@ def release_edge_brackets(paragraph, words=frozenset()):
                 and chars[k].char_unicode not in operators and (not chars[k].char_unicode.isalnum() or not prose(k))
                 and chars[k].box.x-chars[lead].box.x2 < style.font_size*.6):
             start = k
+        elif (article := re.match(r'\s*a\s+(?=[A-Z][a-z]?(?![A-Za-z])|\d)', text)) \
+                and start+article.end() < end and all(blank(i) or prose(i) for i in range(start, start+article.end())):
+            # “to a Pt host”“a 1-μm-thick channel”“a 2e²/h signal”：隔着空格接元素符号或数字，a 只能是冠词。
+            start += article.end()
         if start >= end and any(not blank(i) for i in range(len(chars))) and (head or tail):
             # 整个“公式”只有正文字符和空格，全部还给正文。
             result.extend(Part(pdf_character=c) for c in chars)
@@ -890,9 +1055,20 @@ def join_bracketed_runs(paragraph):
         unit = SimpleNamespace(formular=formula)
         return unfold_inline_wrap(unit, paragraph, size) is not unit
 
+    def element(j):
+        """parts[j] 是否属于夹在两块公式之间的元素符号，如 S(|Se|)₆ 里的 Se。"""
+        first, last = j, j
+        while first > 0 and parts[first-1].pdf_character and text(parts[first-1]).isalpha():
+            first -= 1
+        while last+1 < len(parts) and parts[last+1].pdf_character and text(parts[last+1]).isalpha():
+            last += 1
+        name = ''.join(text(p) for p in parts[first:last+1])
+        return (re.fullmatch(_ELEMENT, name) and first > 0 and last+1 < len(parts) and text(parts[first-1]).endswith('(')
+                and usable(parts[last+1]) and text(parts[last+1]).startswith(')'))
+
     result, count, i = [], 0, 0
     while i < len(parts):
-        part, stop, turned = parts[i], None, False
+        part, stop, turned, symbols = parts[i], None, False, 0
         if usable(part):
             depth = text(part).count('(')-text(part).count(')')
             lower = last_line(part.pdf_formula)
@@ -901,8 +1077,10 @@ def join_bracketed_runs(paragraph):
             for j in range(i+1, min(len(parts), i+48) if depth > 0 else 0):
                 p, value = parts[j], text(parts[j])
                 box = p.pdf_formula.box if p.pdf_formula else p.pdf_character.box if p.pdf_character else None
-                if not (usable(p) or value and not value.strip(',.… ') or value == ')') or box is None:
+                symbol = bool(p.pdf_character and value.isalpha() and element(j))
+                if not (usable(p) or value and not value.strip(',.… ') or value == ')' or symbol) or box is None:
                     break
+                symbols += symbol
                 if value.strip():
                     if not (-size*.5 < box.x-last.x2 < size*.8 and min(box.y2, last.y2) > max(box.y, last.y)-size*.3):
                         if turned or not wrapped(last, box):
@@ -915,7 +1093,7 @@ def join_bracketed_runs(paragraph):
                 commas += value.count(',')
                 depth += value.count('(')-value.count(')')
                 if depth <= 0:
-                    stop = j if depth == 0 and (usable(p) or value == ')') and (commas or turned) else None
+                    stop = j if depth == 0 and (usable(p) or value == ')') and (commas or turned or symbols) else None
                     break
         if stop is None:
             result.append(part)
@@ -1284,6 +1462,14 @@ def _formula_boundary_problem(translate_input, output, *, reordered=False):
     return ''
 
 
+def _plain_heading(source):
+    """“2. skew-scattering mechanism 1223”：带编号、全小写的普通词组，不会是人名、缩写或符号。"""
+    match = re.fullmatch(r'\s*(?:\d{1,2}(?:\.\d{1,2})*|[A-Za-z]|[IVXLC]+)[.)]\s+(.+?)[\s.·…]*\d{0,5}\s*', source)
+    if not match or not re.fullmatch(r'[a-z]+(?:[ -][a-z]+)+', match[1]):
+        return False
+    return sum(len(word) >= 5 for word in re.split('[ -]', match[1])) >= 2
+
+
 def missing_body_translation(source, output, target):
     """Reject a complete unconverted English sentence, not names or scientific labels."""
     if target not in ('zh-Hans','zh-Hant') or not isinstance(output,str):
@@ -1297,7 +1483,7 @@ def missing_body_translation(source, output, target):
                 bool({'the','a','an','of','in','that','for','with','this','we'}.intersection(words)))
     source,output=visible(source),visible(output)
     if not re.search(r'[\u3400-\u9fff]',output):
-        return prose(source)
+        return prose(source) or _plain_heading(source)
     # Chinese in a neighbouring sentence or on the other side of an anchor
     # is not evidence that this complete source sentence was translated.
     normalize=lambda s: ' '.join(s.casefold().split())
@@ -2154,11 +2340,14 @@ class ScientificLayout:
                 if paragraph.layout_label != "reference":
                     release_blank_formulas(paragraph)
                     reattach_hats(paragraph)
+                    attach_script_bases(paragraph)
+                    join_function_calls(paragraph)
                     # 先合并再归还：“Pool(h₀, …)”的左括号属于公式，不能先拆走。
                     join_bracketed_runs(paragraph)
                     if release_edge_brackets(paragraph, words):
                         # “∼ a single”拆出冠词后，剩下的约等号才看得出是修饰单词。
                         release_blank_formulas(paragraph)
+                    anchor_lone_scripts(paragraph)
         if pending:
             def translate(item):
                 ref, parts, page_number, number = item

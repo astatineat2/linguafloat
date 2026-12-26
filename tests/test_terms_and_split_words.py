@@ -10,7 +10,7 @@ from linguafloat.document_geometry import drop_false_spaces
 from linguafloat.document_layout import keep_chemical_units_together
 from linguafloat.document_references import retain_pdf_tail
 from linguafloat.document_richtext import lift_formulas_from_styles
-from linguafloat.document_scientific import (check_formula_tokens, composition_chars, join_bracketed_runs, reattach_hats, release_blank_formulas,
+from linguafloat.document_scientific import (anchor_lone_scripts, check_formula_tokens, composition_chars, join_bracketed_runs, join_function_calls, reattach_hats, release_blank_formulas,
                                              release_edge_brackets)
 from linguafloat.document_split_words import apply_split_word, find_split_words
 from linguafloat.document_terms import confused_term, term_problem, unify_terms
@@ -463,3 +463,94 @@ def test_移走页眉后其余段落编号不变():
     assert number(['a', 'b'], [set()]) == [1, 2] == number(['a', 'b'], [])
     # 两个相邻的页眉都移走。
     assert number(['c'], [{'b', 'c'}, {'c'}]) == [3]
+
+
+@pytest.mark.parametrize('text,follow,wanted', [
+    (' a Pt ', 'host are', 'Pt'), ('a 1-', 'thick layer', '1-'),
+    (' Ni [001], (b) ', 'intrinsic part', 'Ni [001]'), ('[001], b) ', 'intrinsic part', '[001]'),
+    (' a 2e', 'signal', '2e'),
+])
+def test_冠词和分图标号从正文字体的公式里还给正文(text, follow, wanted):
+    p = paragraph(formula([char(c, i*5, i*5+5) for i, c in enumerate(text)]), *body(follow, len(text)*5))
+    before = text_of(p)
+    assert release_edge_brackets(p) == 1
+    assert text_of(p) == before and [v.strip() for v in values(p)] == [wanted]
+
+
+@pytest.mark.parametrize('text,font,follow', [
+    ('a Pt ', 'math', 'host are'),          # 数学字体的 a 是变量
+    ('a = 1-', 'body', 'thick layer'),      # 等式里的 a
+    ('f, (b) ', 'body', ' {}'),             # 后面不是正文
+    ('x(b) ', 'body', 'where it'),          # 函数写法
+    ('f(x, y) ', 'body', 'where it'),       # 二元函数
+])
+def test_变量和函数写法不拆(text, font, follow):
+    p = paragraph(formula([char(c, i*5, i*5+5, font=font) for i, c in enumerate(text)]), *body(follow, len(text)*5))
+    release_edge_brackets(p)
+    assert [v.strip() for v in values(p)] == [text.strip()]
+
+
+@pytest.mark.parametrize('mark', ['~', '¯'])
+def test_补画的波浪号和上横线回到变量上(mark):
+    p = paragraph(formula([char(mark, 101, 106, y=2)]), *body('is ', 80), formula([char('V', 101, 106, font='math')]), *body(' speed', 106))
+    assert reattach_hats(p) == 1 and values(p) == [mark+'V']
+
+
+@pytest.mark.parametrize('mark,y,font', [('~', 0, 'math'), ('~', 2, 'body'), ('¯', 0, 'math')])
+def test_约等号和正文字母上的符号不移动(mark, y, font):
+    p = paragraph(formula([char(mark, 101, 106, y=y)]), Part(pdf_character=char('n', 101, 106, font=font)), *body(' speed', 106))
+    assert not reattach_hats(p)
+
+
+def test_标号被切在字母与括号之间时一并还给正文():
+    text = ' [001], b'
+    p = paragraph(formula([char(c, i*5, i*5+5) for i, c in enumerate(text)]), *body(') Side part', len(text)*5))
+    assert release_edge_brackets(p) == 1 and [v.strip() for v in values(p)] == ['[001]']
+
+
+def test_函数名连同前面的变量与两侧公式并成一个式子():
+    p = paragraph(formula([char('[', 0, 5, font='math')]), Part(pdf_character=char('a', 5, 10, font='var')), *body('sin', 11.5),
+                  formula([char('(', 27, 32, font='math'), char('x', 32, 37, font='math'), char(')', 37, 42, font='math')]))
+    assert join_function_calls(p) == 1 and values(p) == ['[asin(x)']
+    assert not join_function_calls(p)
+
+
+@pytest.mark.parametrize('word,lead', [('sin', None), ('gain', 'var'), ('sin', 'body')])
+def test_普通单词和没有变量的函数名不并(word, lead):
+    head = [Part(pdf_character=char('a', 25, 30, font=lead))] if lead else []
+    p = paragraph(*body('as ', 5), *head, *body(word, 31), formula([char('(', 31+5*len(word), 36+5*len(word), font='math'), char('x', 60, 65, font='math')]))
+    assert not join_function_calls(p)
+
+
+def script(text, x, y, offset):
+    part = formula([char(c, x+i*4, x+i*4+4, y=y, size=7) for i, c in enumerate(text)])
+    part.pdf_formula.y_offset = offset
+    return part
+
+
+@pytest.mark.parametrize('y,wrong', [(-2.5, 0), (4, 0)])
+def test_单独成段的角标按紧邻字符定高低(y, wrong):
+    p = paragraph(*body('Co', 0), script('1/4', 10, y, wrong), *body('TaSe', 22))
+    assert anchor_lone_scripts(p) == 1
+    assert p.pdf_paragraph_composition[2].pdf_formula.y_offset == y
+    assert not anchor_lone_scripts(p)
+
+
+def test_偏移本就正确或离邻字很远的角标不动():
+    good = paragraph(*body('Co', 0), script('2', 10, -2.5, -2.5), *body('is', 20))
+    far = paragraph(*body('Co', 0), script('2', 40, -2.5, 0), *body('is', 80))
+    assert not anchor_lone_scripts(good) and not anchor_lone_scripts(far)
+
+
+def test_埃符号的圆圈回到A上且按A对齐基线():
+    from linguafloat.document_scientific import normalize_formula_baseline
+    p = paragraph(formula([char('6', 0, 5), char(' ', 5, 8), char('˚', 10, 13, y=-1.8)]), Part(pdf_character=char('A', 8, 15)), *body(', the', 15))
+    assert reattach_hats(p) == 1 and [v.strip() for v in values(p)] == ['6', '˚A']
+    f = formula([char('˚', 10, 13, y=-1.8), char('A', 8, 15)]).pdf_formula
+    normalize_formula_baseline(f, 10)
+    assert f.y_offset == pytest.approx(-1.8)
+
+
+def test_温度单位的圆圈不挂到字母上():
+    p = paragraph(formula([char('5', 0, 5), char('˚', 5, 8)]), Part(pdf_character=char('C', 8, 15)))
+    assert not reattach_hats(p)
