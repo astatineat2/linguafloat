@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import re
+import unicodedata
 from collections import Counter
 
 
@@ -1130,6 +1131,133 @@ def normalize_spacing_diacritics(page):
         if changed:
             paragraph.unicode = _rebuild_paragraph_unicode(paragraph)
     return count
+
+
+def compose_spacing_diacritics(text):
+    """原稿逐字提取的“Cr´epieux”合成“Crépieux”；单独的重音符号不动。"""
+    return re.sub(r"(?<![\d\s])([%s])(\w)" % "".join(_DIACRITIC_COMBINE),
+                  lambda m: _DIACRITIC_COMBINE[m[1]].get(m[2], m[0]), text)
+
+
+def _prose_glyphs(paragraph):
+    """段落的可见原稿字符；竖排或缺少位置信息的段落返回空表。"""
+    from linguafloat.document_scientific import composition_chars
+    parts = paragraph.pdf_paragraph_composition
+    if paragraph.vertical or not paragraph.box or not parts:
+        return []
+    chars = [c for part in parts for c in composition_chars(part) if (c.char_unicode or "").strip()]
+    return chars if all(c.box and c.pdf_style for c in chars) else []
+
+
+def _same_type(a, b):
+    return (a.xobj_id == b.xobj_id and a.pdf_style.font_id == b.pdf_style.font_id
+            and abs((a.pdf_style.font_size or 0) - (b.pdf_style.font_size or 0)) <= .25)
+
+
+def join_clipped_line_heads(page):
+    """版面框切在词中时，把行首的残段并回同一行，如“ICN2 - Insti|tut Catala”。"""
+    changes = []
+    for head in [p for p in page.pdf_paragraph if p.layout_label == "fallback_line"]:
+        left = _prose_glyphs(head)
+        if len(left) < 4 or any(part.pdf_formula for part in head.pdf_paragraph_composition):
+            continue
+        last, size = left[-1], left[-1].pdf_style.font_size or 9
+        if not last.char_unicode.isalpha() or any(abs(c.box.y - last.box.y) > size * .5 for c in left):
+            continue
+        hits = []
+        for body in page.pdf_paragraph:
+            right = _prose_glyphs(body) if body is not head and body.layout_label in ("plain text", "title") else []
+            if (right and right[0].char_unicode.isalpha() and _same_type(last, right[0])
+                    and abs(right[0].box.y - last.box.y) < size * .35
+                    and -size * .25 <= right[0].box.x - last.box.x2 <= size * .2):
+                hits.append(body)
+        if len(hits) != 1:
+            continue
+        body = hits[0]
+        body.pdf_paragraph_composition = [*head.pdf_paragraph_composition, *body.pdf_paragraph_composition]
+        body.box = union([head.box, body.box])
+        body.unicode = _rebuild_paragraph_unicode(body)
+        page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if p is not head]
+        changes.append(dict(kind="clipped_line_head", text="".join(c.char_unicode for c in left)[:40]))
+    return changes
+
+
+def join_hyphenated_paragraphs(page):
+    """单词被断在两个段落之间时接回来；同一栏里误拆的段落整段并回，换栏的只接单词。"""
+    from linguafloat.document_scientific import composition_chars, page_words
+    changes, known = [], page_words(page)
+    for left in list(page.pdf_paragraph):
+        if left.layout_label != "plain text" or not any(left is p for p in page.pdf_paragraph):
+            continue
+        a = _prose_glyphs(left)
+        if len(a) < 40 or a[-1].char_unicode not in "-\xad\u2010" or not left.pdf_style:
+            continue
+        tail = re.search(r"[A-Za-z]{2,}$", "".join(c.char_unicode for c in a[:-1] if len(c.char_unicode) == 1))
+        size = a[-1].pdf_style.font_size or 9
+        if not tail or not _same_type(a[-1], a[-2]):
+            continue
+        below, across = [], []
+        for right in page.pdf_paragraph:
+            if right is left or right.layout_label != "plain text":
+                continue
+            b = _prose_glyphs(right)
+            if not b or not b[0].char_unicode.islower() or not _same_type(a[-1], b[0]):
+                continue
+            if (abs(right.box.x - left.box.x) < size * 1.5 and 0 < a[-1].box.y - b[0].box.y < size * 2):
+                below.append((right, b))
+            elif right.box.x >= left.box.x2 - 1:
+                across.append((right, b))
+        # 换栏时只认右栏最靠上的那一段。
+        found = below or [r for r in across if r[0].box.y2 >= max(q[0].box.y2 for q in across) - .1]
+        if len(found) != 1:
+            continue
+        right, b = found[0]
+        moved = []
+        for c in b:
+            if (not re.fullmatch(r"[A-Za-z\ufb00-\ufb04]+", c.char_unicode) or not _same_type(c, b[0])
+                    or abs(c.box.y - b[0].box.y) > size * .35 or moved and c.box.x - moved[-1].box.x2 > size * .15):
+                break
+            moved.append(c)
+        word = tail[0] + unicodedata.normalize("NFKC", "".join(c.char_unicode for c in moved))
+        part = left.pdf_paragraph_composition[-1]
+        run = part.pdf_line or part.pdf_same_style_characters
+        # 本页别处出现过完整的词才能确定连字符是断词用的；换栏时没有把握就不动。
+        whole = word.lower() in known
+        if not moved or not run or not any(c is a[-1] for c in run.pdf_character) or not (whole or below):
+            continue
+        ids, x = {id(c) for c in moved}, a[-1].box.x if whole else a[-1].box.x2
+        kept = [c for c in run.pdf_character if not (whole and c is a[-1])]
+        while kept and not (kept[-1].char_unicode or "").strip():
+            kept.pop()
+        for c in moved:
+            c = copy.copy(c)
+            width = c.box.x2 - c.box.x
+            c.box = copy.copy(c.box)
+            c.box.x, c.box.x2, c.box.y, c.box.y2 = x, x + width, a[-2].box.y, a[-2].box.y + c.box.y2 - c.box.y
+            c.visual_bbox = None
+            x += width
+            kept.append(c)
+        run.pdf_character = kept
+        rest = []
+        for piece in right.pdf_paragraph_composition:
+            source = piece.pdf_line or piece.pdf_formula or piece.pdf_same_style_characters
+            if source and any(id(c) in ids for c in source.pdf_character):
+                source.pdf_character = [c for c in source.pdf_character if id(c) not in ids]
+                while not below and source.pdf_character and not (source.pdf_character[0].char_unicode or "").strip():
+                    source.pdf_character.pop(0)
+            if composition_chars(piece):
+                rest.append(piece)
+        right.pdf_paragraph_composition = rest
+        if below:
+            left.pdf_paragraph_composition = [*left.pdf_paragraph_composition, *rest]
+            left.box = union([left.box, right.box])
+        if below or not rest:
+            page.pdf_paragraph[:] = [p for p in page.pdf_paragraph if p is not right]
+        else:
+            right.unicode = _rebuild_paragraph_unicode(right)
+        left.unicode = _rebuild_paragraph_unicode(left)
+        changes.append(dict(kind="hyphenated_paragraphs", text=word, merged=bool(below)))
+    return changes
 
 
 def drop_false_spaces(page):

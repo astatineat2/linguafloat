@@ -292,14 +292,16 @@ def take_leaders(page):
     return leaders
 
 
-def _move(chars, dy):
+def _move(chars, dy, dx=0):
     for c in chars:
         c.box = copy(c.box)
         c.box.y, c.box.y2 = c.box.y + dy, c.box.y2 + dy
+        c.box.x, c.box.x2 = c.box.x + dx, c.box.x2 + dx
         if c.visual_bbox and c.visual_bbox.box:
             c.visual_bbox = copy(c.visual_bbox)
             v = c.visual_bbox.box = copy(c.visual_bbox.box)
             v.y, v.y2 = v.y + dy, v.y2 + dy
+            v.x, v.x2 = v.x + dx, v.x2 + dx
 
 
 def refill_leaders(page, leaders, original_box):
@@ -363,6 +365,52 @@ def refill_leaders(page, leaders, original_box):
             count += 1
             x += pitch
     page.pdf_character.extend(c for c in leaders if id(c) not in used)
+    return count
+
+
+def align_contents_numbers(page, words, original_box):
+    """没有引导点的目录：译文写完后，页码移回原稿的页码栏，并与译文末行对齐。"""
+    from linguafloat.document_scientific import composition_chars
+    if not any(re.search(r'-toc\d', str(p.debug_id or '')) for p in page.pdf_paragraph):
+        return 0
+    numbers = [(text, rect) for text, rect in words if _PAGE.fullmatch(text) and text.isdigit()]
+    numbers = [w for w in numbers if sum(abs(w[1][2] - q[1][2]) <= 2 for q in numbers) >= 3]
+    count = 0
+    for paragraph in list(page.pdf_paragraph):
+        name, frame = str(paragraph.debug_id or ''), original_box(paragraph)
+        if '-tocdots' in name or not frame or not ('-toc' in name or MARK.match(paragraph.unicode or '')):
+            continue
+        glyphs = [c for part in paragraph.pdf_paragraph_composition for c in composition_chars(part)
+                  if c.box and (c.char_unicode or '').strip()]
+        inside = [w for w in numbers if frame.y - 2 <= (w[1][1] + w[1][3]) / 2 <= frame.y2 + 2]
+        own = [w for w in inside if abs(w[1][2] - frame.x2) <= 2.5]
+        beside = sorted((w for w in inside if w[1][0] >= frame.x2 - 1), key=lambda w: (w[1][0], w[1][1]))
+        if not glyphs or not (own or beside):
+            continue
+        text, rect = min(own, key=lambda w: w[1][1]) if own else beside[0]
+        size = max(c.pdf_style.font_size for c in glyphs)
+        if own:
+            tail = glyphs[-len(text):]
+            shift = rect[2] - tail[-1].box.x2
+            if (''.join(c.char_unicode for c in tail) != text or len(glyphs) == len(tail) or shift < .5
+                    or max(c.box.y for c in tail) - min(c.box.y for c in tail) > 1):
+                continue
+            _move(tail, 0, shift)
+            count += 1
+            continue
+        # 页码是另外的字：译文行数比原文少时会落空，移到译文末行的基线上。
+        others = [c for c in page.pdf_character if c.box]
+        others += [c for q in page.pdf_paragraph if q is not paragraph
+                   for part in q.pdf_paragraph_composition for c in composition_chars(part) if c.box]
+        digits = [c for c in others if (c.char_unicode or '').isdigit() and rect[0] - 1 <= c.box.x and c.box.x2 <= rect[2] + 1
+                  and rect[1] - 1 <= (c.box.y + c.box.y2) / 2 <= rect[3] + 1]
+        if sorted(c.char_unicode for c in digits) != sorted(text):
+            continue
+        plain = [c for c in glyphs if c.pdf_style.font_size > size * .85]
+        rise = _baseline(plain, False, size) - min(c.box.y for c in digits)
+        if abs(rise) > .05 and -size * .35 < rise < frame.y2 - frame.y:
+            _move(digits, rise)
+            count += 1
     return count
 
 

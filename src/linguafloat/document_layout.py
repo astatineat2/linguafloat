@@ -1341,13 +1341,15 @@ class LayoutPolicy:
                 for paragraph in page.pdf_paragraph:
                     policy.paragraph_pages[policy.pid(paragraph)] = page
                 policy.prepare_page(page)
-            from linguafloat.document_leaders import take_leaders, refill_leaders
+            from linguafloat.document_leaders import align_contents_numbers, take_leaders, refill_leaders
             leaders = [(page, take_leaders(page)) for page in docs.page]
             try:
                 return policy._saved["document"](engine, docs)
             finally:
                 for page, dots in leaders:
                     refill_leaders(page, dots, lambda p: policy.original_boxes.get(policy.pid(p)))
+                    align_contents_numbers(page, policy.source_words.get(page.page_number, ()),
+                                           lambda p: policy.original_boxes.get(policy.pid(p)))
 
         def write(creator, *args, **kwargs):
             policy.creator = creator
@@ -1415,6 +1417,7 @@ class LayoutPolicy:
                 from linguafloat.document_geometry import (
                     split_source_columns, exclude_graphic_glyphs, join_split_single_line_titles,
                     restore_lost_brackets, repair_edge_clipped_words, normalize_spacing_diacritics, drop_false_spaces,
+                    join_clipped_line_heads, join_hyphenated_paragraphs,
                 )
                 from linguafloat.document_native_blocks import repair_linked_rows
                 policy.geometry_repairs.extend(
@@ -1431,6 +1434,8 @@ class LayoutPolicy:
                 false_spaces = drop_false_spaces(page)
                 if false_spaces:
                     policy.geometry_repairs.append(dict(page=page.page_number+1, kind="dropped_false_spaces", count=false_spaces))
+                policy.geometry_repairs.extend(dict(page=page.page_number+1, **c) for c in
+                    (*join_clipped_line_heads(page), *join_hyphenated_paragraphs(page)))
                 policy.geometry_repairs.extend(dict(page=page.page_number+1,**c) for c in
                     repair_linked_rows(page,policy.native_blocks.get(page.page_number,())))
                 policy.geometry_repairs.extend(split_source_columns(page, policy.source_lines.get(page.page_number, [])))

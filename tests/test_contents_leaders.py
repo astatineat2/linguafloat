@@ -175,3 +175,108 @@ def test_连接词框放宽到两个汉字且不压右边内容(neighbour, widen
     assert translate_lone_connectives(NS(pdf_paragraph=[p, *others]), 'zh-Hans') == 1
     assert (p.box.x2 >= p.box.x + 20) == widened
     assert widened or p.box.x2 == before
+
+
+def contents_page(frames, numbers_inside):
+    """译文已写好的三条目录；页码在标题段内，或另成一段。"""
+    paragraphs, words, boxes = [], [], {}
+    for i, (rows, number) in enumerate(frames):
+        top = 300 - 40 * i
+        low = top - 12 * (rows - 1)
+        words.append((number, (290 - 5 * len(number), low, 290, low + 10)))
+        chars = glyphs('A.Title', 20, top) + (glyphs(number, 60, top) if numbers_inside else [])
+        p = para(chars, debug_id=f'm-toc{i}')
+        boxes[id(p)] = Box(20, low, 290 if numbers_inside else 200, top + 10)
+        paragraphs.append(p)
+        if not numbers_inside:
+            paragraphs.append(para(glyphs(number, 290 - 5 * len(number), low), debug_id=f'n{i}'))
+    return NS(pdf_paragraph=paragraphs, pdf_character=[]), words, lambda p: boxes.get(id(p))
+
+
+def number_places(page):
+    from linguafloat.document_scientific import composition_chars
+    chars = [c for p in page.pdf_paragraph for part in p.pdf_paragraph_composition for c in composition_chars(part)]
+    return [(c.char_unicode, c.box.x2, c.box.y) for c in chars if c.char_unicode.isdigit()]
+
+
+@pytest.mark.parametrize('inside', [True, False])
+def test_无引导点目录的页码回到页码栏并与译文末行对齐(inside):
+    from linguafloat.document_leaders import align_contents_numbers
+    page, words, box = contents_page([(1, '3'), (2, '5'), (1, '8')], inside)
+    assert align_contents_numbers(page, words, box) == (3 if inside else 1)
+    assert number_places(page) == [('3', 290, 300), ('5', 290, 260), ('8', 290, 220)]
+
+
+def test_页码不成栏或不是目录时不移动():
+    from linguafloat.document_leaders import align_contents_numbers
+    page, words, box = contents_page([(1, '3'), (2, '5')], True)
+    before = number_places(page)
+    assert align_contents_numbers(page, words, box) == 0 and number_places(page) == before
+    page, words, box = contents_page([(1, '3'), (2, '5'), (1, '8')], True)
+    for p in page.pdf_paragraph:
+        p.debug_id = 'body'
+    before = number_places(page)
+    assert align_contents_numbers(page, words, box) == 0 and number_places(page) == before
+
+
+LONG = 'The use of ohmic contacts instead of tunnel barriers gives '
+
+
+def joined_para(chars, debug_id):
+    """与解析结果一致：整段是一串同样式字符。"""
+    p = para(chars, debug_id=debug_id)
+    p.pdf_paragraph_composition = [run(chars, 'body')]
+    return p
+
+
+def broken_page(tail, head, x=0, y=88, extra='', layout='plain text'):
+    left, right = joined_para(glyphs(LONG + tail, 0, 100), 'l'), joined_para(glyphs(head, x, y), 'r')
+    left.layout_label, right.layout_label = 'plain text', layout
+    paragraphs = [left, right]
+    if extra:
+        paragraphs.append(joined_para(glyphs(extra, 0, 20), 'e'))
+        paragraphs[-1].layout_label = 'plain text'
+    return NS(pdf_paragraph=paragraphs, pdf_character=[])
+
+
+def test_同栏误拆在词中的段落整段并回():
+    from linguafloat.document_geometry import join_hyphenated_paragraphs
+    page = broken_page('inho-', 'mogeneous current injection')
+    assert join_hyphenated_paragraphs(page)[0]['merged']
+    assert len(page.pdf_paragraph) == 1 and 'inho-mogeneous current' in page.pdf_paragraph[0].unicode
+
+
+def test_换栏断开的词接回左栏且右栏段落保留():
+    from linguafloat.document_geometry import join_hyphenated_paragraphs
+    page = broken_page('(Wun-', 'derlich et al., 2009).', x=600, y=300, extra='see Wunderlich for details')
+    assert not join_hyphenated_paragraphs(page)[0]['merged']
+    assert text(page.pdf_paragraph[0]).endswith('(Wunderlich')
+    assert text(page.pdf_paragraph[1]) == 'et al., 2009).'
+
+
+@pytest.mark.parametrize('tail,head,x,y', [
+    ('(Wun-', 'derlich et al.', 600, 300),
+    ('inho-', 'Mogeneous current', 0, 88),
+    ('the end.', 'mogeneous current', 0, 88),
+    ('inho-', 'mogeneous current', 0, 40)])
+def test_没有把握的断词和正常段落不并(tail, head, x, y):
+    from linguafloat.document_geometry import join_hyphenated_paragraphs
+    page = broken_page(tail, head, x, y)
+    assert join_hyphenated_paragraphs(page) == []
+    assert [text(p) for p in page.pdf_paragraph] == [LONG + tail, head]
+
+
+@pytest.mark.parametrize('x,font,joined', [(50, 'body', True), (56, 'body', False), (50, 'other', False)])
+def test_版面框切在词中时行首残段并回(x, font, joined):
+    from linguafloat.document_geometry import join_clipped_line_heads
+    head, body = joined_para(glyphs('ICN2-Inst', 5, 100), 'h'), joined_para(glyphs('itut Catala', x, 100, font), 'b')
+    head.layout_label, body.layout_label = 'fallback_line', 'plain text'
+    page = NS(pdf_paragraph=[head, body], pdf_character=[])
+    assert bool(join_clipped_line_heads(page)) == joined
+    assert [text(p) for p in page.pdf_paragraph] == (['ICN2-Institut Catala'] if joined else ['ICN2-Inst', 'itut Catala'])
+
+
+@pytest.mark.parametrize('source,wanted', [('Cr´epieux-Bruno', 'Crépieux-Bruno'), ('f¨ur', 'für'), ('5 ´ 3', '5 ´ 3'), ('a´b', 'a´b')])
+def test_目录文字里的重音符号合成(source, wanted):
+    from linguafloat.document_geometry import compose_spacing_diacritics
+    assert compose_spacing_diacritics(source) == wanted
